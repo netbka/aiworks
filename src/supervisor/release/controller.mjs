@@ -130,8 +130,10 @@ function recordGrantCheck(c, ctx, decl, grant) {
       destinations: destinations.filter((d) => d.kind === 'deploy').map((d) => d.id) });
   }
   c.fenced(ctx, () => {
-    const last = c.store.get("SELECT detail FROM journal WHERE kind = 'release-grant-checked' AND json_extract(detail, '$.repository') = ? ORDER BY seq DESC LIMIT 1", detail.repository);
-    if (JSON.stringify(last?.detail) !== JSON.stringify(detail)) c.store.journal(ctx.id, 'release-grant-checked', detail, c.now());
+    const last = c.store.get(`SELECT j.kind, j.detail FROM journal j JOIN campaigns ca ON ca.id = j.campaign_id
+      WHERE j.kind IN ('release-grant-checked','publish-skipped','publish-finished')
+      AND lower(json_extract(ca.declaration, '$.target.repository')) = ? ORDER BY j.seq DESC LIMIT 1`, detail.repository);
+    if (last?.kind !== 'release-grant-checked' || JSON.stringify(last.detail) !== JSON.stringify(detail)) c.store.journal(ctx.id, 'release-grant-checked', detail, c.now());
   });
 }
 
@@ -550,7 +552,7 @@ async function releaseSteps(c) {
   const projects = new Map();
   for (const campaign of c.store.all("SELECT * FROM campaigns WHERE control IN ('registered', 'finished') ORDER BY created_at DESC")) {
     const target = campaign.declaration?.target;
-    if (target?.projectId === 'aiworks' || c.selfHosted(target?.repository)) continue;
+    if (!target?.repository || target.projectId === 'aiworks' || c.selfHosted(target.repository)) continue;
     const key = [target?.repository, target?.projectId, target?.baseBranch].join('\0');
     if (!projects.has(key)) projects.set(key, []);
     projects.get(key).push(campaign);
