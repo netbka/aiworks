@@ -463,7 +463,7 @@ export function aiWorkers(campaigns, config, { platform = process.platform, now 
  * lists: a connected GitHub project by its repository, and a project without GitHub with the sentence that release does
  * not apply to it yet, since no work can start there (aiworks#11 review 5 G10).
  */
-export function releaseModes(repositories, { waitsFor = null, connected = [], enabled = false, stop = false, releaseEvidence = [], selfRepository, releaseSetups = new Map() } = {}) {
+export function releaseModes(repositories, { waitsFor = null, connected = [], enabled = false, stop = false, selfRepository, releaseSetups = new Map() } = {}) {
   const projects = new Map();
   const github = connected.filter((record) => record.source_kind === 'github').map((record) => record.github_repository);
   for (const repository of [...repositories, ...github]) if (/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') && !projects.has(repository.toLowerCase())) projects.set(repository.toLowerCase(), repository);
@@ -474,9 +474,8 @@ export function releaseModes(repositories, { waitsFor = null, connected = [], en
   return [...[...projects.values()].sort((a, b) => a.localeCompare(b)).map((repository) => {
     if (selfRepository?.toLowerCase() === repository.toLowerCase()) return { repository, mode: 'maintenance', modes: [],
       text: 'The running AIWorks installation is updated through its maintenance procedure.' };
-    const observations = releaseEvidence.filter((item) => item.repository?.toLowerCase() === repository.toLowerCase() && item.release?.expected?.length);
     const setup = releaseSetups.get(repository.toLowerCase());
-    const observed = setup?.authorized ? setup : (observations.find((item) => item.release.authorized) ?? observations[0])?.release;
+    const observed = setup?.authorized ? setup : null;
     const problem = setup?.code ? setup : null;
     const missing = [...(problem ? [problem] : observed?.authorized ? [] : [RELEASE_MISSING.grant]), ...switches];
     if (enabled && observed) {
@@ -510,13 +509,21 @@ function recordedReleaseSetups(store, dataDir, now) {
   const latest = store.all(`SELECT lower(json_extract(c.declaration, '$.target.repository')) AS repository,
     j.kind, j.detail, MAX(j.seq) AS seq
     FROM journal j JOIN campaigns c ON c.id = j.campaign_id
-    WHERE j.kind IN ('publish-skipped','publish-finished','release-covered','release-plan','release-grant-checked')
-      OR (j.kind = 'release-waiting' AND json_extract(j.detail, '$.task') IS NULL)
+    WHERE j.kind IN ('publish-skipped','publish-finished','release-grant-checked')
     GROUP BY repository`);
   const setups = new Map();
   for (const { repository, kind, detail } of latest) {
     const reason = detail?.reason;
     if (kind === 'release-grant-checked') {
+      if (detail.problem) {
+        const message = {
+          'grant-file-missing': 'The file named by the project’s release authorization is missing on its base branch.',
+          'invalid-grant-format': 'The registered source contains no machine-readable release grant.',
+          'grant-unavailable': 'The supervisor could not validate the current project release grant.',
+        }[detail.problem];
+        setups.set(repository, message ? { code: detail.problem, text: message } : RELEASE_MISSING.grant);
+        continue;
+      }
       const { project, source, approval, digest, version, grantedAt, expiresAt, destinations } = detail;
       const seen = store.get('SELECT * FROM release_grants WHERE project = ?', project);
       let pointer;
@@ -525,7 +532,8 @@ function recordedReleaseSetups(store, dataDir, now) {
         if (entries.length === 1 && entries[0].id === project) pointer = entries[0].governance?.releaseAuthorization;
       } catch { /* The current registry is unavailable. */ }
       if (!pointer || !Array.isArray(destinations) || !seen || seen.revoked || seen.digest !== digest || seen.version !== version ||
-          seen.source !== source || seen.approval !== approval || pointer.source !== source || pointer.approval !== approval || !(Date.parse(expiresAt) > now)) {
+          seen.source !== source || seen.approval !== approval || pointer.source !== source || pointer.approval !== approval ||
+          !(Date.parse(grantedAt) <= now && now < Date.parse(expiresAt))) {
         setups.set(repository, RELEASE_MISSING.grant);
         continue;
       }
@@ -536,9 +544,6 @@ function recordedReleaseSetups(store, dataDir, now) {
     } else if (kind === 'publish-skipped') {
       if (reason === 'The project documents no publishing steps') setups.set(repository, { code: 'no-publishing-steps', text: 'The checked revision has no project publishing instructions in a supported location.' });
       else if (reason === 'The publishing steps name no command AIWorks can run' || reason === 'The publishing steps use a tool AIWorks does not run by itself') setups.set(repository, { code: 'unsupported-publishing-steps', text: 'The project’s publishing instructions contain no supported release procedure.' });
-    } else if (kind === 'release-waiting' && typeof reason === 'string') {
-      if (reason.startsWith('there is no release record at ')) setups.set(repository, { code: 'grant-file-missing', text: 'The file named by the project’s release authorization is missing on its base branch.' });
-      else if (reason === 'Release authority is not a structured grant' || reason === 'the record is not valid JSON') setups.set(repository, { code: 'invalid-grant-format', text: 'The registered source contains no machine-readable release grant.' });
     }
   }
   return setups;
@@ -552,7 +557,7 @@ export function computerSettings(campaigns, config, { platform = process.platfor
     accounts,
     modelPreferences: savedModelOrder(config),
     releases: releaseModes([...repositories, ...campaigns.map((c) => c.repository)], { waitsFor: issueLink(config?.autoReleaseDecision), connected,
-      enabled: config?.release?.enabled === true, stop: releaseStop.set, releaseEvidence: campaigns, selfRepository: config?.selfHosting?.repository, releaseSetups }),
+      enabled: config?.release?.enabled === true, stop: releaseStop.set, selfRepository: config?.selfHosting?.repository, releaseSetups }),
     // Stop all releases (AUTO_RELEASE.md 4.5): whether RELEASE-STOP is set; `set` null when it cannot be read.
     releaseStop,
     // Where supervisor faults are tracked: config.json "supervisorIssue" (a GitHub issue link) when set, so a disposable
