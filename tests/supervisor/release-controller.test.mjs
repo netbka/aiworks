@@ -138,11 +138,12 @@ test('the production continuation releases two finished projects exactly once an
     'the accepted successor delivers included work from an earlier campaign');
   writeFileSync(join(r.dataDir, 'config.json'), JSON.stringify(r.config));
   const mode = (p) => supervisorSnapshot(r.dataDir, r.clock).settings.releases.find((item) => item.repository === p.decl.target.repository).mode;
+  const currentGrant = (p) => JSON.parse(readFileSync(join(p.repo, 'deploy/AGENTS.md'), 'utf8'));
   assert.equal(mode(one), 'auto-release');
-  setReviewOnly(r.store, { project: one.id, destination: 'prod', grantVersion: one.record.version, now: r.clock });
+  setReviewOnly(r.store, { project: one.id, destination: 'prod', grantVersion: currentGrant(one).version, now: r.clock });
   assert.equal(mode(one), 'review-only');
   assert.equal(mode(two), 'auto-release');
-  writeFileSync(join(two.repo, 'deploy/AGENTS.md'), JSON.stringify({ ...two.record, classes: { 'app-code': ['app.txt'] } }));
+  writeFileSync(join(two.repo, 'deploy/AGENTS.md'), JSON.stringify({ ...currentGrant(two), classes: { 'app-code': ['app.txt'] } }));
   git(two.repo, 'add', 'deploy/AGENTS.md'); git(two.repo, 'commit', '-qm', 'change grant without raising its version'); git(two.repo, 'push', '-q', 'origin', 'main');
   r.clock += 61000;
   await releasePass(r.c);
