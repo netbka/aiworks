@@ -21,7 +21,8 @@ import { packageCacheOf } from '../supervisor/preview-packages.mjs';
 import { resolveCheckout, resolveLocalProject } from '../supervisor/project-connect.mjs';
 import { configuredGitCommand } from './merges.mjs';
 import { agyCodeRoles, roleUnavailableReason, runNotCounted } from '../supervisor/adapters/executors.mjs';
-import { repairRoundsSource } from '../supervisor/campaign.mjs';
+import { registryEntriesFor, repairRoundsSource } from '../supervisor/campaign.mjs';
+import { configuredGovernanceRoot } from '../supervisor/governance.mjs';
 import { parseReference } from '../supervisor/reading.mjs';
 import { coordinatorView, LANE as COORDINATOR_LANE, postOwnerMessage } from '../supervisor/coordinator.mjs';
 import { CODE_ROOT, revisionNotMerged, runtimeTrust } from '../supervisor/provenance.mjs';
@@ -30,7 +31,7 @@ import { configuredRepositories, connectedProjects, projectConnectionEnabled } f
 import { openOnProfile, setRoleModelPreference, shallowHomesRoot, configuredAccounts } from '../supervisor/accounts.mjs';
 export { shallowHomesRoot };
 import { removeShallowProfile } from '../supervisor/adapters/caam.mjs';
-import { FORWARD_STEPS, RELEASE_STOP } from '../supervisor/release/state.mjs';
+import { FORWARD_STEPS, RELEASE_STOP, releaseMode } from '../supervisor/release/state.mjs';
 import { checkReleaseNow, healthCheckBlocker, releaseStopped } from '../supervisor/release/health.mjs';
 import { isLocalTarget } from '../supervisor/local-candidates.mjs';
 import { pauseSummary, projectOf, sameProject } from './views.mjs';
@@ -462,19 +463,24 @@ export function aiWorkers(campaigns, config, { platform = process.platform, now 
  * lists: a connected GitHub project by its repository, and a project without GitHub with the sentence that release does
  * not apply to it yet, since no work can start there (aiworks#11 review 5 G10).
  */
-export function releaseModes(repositories, { waitsFor = null, connected = [], enabled = false, stop = false, releaseEvidence = [] } = {}) {
+export function releaseModes(repositories, { waitsFor = null, connected = [], enabled = false, stop = false, releaseEvidence = [], selfRepository, releaseSetups = new Map() } = {}) {
   const projects = new Map();
   const github = connected.filter((record) => record.source_kind === 'github').map((record) => record.github_repository);
   for (const repository of [...repositories, ...github]) if (/^[\w.-]+\/[\w.-]+$/.test(repository ?? '') && !projects.has(repository.toLowerCase())) projects.set(repository.toLowerCase(), repository);
   const local = connected.filter((record) => record.source_kind !== 'github').sort((a, b) => String(a.name).localeCompare(String(b.name)))
     .map((record) => ({ repository: null, project: record.id, name: record.name, mode: null, modes: [], text: RELEASE_LOCAL }));
-  const missing = [RELEASE_MISSING.grant, enabled === true ? null : RELEASE_MISSING.off,
+  const switches = [enabled === true ? null : RELEASE_MISSING.off,
     stop === true ? RELEASE_MISSING.stopped : stop === false ? null : RELEASE_MISSING.stopUnknown].filter(Boolean);
   return [...[...projects.values()].sort((a, b) => a.localeCompare(b)).map((repository) => {
+    if (selfRepository?.toLowerCase() === repository.toLowerCase()) return { repository, mode: 'maintenance', modes: [],
+      text: 'The running AIWorks installation is updated through its maintenance procedure.' };
     const observations = releaseEvidence.filter((item) => item.repository?.toLowerCase() === repository.toLowerCase() && item.release?.expected?.length);
-    const observed = (observations.find((item) => item.release.authorized) ?? observations[0])?.release;
+    const setup = releaseSetups.get(repository.toLowerCase());
+    const observed = setup?.authorized ? setup : (observations.find((item) => item.release.authorized) ?? observations[0])?.release;
+    const problem = setup?.code ? setup : null;
+    const missing = [...(problem ? [problem] : observed?.authorized ? [] : [RELEASE_MISSING.grant]), ...switches];
     if (enabled && observed) {
-      const on = observed.mode === 'auto-release' && stop === false;
+      const on = observed.authorized && observed.mode === 'auto-release' && !problem && stop === false;
       return { repository, mode: on ? 'auto-release' : 'review-only', modes: [
         { key: 'review-only', label: 'Review only', on: !on, text: 'Merging follows the project merge permissions.' },
         { key: 'auto-release', label: 'Auto Release', on, available: on, missing: on ? [] : missing,
@@ -484,7 +490,8 @@ export function releaseModes(repositories, { waitsFor = null, connected = [], en
     return { repository, mode: 'review-only', modes: [
     { key: 'review-only', label: 'Review only', on: true, text: 'Release is not enabled here. Merging follows the project’s merge permissions.' },
     { key: 'auto-release', label: 'Auto Release', on: false, available: false,
-      text: 'Not available. Turning this on needs your separate release approval for this project, which has not been given.',
+      text: problem ? 'The supervisor recorded a problem with this project’s release setup.'
+        : 'Automatic release needs a validated project grant or runnable publishing instructions.',
       missing, waitsFor }] };
   }), ...local];
 }
@@ -498,15 +505,54 @@ const RELEASE_MISSING = {
 };
 const RELEASE_LOCAL = 'Release does not apply to a project without GitHub. Independently checked results can be applied to your folder automatically; Review shows what happened.';
 
+// Journal details can include native command output. Expose only known release outcomes and discard older reasons.
+function recordedReleaseSetups(store, dataDir, now) {
+  const latest = store.all(`SELECT lower(json_extract(c.declaration, '$.target.repository')) AS repository,
+    j.kind, j.detail, MAX(j.seq) AS seq
+    FROM journal j JOIN campaigns c ON c.id = j.campaign_id
+    WHERE j.kind IN ('publish-skipped','publish-finished','release-covered','release-plan','release-grant-checked')
+      OR (j.kind = 'release-waiting' AND json_extract(j.detail, '$.task') IS NULL)
+    GROUP BY repository`);
+  const setups = new Map();
+  for (const { repository, kind, detail } of latest) {
+    const reason = detail?.reason;
+    if (kind === 'release-grant-checked') {
+      const { project, source, approval, digest, version, grantedAt, expiresAt, destinations } = detail;
+      const seen = store.get('SELECT * FROM release_grants WHERE project = ?', project);
+      let pointer;
+      try {
+        const entries = registryEntriesFor(repository, configuredGovernanceRoot(dataDir));
+        if (entries.length === 1 && entries[0].id === project) pointer = entries[0].governance?.releaseAuthorization;
+      } catch { /* The current registry is unavailable. */ }
+      if (!pointer || !Array.isArray(destinations) || !seen || seen.revoked || seen.digest !== digest || seen.version !== version ||
+          seen.source !== source || seen.approval !== approval || pointer.source !== source || pointer.approval !== approval || !(Date.parse(expiresAt) > now)) {
+        setups.set(repository, RELEASE_MISSING.grant);
+        continue;
+      }
+      const record = { version, grantedAt, destinations: destinations.map((id) => ({ id })) };
+      const on = destinations.some((destination) => releaseMode(store, { project, destination, grant: { record } }) === 'auto-release');
+      if (on) setups.set(repository, { authorized: true, mode: 'auto-release' });
+      else setups.set(repository, { code: 'no-enabled-destination', text: 'This grant has no enabled deployment destination.' });
+    } else if (kind === 'publish-skipped') {
+      if (reason === 'The project documents no publishing steps') setups.set(repository, { code: 'no-publishing-steps', text: 'The checked revision has no project publishing instructions in a supported location.' });
+      else if (reason === 'The publishing steps name no command AIWorks can run' || reason === 'The publishing steps use a tool AIWorks does not run by itself') setups.set(repository, { code: 'unsupported-publishing-steps', text: 'The project’s publishing instructions contain no supported release procedure.' });
+    } else if (kind === 'release-waiting' && typeof reason === 'string') {
+      if (reason.startsWith('there is no release record at ')) setups.set(repository, { code: 'grant-file-missing', text: 'The file named by the project’s release authorization is missing on its base branch.' });
+      else if (reason === 'Release authority is not a structured grant' || reason === 'the record is not valid JSON') setups.set(repository, { code: 'invalid-grant-format', text: 'The registered source contains no machine-readable release grant.' });
+    }
+  }
+  return setups;
+}
+
 /** Settings (slice S8): configured command names, the AI workers once for this computer, accounts, and release mode per project. */
 export function computerSettings(campaigns, config, { platform = process.platform, now = Date.now(), local = [], repositories = [], connected = [], accounts = [],
-  releaseStop = { set: false, since: null } } = {}) {
+  releaseStop = { set: false, since: null }, releaseSetups = new Map() } = {}) {
   // The AI workers count work in projects without GitHub too (`local`, localRuns); release mode is for repositories only.
   return { commands: configuredCommandNames(config), workers: aiWorkers([...campaigns, ...local], config, { platform, now }),
     accounts,
     modelPreferences: savedModelOrder(config),
     releases: releaseModes([...repositories, ...campaigns.map((c) => c.repository)], { waitsFor: issueLink(config?.autoReleaseDecision), connected,
-      enabled: config?.release?.enabled === true, stop: releaseStop.set, releaseEvidence: campaigns }),
+      enabled: config?.release?.enabled === true, stop: releaseStop.set, releaseEvidence: campaigns, selfRepository: config?.selfHosting?.repository, releaseSetups }),
     // Stop all releases (AUTO_RELEASE.md 4.5): whether RELEASE-STOP is set; `set` null when it cannot be read.
     releaseStop,
     // Where supervisor faults are tracked: config.json "supervisorIssue" (a GitHub issue link) when set, so a disposable
@@ -1358,7 +1404,7 @@ export function supervisorSnapshot(dataDir, now = Date.now(), { since, textCheck
         })() : null })) };
     const settings = computerSettings(campaigns, readConfig(dataDir), { now, local, repositories: configuredRepositories(dataDir),
       connected: projectConnectionEnabled(dataDir) ? connectedProjects(dataDir) : [],
-      accounts: dashboardAccounts(store, readConfig(dataDir), { now, dataDir }), releaseStop: releaseStopState(dataDir) });
+      accounts: dashboardAccounts(store, readConfig(dataDir), { now, dataDir }), releaseStop: releaseStopState(dataDir), releaseSetups: recordedReleaseSetups(store, dataDir, now) });
     const planning = new Map();
     planningUsage(store, { byProject: planning });
     const projectPlanning = [...planning].map(([key, usage]) => ({ project: projectOf(key)?.id ?? key, usage }));

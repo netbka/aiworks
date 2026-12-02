@@ -11,6 +11,7 @@ import { Store } from '../../src/supervisor/store.mjs';
 import { Controller } from '../../src/supervisor/controller.mjs';
 import { campaignStart, campaignStatus } from '../../src/supervisor/api.mjs';
 import { releasePass } from '../../src/supervisor/release/controller.mjs';
+import { supervisorSnapshot } from '../../src/dashboard/supervisor.mjs';
 import { authorityChange } from '../../src/supervisor/release/authority-path.mjs';
 import { observeGrant, readProjectGrant } from '../../src/supervisor/release/grant-source.mjs';
 import { parseAuthorization } from '../../src/supervisor/release/authorization.mjs';
@@ -143,6 +144,12 @@ test('a project given a grant before its first merge has its grant recorded on t
   await releasePass(r.c);
   assert.ok(!r.c.releaseJob, 'nothing is released without a merge');
   assert.equal(r.store.get('SELECT revoked FROM release_grants WHERE project = ?', fresh.id)?.revoked, 0);
+  writeFileSync(join(r.dataDir, 'config.json'), JSON.stringify(r.config));
+  const mode = (now) => supervisorSnapshot(r.dataDir, now).settings.releases.find((item) => item.repository === fresh.decl.target.repository).mode;
+  assert.equal(mode(r.clock), 'auto-release');
+  assert.equal(mode(Date.parse(fresh.record.expiresAt)), 'review-only');
+  r.store.run('UPDATE release_grants SET revoked = 1 WHERE project = ?', fresh.id);
+  assert.equal(mode(r.clock), 'review-only');
 });
 
 test('ordinary worker changes cannot amend standing release authority and grant versions cannot regress or revive', (t) => {

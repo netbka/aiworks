@@ -110,8 +110,8 @@ function recordCoverage(c, ctx, row) {
 function waiting(c, ctx, task, destination, reason, eligibility = null) {
   c.fenced(ctx, () => {
     const detail = { task: task?.task_id ?? null, sha: task?.verified_sha ?? null, destination, reason, eligibility };
-    const last = c.store.get("SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'release-waiting' ORDER BY seq DESC LIMIT 1", ctx.id)?.detail;
-    if (JSON.stringify(last) !== JSON.stringify(detail)) c.store.journal(ctx.id, 'release-waiting', detail, c.now());
+    const last = c.store.get("SELECT kind, detail FROM journal WHERE campaign_id = ? AND kind IN ('release-waiting','release-grant-checked') ORDER BY seq DESC LIMIT 1", ctx.id);
+    if (last?.kind !== 'release-waiting' || JSON.stringify(last.detail) !== JSON.stringify(detail)) c.store.journal(ctx.id, 'release-waiting', detail, c.now());
   });
 }
 
@@ -522,6 +522,7 @@ async function releaseSteps(c) {
   const projects = new Map();
   for (const campaign of c.store.all("SELECT * FROM campaigns WHERE control IN ('registered', 'finished') ORDER BY created_at DESC")) {
     const target = campaign.declaration?.target;
+    if (target?.projectId === 'aiworks' || c.selfHosted(target?.repository)) continue;
     const key = [target?.repository, target?.projectId, target?.baseBranch].join('\0');
     if (!projects.has(key)) projects.set(key, []);
     projects.get(key).push(campaign);
@@ -536,7 +537,19 @@ async function releaseSteps(c) {
     if (!ctx) continue;
     if (!choice.merging) {
       // Only the grant is recorded: a campaign without a merge has nothing to release.
-      try { await readProjectGrant(c, ctx, choice.campaign.declaration, choice.repo, { fresh: false }); }
+      try {
+        const grant = await readProjectGrant(c, ctx, choice.campaign.declaration, choice.repo, { fresh: false });
+        if (grant.reason) waiting(c, ctx, null, null, grant.reason);
+        else if (grant.record) {
+          const detail = { project: grant.pointer.project, source: grant.pointer.source, approval: grant.pointer.approval,
+            digest: grant.digest, version: grant.record.version, grantedAt: grant.record.grantedAt, expiresAt: grant.record.expiresAt,
+            destinations: grant.record.destinations.filter((d) => d.kind === 'deploy').map((d) => d.id) };
+          c.fenced(ctx, () => {
+            const last = c.store.get("SELECT kind, detail FROM journal WHERE campaign_id = ? AND kind IN ('release-grant-checked','release-waiting') ORDER BY seq DESC LIMIT 1", ctx.id);
+            if (last?.kind !== 'release-grant-checked' || JSON.stringify(last.detail) !== JSON.stringify(detail)) c.store.journal(ctx.id, 'release-grant-checked', detail, c.now());
+          });
+        }
+      }
       catch (error) { c.log(`release grant of ${choice.campaign.declaration.target.projectId ?? choice.campaign.id}: ${error.message}`); }
       continue;
     }
