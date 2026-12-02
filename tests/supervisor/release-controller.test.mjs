@@ -202,21 +202,22 @@ test('a release pointer removed or replaced while the release base is read autho
 });
 
 test('the current registry keeps the owner policy and machine record separate and treats omitted executor as owner', { skip: skipWithoutSqlite }, async (t) => {
-  const r = rig(t);
+  const r = rig(t), p = r.project('sample-executor');
+  r.c = r.controller();
+  const ctx = { id: p.id, generation: r.store.acquireLease(p.id, r.c.instanceId, r.clock, 60000).generation };
+  const read = () => readProjectGrant(r.c, ctx, p.decl, { path: p.repo });
+  assert.equal((await read()).record.project, p.id);
   const schemaFile = join(r.governance, 'schemas/project-contract.schema.json');
   const schema = JSON.parse(readFileSync(schemaFile, 'utf8'));
   Object.assign(schema.$defs.releaseAuthorization.properties, {
     executor: { enum: ['owner', 'aiworks'] }, record: { $ref: '#/$defs/projectPath' },
   });
   writeFileSync(schemaFile, JSON.stringify(schema));
-  const p = r.project('sample-executor'), file = join(r.governance, 'registry/projects', p.id + '.json');
+  const file = join(r.governance, 'registry/projects', p.id + '.json');
   const contract = JSON.parse(readFileSync(file, 'utf8')), pointer = contract.governance.releaseAuthorization;
-  r.c = r.controller();
-  const ctx = { id: p.id, generation: r.store.acquireLease(p.id, r.c.instanceId, r.clock, 60000).generation };
-  const read = () => readProjectGrant(r.c, ctx, p.decl, { path: p.repo });
   const save = () => writeFileSync(file, JSON.stringify(contract));
   assert.equal((await read()).ownerManaged, true);
-  pointer.record = pointer.source;
+  pointer.record = pointer.source + '#release-record';
   pointer.source = 'AGENTS.md#release';
   pointer.executor = 'aiworks';
   save();
