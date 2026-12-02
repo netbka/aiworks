@@ -17,14 +17,27 @@ import { LOCAL_SOURCES } from './local-candidates.mjs';
 // The registry's own schema (governance provider's schemas/project-contract.schema.json, read from the governance root),
 // compiled once per root on first use: it alone decides which registry fields are legal.
 const projectContracts = new Map();
-const contractSchemaErrors = (contract, root) => {
+const projectContractValidator = (root) => {
   if (!projectContracts.has(root)) {
     projectContracts.set(root, new Ajv2020({ allErrors: true })
       .compile(JSON.parse(readFileSync(join(root, 'schemas', 'project-contract.schema.json'), 'utf8'))));
   }
-  const validate = projectContracts.get(root);
+  return projectContracts.get(root);
+};
+const contractSchemaErrors = (contract, root) => {
+  const validate = projectContractValidator(root);
   return validate(contract) ? null : validate.errors;
 };
+
+// Older provider schemas stored the executable record directly in source. In the current schema an omitted executor means owner.
+export function releaseRecordPath(pointer, root) {
+  if (!pointer) return null;
+  const fields = projectContractValidator(requireGovernanceRoot(root)).schema.$defs?.releaseAuthorization?.properties;
+  if (fields?.executor || Object.hasOwn(pointer, 'executor') || Object.hasOwn(pointer, 'record')) {
+    return pointer.executor === 'aiworks' ? pointer.record ?? null : null;
+  }
+  return pointer.source;
+}
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;

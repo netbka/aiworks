@@ -121,12 +121,13 @@ function recordGrantCheck(c, ctx, decl, grant) {
   const detail = { project, repository: decl.target.repository.toLowerCase() };
   if (grant.reason || !grant.record) {
     const reason = grant.reason ?? '';
-    detail.problem = reason.startsWith('there is no release record at ') ? 'grant-file-missing'
+    detail.problem = grant.ownerManaged ? 'owner-managed-release'
+      : reason.startsWith('there is no release record at ') ? 'grant-file-missing'
       : reason === 'Release authority is not a structured grant' || reason === 'the record is not valid JSON' ? 'invalid-grant-format'
       : 'grant-unavailable';
   } else {
     const { version, grantedAt, expiresAt, destinations } = grant.record;
-    Object.assign(detail, { source: grant.pointer.source, approval: grant.pointer.approval, digest: grant.digest, version, grantedAt, expiresAt,
+    Object.assign(detail, { source: grant.pointer.source, authoritySource: grant.pointer.authoritySource, approval: grant.pointer.approval, digest: grant.digest, version, grantedAt, expiresAt,
       destinations: destinations.filter((d) => d.kind === 'deploy').map((d) => d.id) });
   }
   c.fenced(ctx, () => {
@@ -351,6 +352,7 @@ function publishGate(c, ctx, row, repo) {
   const campaign = c.store.campaign(ctx.id);
   if (!['registered', 'finished'].includes(campaign.control) || maintenance(c)) return 'Admissions are paused';
   if (c.unmergedRevision()) return 'Release requires the trusted merged runtime';
+  if (projectReleasePointer(c, campaign.declaration)) return 'The project registry now governs this release';
   const task = c.store.task(ctx.id, row.task_id), spec = specsOf(c.store, ctx.id, campaign.declaration).get(row.task_id);
   const evidence = task && spec ? taskEvidence(c, campaign, task, spec) : null;
   if (!evidence || evidence.verdict !== 'accepted' || evidence.targetSha !== row.verified_sha || task.state !== 'done' || task.verified_sha !== row.verified_sha ||

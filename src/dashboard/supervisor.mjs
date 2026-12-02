@@ -21,7 +21,7 @@ import { packageCacheOf } from '../supervisor/preview-packages.mjs';
 import { resolveCheckout, resolveLocalProject } from '../supervisor/project-connect.mjs';
 import { configuredGitCommand } from './merges.mjs';
 import { agyCodeRoles, roleUnavailableReason, runNotCounted } from '../supervisor/adapters/executors.mjs';
-import { registryEntriesFor, repairRoundsSource } from '../supervisor/campaign.mjs';
+import { registryEntriesFor, releaseRecordPath, repairRoundsSource } from '../supervisor/campaign.mjs';
 import { configuredGovernanceRoot } from '../supervisor/governance.mjs';
 import { parseReference } from '../supervisor/reading.mjs';
 import { coordinatorView, LANE as COORDINATOR_LANE, postOwnerMessage } from '../supervisor/coordinator.mjs';
@@ -517,6 +517,7 @@ function recordedReleaseSetups(store, dataDir, now) {
     if (kind === 'release-grant-checked') {
       if (detail.problem) {
         const message = {
+          'owner-managed-release': 'The project registry assigns this release to the owner.',
           'grant-file-missing': 'The file named by the project’s release authorization is missing on its base branch.',
           'invalid-grant-format': 'The registered source contains no machine-readable release grant.',
           'grant-unavailable': 'The supervisor could not validate the current project release grant.',
@@ -526,13 +527,17 @@ function recordedReleaseSetups(store, dataDir, now) {
       }
       const { project, source, approval, digest, version, grantedAt, expiresAt, destinations } = detail;
       const seen = store.get('SELECT * FROM release_grants WHERE project = ?', project);
-      let pointer;
+      let pointer, recordPath;
       try {
-        const entries = registryEntriesFor(repository, configuredGovernanceRoot(dataDir));
-        if (entries.length === 1 && entries[0].id === project) pointer = entries[0].governance?.releaseAuthorization;
+        const root = configuredGovernanceRoot(dataDir);
+        const entries = registryEntriesFor(repository, root);
+        if (entries.length === 1 && entries[0].id === project) {
+          pointer = entries[0].governance?.releaseAuthorization;
+          recordPath = releaseRecordPath(pointer, root);
+        }
       } catch { /* The current registry is unavailable. */ }
       if (!pointer || !Array.isArray(destinations) || !seen || seen.revoked || seen.digest !== digest || seen.version !== version ||
-          seen.source !== source || seen.approval !== approval || pointer.source !== source || pointer.approval !== approval ||
+          seen.source !== source || seen.approval !== approval || recordPath !== source || pointer.source !== (detail.authoritySource ?? source) || pointer.approval !== approval ||
           !(Date.parse(grantedAt) <= now && now < Date.parse(expiresAt))) {
         setups.set(repository, RELEASE_MISSING.grant);
         continue;

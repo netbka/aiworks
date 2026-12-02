@@ -12,7 +12,7 @@ import { Controller } from '../../src/supervisor/controller.mjs';
 import { campaignStart, campaignStatus } from '../../src/supervisor/api.mjs';
 import { releasePass } from '../../src/supervisor/release/controller.mjs';
 import { supervisorSnapshot } from '../../src/dashboard/supervisor.mjs';
-import { authorityChange } from '../../src/supervisor/release/authority-path.mjs';
+import { authorityChange, authorityPaths } from '../../src/supervisor/release/authority-path.mjs';
 import { observeGrant, readProjectGrant } from '../../src/supervisor/release/grant-source.mjs';
 import { parseAuthorization } from '../../src/supervisor/release/authorization.mjs';
 import { acquireLock, setReviewOnly } from '../../src/supervisor/release/state.mjs';
@@ -199,6 +199,34 @@ test('a release pointer removed or replaced while the release base is read autho
     assert.match(grant.reason ?? '', /changed while the release base was read/);
     assert.equal(grant.record, undefined, 'no grant record reaches a deployment');
   }
+});
+
+test('the current registry keeps the owner policy and machine record separate and treats omitted executor as owner', { skip: skipWithoutSqlite }, async (t) => {
+  const r = rig(t);
+  const schemaFile = join(r.governance, 'schemas/project-contract.schema.json');
+  const schema = JSON.parse(readFileSync(schemaFile, 'utf8'));
+  Object.assign(schema.$defs.releaseAuthorization.properties, {
+    executor: { enum: ['owner', 'aiworks'] }, record: { $ref: '#/$defs/projectPath' },
+  });
+  writeFileSync(schemaFile, JSON.stringify(schema));
+  const p = r.project('sample-executor'), file = join(r.governance, 'registry/projects', p.id + '.json');
+  const contract = JSON.parse(readFileSync(file, 'utf8')), pointer = contract.governance.releaseAuthorization;
+  r.c = r.controller();
+  const ctx = { id: p.id, generation: r.store.acquireLease(p.id, r.c.instanceId, r.clock, 60000).generation };
+  const read = () => readProjectGrant(r.c, ctx, p.decl, { path: p.repo });
+  const save = () => writeFileSync(file, JSON.stringify(contract));
+  assert.equal((await read()).ownerManaged, true);
+  pointer.record = pointer.source;
+  pointer.source = 'AGENTS.md#release';
+  pointer.executor = 'aiworks';
+  save();
+  assert.deepEqual(authorityPaths(r.c, p.decl).sort(), ['AGENTS.md', 'deploy/AGENTS.md']);
+  assert.equal((await read()).record.project, p.id);
+  pointer.executor = 'owner';
+  save();
+  assert.equal((await read()).ownerManaged, true);
+  await releasePass(r.c);
+  assert.equal(r.store.get('SELECT COUNT(*) AS n FROM releases').n, 0);
 });
 
 test('after an integration repair a candidate is classified by its own change, while preflight still classifies everything since the live revision', { skip: skipWithoutSqlite }, async (t) => {
