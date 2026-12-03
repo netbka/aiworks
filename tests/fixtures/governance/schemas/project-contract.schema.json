@@ -61,7 +61,8 @@
       "$comment": "AIWorks web build tasks (docs/SUPERVISOR.md section 11): the only origins on which a task with web.mode build may change pages. Absent means none.",
       "type": "object", "required": ["buildOrigins"],
       "properties": {
-        "buildOrigins": { "type": "array", "uniqueItems": true, "maxItems": 16, "items": { "type": "string", "pattern": "^https?://[^/?#@\\s]+$" } }
+        "buildOrigins": { "type": "array", "uniqueItems": true, "maxItems": 16, "items": { "type": "string", "pattern": "^https?://[^/?#@\\s]+$" } },
+        "deployEnv": { "type": "boolean", "$comment": "true: build tasks may declare web.deployEnv (credential references the implementer run gets as environment variables). Absent or false: refused with WEB_DEPLOY_ENV_NOT_ALLOWED." }
       },
       "additionalProperties": false
     },
