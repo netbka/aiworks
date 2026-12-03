@@ -136,6 +136,19 @@ export function recordedRemoteMerge(store, campaignId, row, declaration) {
     .some(({ detail }) => (detail.local === undefined || detail.local === false) && /^[a-f0-9]{40}$/.test(detail.mergeCommit ?? ''));
 }
 
+/** A terminal local-work receipt can outlive the installation's choice of trusted main. */
+function recordedLocalWorkMerge(store, id, row, declaration) {
+  if (!/^aiworks-work:[1-9]\d*$/.test(row.pr_url ?? '') || !/^[a-f0-9]{40}$/.test(row.verified_sha) ||
+      !store.get("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'main_ledger'")) return false;
+  const receipt = store.get(`SELECT m.new_tip FROM main_ledger m JOIN journal j ON j.campaign_id = m.campaign_id
+    AND json_extract(j.detail, '$.task') = m.task_id AND json_extract(j.detail, '$.sha') = m.verified_sha
+    AND json_extract(j.detail, '$.mergeCommit') = m.new_tip
+    WHERE m.kind = 'gate-merge' AND m.repository = ? AND m.campaign_id = ? AND m.task_id = ? AND m.verified_sha = ?
+    AND j.kind = 'merged' AND json_type(j.detail, '$.local') = 'true' AND json_extract(j.detail, '$.url') = ?`,
+  targetOf(declaration), id, row.task_id, row.verified_sha, row.pr_url);
+  return /^[a-f0-9]{40}$/.test(receipt?.new_tip ?? '');
+}
+
 /**
  * Who holds a domain that overlaps `domain`, computed from existing rows, never from a lock table (ADAPTIVE_SCHEDULER 4.3):
  * - an open implement operation, in any campaign: it is writing ('writing'). A cancelled or finished campaign's run holds
@@ -170,6 +183,7 @@ export function domainHolders(store, { campaignId, taskId, domain }, { integrate
       const reason = writing.has(spec.id) ? 'writing'
         : !terminal && ACTIVE.has(row.state) ? 'unintegrated'
           : row.state === 'done' && row.verified_sha && !unmergeable && !integrated(c.id, row, c.declaration) ? 'published-unmerged' : null;
+      if (reason === 'published-unmerged' && terminal && recordedLocalWorkMerge(store, c.id, row, c.declaration)) continue;
       if (reason) holders.push({ campaignId: c.id, taskId: spec.id, reason });
     }
   }

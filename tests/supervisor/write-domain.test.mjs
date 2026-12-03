@@ -172,7 +172,7 @@ test('a head the local merge gate recorded as merged releases its domain after m
   const candidate = { campaignId: 'mine', taskId: 'M', domain: domainOf(mine, mine.tasks[0]) };
   for (const [id, sha] of [['merged', 'd'.repeat(40)], ['unrecorded', 'f'.repeat(40)]]) {
     campaignStart(store, declaration({ campaignId: id, tasks: [commitTask('X', 951, { writes: ['src/'], goal: `Produce X in ${id}.` })] }));
-    store.patch('tasks', { campaign_id: id, task_id: 'X' }, store.task(id, 'X').version, { state: 'done', verified_sha: sha, pr_url: `aiworks-work:${id}` }, Date.now());
+    store.patch('tasks', { campaign_id: id, task_id: 'X' }, store.task(id, 'X').version, { state: 'done', verified_sha: sha, pr_url: id === 'merged' ? 'aiworks-work:1' : 'aiworks-work:2' }, Date.now());
     store.patch('campaigns', { id }, store.campaign(id).version, { control: 'finished' }, Date.now());
   }
   // Main re-rooted: the ledger is anchored on today's main, and the gate's merge commit of 'merged' is not on it any more.
@@ -182,6 +182,16 @@ test('a head the local merge gate recorded as merged releases its domain after m
     campaignId: 'merged', taskId: 'X', verifiedSha: 'd'.repeat(40), now: Date.now() }).recorded, true);
   assert.deepEqual(domainHolders(store, candidate, inputs).map((h) => `${h.campaignId}:${h.reason}`), ['unrecorded:published-unmerged'],
     'the recorded gate merge counts as integrated; a published head never recorded as merged keeps its domain');
+
+  const remote = new Controller({ store, config: { ...config, selfHosting: { ...config.selfHosting, trustedMain: 'origin' } },
+    dataDir: env.dataDir, fault: null, sampler: { sample: () => null } });
+  const holds = () => domainHolders(store, candidate, remote.admissionInputs()).map((h) => h.campaignId).sort();
+  const receipt = { task: 'X', sha: 'd'.repeat(40), url: 'aiworks-work:1', local: true, mergeCommit: 'e'.repeat(40) };
+  store.journal('merged', 'merged', { ...receipt, mergeCommit: 'f'.repeat(40) }, Date.now());
+  assert.deepEqual(holds(), ['merged', 'unrecorded'], 'a receipt for a different merge cannot release the hold');
+  store.journal('merged', 'merged', receipt, Date.now());
+  assert.deepEqual(holds(), ['unrecorded'], 'the matching ledger and journal release the hold after switching to origin');
+  assert.equal(remote.inBase(store.campaign('merged').declaration, receipt.sha), false);
 });
 
 test('an exact recorded remote merge releases only its historical write hold after restart', (t) => {
