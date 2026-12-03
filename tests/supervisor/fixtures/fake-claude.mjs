@@ -29,7 +29,7 @@ appendFileSync(callsFile, `${JSON.stringify({ role, sessionId, cwd: process.cwd(
   autoMemoryDisabled: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY === '1', subagentModel: process.env.CLAUDE_CODE_SUBAGENT_MODEL ?? null,
   gitBashPath: process.env.CLAUDE_CODE_GIT_BASH_PATH ?? null, inheritedProbe: process.env.CLAUDE_CODE_PROBE_INHERITED ?? null,
   // The deploy environment's names only (deploy-env.mjs); its values never go to this record.
-  deployEnv: Object.keys(process.env).filter((key) => /^(ELMA_(TEST|PROD)_|DEPLOY_ALLOW_PROD$)/i.test(key)).sort(), at: Date.now() })}\n`);
+  deployEnv: Object.keys(process.env).filter((key) => /^(ELMA_(TEST|PROD|DEV2)_|DEPLOY_ALLOW_PROD$)/i.test(key)).sort(), at: Date.now() })}\n`);
 
 const git = (...gitArgs) => spawnSync('git', gitArgs, { encoding: 'utf8', windowsHide: true }).stdout.trim();
 const emit = (body, code = 0) => { process.stdout.write(JSON.stringify(body)); process.exit(code); };

@@ -37,6 +37,8 @@ const ALLOWED = [
   ['src/dashboard/shared-knowledge.mjs', "run('merge', '--quiet', '--no-edit', '-X', 'theirs'",
     "the shared-knowledge branch merged into the operator's own clone for it; no project, no release"],
   ['src/dashboard/shared-knowledge.mjs', "run('merge', '--abort')", 'undoing that merge when it fails'],
+  ['src/supervisor/deploy-tool.mjs', 'async function deploy({ server: tier, archive }) {',
+    "a build worker's deploy tool (aiworks#64): a managed platform's own deploy command for a task's declared deployEnv under its registry switch; no AIWorks release"],
 ];
 
 /** Every match of a rule in one file's text: [{ file, line, rule, text }]. Matches under release/ are allowed. */

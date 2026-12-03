@@ -16,6 +16,7 @@ import * as gitA from './adapters/git.mjs';
 import * as github from './adapters/github.mjs';
 import { authorityDigest, canonicalJson, executorOrder, overlayGovernance, projectGovernance, webBuildOrigins, webBuildRefusal, webDeployEnvRefusal, webDeployProdGranted } from './campaign.mjs';
 import { deployEnvNames, deployEnvSpec, redactAbandonedRun } from './deploy-env.mjs';
+import { deployToolPrompt, deployToolSettings, finishDeployTool, readDeployEvents } from './deploy-tool.mjs';
 import { localProjectName, resolveCheckout, resolveLocalProject } from './project-connect.mjs';
 import { admissionBudget } from './api.mjs';
 import { currentSettings, effectiveLimits, projectOf, protectedAreasFor, protectedPaths } from './project-settings.mjs';
@@ -26,7 +27,7 @@ import { ACCOUNT_SCOPED, PROFILE_RECHECK_MS, accountAfterRun, accountFull, accou
 import { BEYOND_RULE, beyondConstraint, domainOf, outsideWrites, recordedRemoteMerge, writeDomainConstraint } from './work-ownership.mjs';
 import { adjustFanout, admissionCheck, classifyRun, fanoutBound, hostCeiling, hostPressure, orderCandidates, schedulerEnabled, thrashing } from './scheduler.mjs';
 import { gatePauseOn, hostSamplerFor, pressureThresholds } from './host.mjs';
-import { totalmem } from 'node:os';
+import { homedir, totalmem } from 'node:os';
 import { cleans, cleanupSettings, createStackSweeper, inside, openOperations, runningBatches, runningRefreshes, workerJobLimits } from './host-safety.mjs';
 import { containsSecret, coordinatorTick, LANE as COORDINATOR_LANE } from './coordinator.mjs';
 import { ANCHOR, MAX_DOCUMENT_BYTES, parseReference, resolveSection } from './reading.mjs';
@@ -1471,6 +1472,7 @@ export class Controller {
       if (!['stopped', 'not-running'].includes(stopped)) { this.blockOwnership(ctx, op, stopped); return; }
       // A stopped build run never reached its runner's own redaction (deploy-env.mjs).
       redactAbandonedRun(op.run_dir);
+      this.journalDeployTool(ctx, op);
       this.fenced(ctx, () => {
         this.store.updateOperation(op.id, { state: 'abandoned', outcome: { class: 'cancelled', detail: stopped } }, this.now());
         const task = this.store.task(ctx.id, op.task_id);
@@ -1515,6 +1517,7 @@ export class Controller {
     if (!['stopped', 'not-running'].includes(stopped)) { this.blockOwnership(ctx, op, stopped); return; }
     if (readJsonIfExists(join(op.run_dir, 'result.json'))) return; // finished meanwhile; consume next tick
     redactAbandonedRun(op.run_dir);
+    this.journalDeployTool(ctx, op);
     this.applyOutcome(ctx, op, { class: 'lost', detail: `runner heartbeat stale; ${stopped}`, receipt: { measured: false } });
   }
 
@@ -1708,6 +1711,18 @@ export class Controller {
     return taskId === PLAN_TASK ? 0 : (specOf(this.store, ctx.id, taskId).acceptance ?? []).length;
   }
 
+  /**
+   * The run's deploy tool calls (deploy-tool.mjs), journaled once after its processes have stopped: tool, server, Solution,
+   * archive sha256, exit code, or interrupted. Read, journaled under the lease, then marked journaled; never throws.
+   */
+  journalDeployTool(ctx, op) {
+    try {
+      const events = readDeployEvents(op.run_dir);
+      if (events.length) this.fenced(ctx, () => { for (const event of events) this.store.journal(ctx.id, 'deploy-tool-call', { op: op.id, ...event }, this.now()); });
+      finishDeployTool(op.run_dir);
+    } catch (error) { this.log(`deploy tool events of ${op.id} not journaled: ${String(error?.message ?? error).slice(0, 200)}`); }
+  }
+
   consume(ctx, op, run) {
     const external = readJsonIfExists(join(op.run_dir, 'spec.json'))?.externalContainment;
     if (run.containment !== 'windows-job-v1' || run.containmentStopped !== true ||
@@ -1720,9 +1735,11 @@ export class Controller {
         return;
       }
       redactAbandonedRun(op.run_dir);
+      this.journalDeployTool(ctx, op);
       this.applyOutcome(ctx, op, { class: 'lost', detail: 'run has no confirmed process containment', receipt: { measured: false } });
       return;
     }
+    this.journalDeployTool(ctx, op);
     const decl = this.store.campaign(ctx.id).declaration, executor = decl.executor;
     const broker = readJsonIfExists(join(op.run_dir, 'spec.json'))?.codeBroker;
     let outcome = executors.classify({
@@ -4113,6 +4130,9 @@ export class Controller {
         prodGranted: webDeployProdGranted(decl.target.repository, this.governanceRoot),
         credentialStore: this.config.browserLogin?.credentialStore, sessionId }) : null;
       if (deployEnv) prompt += `\nDeploy environment: this run's process environment holds ${deployEnvNames(deployEnv).join(', ')} for the platform's deploy command. Never print, echo or report their values.\n`;
+      // Its deploy tools (deploy-tool.mjs): only for this run, and only when the operator set them up on this host.
+      const deployTool = deployEnv ? deployToolSettings(this.config.deployTool) : null;
+      if (deployEnv) prompt += deployToolPrompt(deployEnv, Boolean(deployTool));
       const timeoutMs = (kind === 'verify' ? decl.executor.verifierTimeoutMinutes : decl.executor.implementerTimeoutMinutes) * 60_000;
 
       // The run directory is written before the durable record; an unrecorded directory is never launched.
@@ -4176,7 +4196,8 @@ export class Controller {
         repository: decl.target.repository, ghCommand: this.cmd.gh, projectSettings: settings.ok ? settings.stdout : null,
         web: spec.web ?? null, chromeCommand: this.cmd.chrome,
         browserLogin: browserLoginSettings(spec.web, this.config.browserLogin),
-        timeoutMs, profileHome, stage: this.stageOf(decl, task.task_id, kind) });
+        timeoutMs, profileHome, stage: this.stageOf(decl, task.task_id, kind),
+        deployTool: deployTool ? { settings: deployTool, runId: sessionId, home: homedir() } : null });
       if (codePolicy && kind === 'verify' && spec.deliverable === 'commit' && !proof) {
         writeFileSync(join(runDir, 'code-check-spec.json'), JSON.stringify({ operationId: opId, sessionId, packetDigest: digest,
           workspace, targetSha, argv: invocation.argv, command: codePolicy.verificationCommand }), { flag: 'wx' });

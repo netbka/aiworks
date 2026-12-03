@@ -9,8 +9,12 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { tokenStoreFrom, validTokenRef } from './token-store.mjs';
 
-/** The only names a task may declare: sign-in, API token and its issuing host, and SSH of a TEST or PROD server. */
-export const DEPLOY_ENV_KEY = /^ELMA_(TEST|PROD)_(ADMIN_EMAIL|ADMIN_PASSWORD|TOKEN|CREDENTIAL_HOST|SSH_LOGIN|SSH_PASS)$/;
+/**
+ * The only names a task may declare: sign-in, API token and its issuing host, and SSH of a TEST or PROD server. DEV2 is
+ * a source to export from only (deploy-tool.mjs), so it may name its API token and issuing host and nothing else.
+ */
+export const DEPLOY_ENV_KEY = /^ELMA_(TEST|PROD|DEV2)_(ADMIN_EMAIL|ADMIN_PASSWORD|TOKEN|CREDENTIAL_HOST|SSH_LOGIN|SSH_PASS)$/;
+const EXPORT_ONLY = /^ELMA_DEV2_(TOKEN|CREDENTIAL_HOST)$/;
 export const ALLOW_PROD = 'DEPLOY_ALLOW_PROD';
 /** Every name the deploy command reads. No worker inherits one of them from the supervisor's own environment. */
 export const deployEnvName = (key) => DEPLOY_ENV_KEY.test(key) || key === ALLOW_PROD;
@@ -28,8 +32,8 @@ export function deployEnvProblem(web) {
   const env = web.deployEnv;
   if (!plainObject(env) || !Object.keys(env).length) return 'deployEnv must be an object of { NAME: reference }';
   const keys = Object.keys(env);
-  const bad = keys.find((key) => !DEPLOY_ENV_KEY.test(key));
-  if (bad !== undefined) return `deployEnv names ${JSON.stringify(bad.slice(0, 80))}, which is not ELMA_TEST_* or ELMA_PROD_* of ADMIN_EMAIL, ADMIN_PASSWORD, TOKEN, CREDENTIAL_HOST, SSH_LOGIN or SSH_PASS`;
+  const bad = keys.find((key) => !DEPLOY_ENV_KEY.test(key) || key.startsWith('ELMA_DEV2_') && !EXPORT_ONLY.test(key));
+  if (bad !== undefined) return `deployEnv names ${JSON.stringify(bad.slice(0, 80))}, which is not ELMA_TEST_* or ELMA_PROD_* of ADMIN_EMAIL, ADMIN_PASSWORD, TOKEN, CREDENTIAL_HOST, SSH_LOGIN or SSH_PASS, nor ELMA_DEV2_TOKEN or ELMA_DEV2_CREDENTIAL_HOST`;
   const ref = keys.find((key) => !validTokenRef(env[key]));
   if (ref !== undefined) return `deployEnv.${ref} must be a credential reference (letters, digits, . _ - joined by / or :), never a value`;
   // The issuing host is how a run proves which server the other values belong to (resolveDeployEnv), so it is required.
@@ -61,8 +65,8 @@ export const deployEnvNames = (spec) => [...Object.keys(spec.refs).sort(), ...(s
 
 const refused = (code, message) => Object.assign(new Error(`${code}: ${message}`), { code });
 
-// The host that issued the API token, as an origin: a URL, or a bare host[:port] read as HTTPS.
-function hostOrigin(value) {
+/** The host that issued the API token, as an origin: a URL, or a bare host[:port] read as HTTPS. Null when invalid. */
+export function hostOrigin(value) {
   try {
     const url = new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(value) ? value : `https://${value}`);
     if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) return null;
@@ -100,7 +104,7 @@ export function resolveDeployEnv(spec, store) {
 
 // The issuing host is one of the task's declared pages, already in its scope and report; every other value is cut, raw and
 // JSON-escaped (once and twice: a transcript may hold a tool result's JSON inside a JSON line), longest first.
-const secretsOf = (env) => [...new Set(Object.entries(env).filter(([key]) => DEPLOY_ENV_KEY.test(key) && !key.endsWith('_CREDENTIAL_HOST'))
+export const secretsOf = (env) => [...new Set(Object.entries(env).filter(([key]) => DEPLOY_ENV_KEY.test(key) && !key.endsWith('_CREDENTIAL_HOST'))
   .flatMap(([, value]) => { const once = JSON.stringify(value).slice(1, -1); return [value, once, JSON.stringify(once).slice(1, -1)]; }))]
   .sort((a, b) => b.length - a.length);
 
