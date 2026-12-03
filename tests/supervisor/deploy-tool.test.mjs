@@ -38,7 +38,7 @@ function setup(t) {
   const config = { scratch, state, runId: 'run-1', home: dir, node: process.execPath, elmaWorktree: worktree,
     elmaTaskId: 'aiworks-deploy', packer: { command: [process.execPath, join(here, 'fixtures', 'fake-packer.mjs')], hostEnv: 'PACKER_HOST', tokenEnv: 'PACKER_TOKEN' } };
   // Only what a child needs to start, never the host's own deploy names: a host with DEPLOY_ALLOW_PROD set must not matter.
-  const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|HOME|USERPROFILE|GIT_.*)$/i.test(key)));
+  const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|HOME|USERPROFILE)$/i.test(key)));
   const tools = (extra = {}) => createDeployTools(config, { ...base, ...logs, ...VALUES, ...extra });
   return { dir, runDir, state, worktree, scratch, tools, pm: () => lines(logs.FAKE_PM_LOG), elma: () => lines(logs.FAKE_ELMA_LOG) };
 }

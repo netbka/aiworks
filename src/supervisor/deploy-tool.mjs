@@ -377,8 +377,16 @@ export function createDeployTools(config, env = process.env) {
         let alive = !(Number.isInteger(pid) && pid > 0);
         if (!alive) { try { process.kill(pid, 0); alive = true; } catch (probe) { alive = probe.code === 'EPERM'; } }
         if (alive) throw refusal('Another deploy is running in the platform worktree; try again later.');
+        // Moved aside, then checked: if another caller replaced the stale lock meanwhile, its fresh lock goes back.
         const aside = `${file}.stale-${nonce}`;
-        try { renameSync(file, aside); rmSync(aside, { force: true }); } catch { /* another caller moved it first */ }
+        try { renameSync(file, aside); } catch { continue; }
+        let moved = '';
+        try { moved = readFileSync(aside, 'utf8'); } catch { /* unreadable */ }
+        if (moved !== owner) {
+          try { renameSync(aside, file); } catch { /* the lock was taken again; leave the moved one for the operator */ }
+          throw refusal('Another deploy is running in the platform worktree; try again later.');
+        }
+        rmSync(aside, { force: true });
       }
     }
     throw refusal('The platform worktree deploy lock could not be taken.');
@@ -483,7 +491,7 @@ export function readDeployEvents(runDir) {
     if (item.phase === 'start' && calls.has(key)) continue;
     calls.set(key, { ...item, interrupted: item.phase === 'start' });
   }
-  return [...calls.values()].map((item) => ({ tool: item.tool, server: ['dev2', 'test', 'prod'].includes(item.server) ? item.server : null,
+  return [...calls.values()].map((item) => ({ ...(/^[a-f0-9]{16}$/.test(item.id ?? '') ? { id: item.id } : {}), tool: item.tool, server: ['dev2', 'test', 'prod'].includes(item.server) ? item.server : null,
     origin: hostOrigin(item.origin ?? '') ?? null, code: CODE.test(item.code ?? '') ? item.code : null,
     exitCode: Number.isInteger(item.exitCode) ? item.exitCode : null, ...(item.interrupted ? { interrupted: true } : {}),
     ...(item.tool === 'deploy' ? { archiveSha256: /^[a-f0-9]{64}$/.test(item.archiveSha256 ?? '') ? item.archiveSha256 : null,
@@ -501,7 +509,7 @@ export function finishDeployTool(runDir) {
   let names = [];
   try { names = readdirSync(state); } catch { return; }
   for (const name of names) {
-    if (/^(solution-tokens\.json|archives|stage-.*|deploy-.*|unpack-.*)$/.test(name)) rmSync(join(state, name), { recursive: true, force: true });
+    if (/^(solution-tokens\.json|archives|stage-.*|deploy-.*|unpack-.*|unreadable-.*)$/.test(name)) rmSync(join(state, name), { recursive: true, force: true });
   }
 }
 
