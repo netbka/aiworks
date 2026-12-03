@@ -110,9 +110,40 @@ function recordCoverage(c, ctx, row) {
 function waiting(c, ctx, task, destination, reason, eligibility = null) {
   c.fenced(ctx, () => {
     const detail = { task: task?.task_id ?? null, sha: task?.verified_sha ?? null, destination, reason, eligibility };
-    const last = c.store.get("SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'release-waiting' ORDER BY seq DESC LIMIT 1", ctx.id)?.detail;
-    if (JSON.stringify(last) !== JSON.stringify(detail)) c.store.journal(ctx.id, 'release-waiting', detail, c.now());
+    const last = c.store.get("SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'release-waiting' ORDER BY seq DESC LIMIT 1", ctx.id);
+    if (JSON.stringify(last?.detail) !== JSON.stringify(detail)) c.store.journal(ctx.id, 'release-waiting', detail, c.now());
   });
+}
+
+// A campaign's past release plan describes that release. Settings needs the project's latest authority read, including failures.
+function recordGrantCheck(c, ctx, decl, grant) {
+  const project = decl.target.projectId;
+  const detail = { project, repository: decl.target.repository.toLowerCase() };
+  if (grant.reason || !grant.record) {
+    const reason = grant.reason ?? '';
+    detail.problem = grant.ownerManaged ? 'owner-managed-release'
+      : reason.startsWith('there is no release record at ') ? 'grant-file-missing'
+      : reason === 'Release authority is not a structured grant' || reason === 'the record is not valid JSON' ? 'invalid-grant-format'
+      : 'grant-unavailable';
+  } else {
+    const { version, grantedAt, expiresAt, destinations } = grant.record;
+    Object.assign(detail, { source: grant.pointer.source, authoritySource: grant.pointer.authoritySource, approval: grant.pointer.approval, digest: grant.digest, version, grantedAt, expiresAt,
+      destinations: destinations.filter((d) => d.kind === 'deploy').map((d) => d.id) });
+  }
+  c.fenced(ctx, () => {
+    const last = c.store.get(`SELECT j.kind, j.detail FROM journal j JOIN campaigns ca ON ca.id = j.campaign_id
+      WHERE j.kind IN ('release-grant-checked','publish-skipped','publish-finished')
+      AND lower(json_extract(ca.declaration, '$.target.repository')) = ? ORDER BY j.seq DESC LIMIT 1`, detail.repository);
+    if (last?.kind !== 'release-grant-checked' || JSON.stringify(last.detail) !== JSON.stringify(detail)) c.store.journal(ctx.id, 'release-grant-checked', detail, c.now());
+  });
+}
+
+async function checkedGrant(c, ctx, decl, repo, options) {
+  let grant;
+  try { grant = await readProjectGrant(c, ctx, decl, repo, options); }
+  catch (error) { grant = { reason: String(error.message) }; }
+  recordGrantCheck(c, ctx, decl, grant);
+  return grant;
 }
 
 function ownRuntime(c, decl, repo) {
@@ -216,7 +247,7 @@ async function drive(c, ctx, initial, repo) {
   if (!c.fenced(ctx, () => releaseCommandsStopped({ dataDir: c.dataDir, release: row }))) throw new Error('Prior release process ownership is unresolved');
   c.fenced(ctx, () => c.store.run('INSERT OR REPLACE INTO release_activity VALUES (?, ?, ?, ?, ?)', row.id, ctx.id, c.instanceId, ctx.generation, c.now()));
   try {
-    const fresh = async () => { try { return await readProjectGrant(c, ctx, decl, repo); } catch (error) { return { reason: String(error.message) }; } };
+    const fresh = () => checkedGrant(c, ctx, decl, repo);
     let grant = await fresh();
     const newest = newestMerge(c, row.project, repo, grant.base);
     if (newest && (newest.campaign_id !== row.campaign_id || newest.detail.sha !== row.verified_sha)) {
@@ -321,6 +352,7 @@ function publishGate(c, ctx, row, repo) {
   const campaign = c.store.campaign(ctx.id);
   if (!['registered', 'finished'].includes(campaign.control) || maintenance(c)) return 'Admissions are paused';
   if (c.unmergedRevision()) return 'Release requires the trusted merged runtime';
+  if (projectReleasePointer(c, campaign.declaration)) return 'The project registry now governs this release';
   const task = c.store.task(ctx.id, row.task_id), spec = specsOf(c.store, ctx.id, campaign.declaration).get(row.task_id);
   const evidence = task && spec ? taskEvidence(c, campaign, task, spec) : null;
   if (!evidence || evidence.verdict !== 'accepted' || evidence.targetSha !== row.verified_sha || task.state !== 'done' || task.verified_sha !== row.verified_sha ||
@@ -522,6 +554,7 @@ async function releaseSteps(c) {
   const projects = new Map();
   for (const campaign of c.store.all("SELECT * FROM campaigns WHERE control IN ('registered', 'finished') ORDER BY created_at DESC")) {
     const target = campaign.declaration?.target;
+    if (!target?.repository || target.projectId === 'aiworks' || c.selfHosted(target.repository)) continue;
     const key = [target?.repository, target?.projectId, target?.baseBranch].join('\0');
     if (!projects.has(key)) projects.set(key, []);
     projects.get(key).push(campaign);
@@ -534,9 +567,15 @@ async function releaseSteps(c) {
     if (!choice) continue;
     const ctx = context(c, choice.campaign.id);
     if (!ctx) continue;
+    if (choice.error) {
+      recordGrantCheck(c, ctx, choice.campaign.declaration, { reason: choice.error });
+      continue;
+    }
     if (!choice.merging) {
       // Only the grant is recorded: a campaign without a merge has nothing to release.
-      try { await readProjectGrant(c, ctx, choice.campaign.declaration, choice.repo, { fresh: false }); }
+      try {
+        await checkedGrant(c, ctx, choice.campaign.declaration, choice.repo, { fresh: false });
+      }
       catch (error) { c.log(`release grant of ${choice.campaign.declaration.target.projectId ?? choice.campaign.id}: ${error.message}`); }
       continue;
     }
@@ -565,7 +604,8 @@ async function releaseCandidate(c, campaigns, merging) {
       chosen = campaigns.find((campaign) => campaign.id === newest?.campaign_id) ?? lead;
     }
   } catch (error) {
-    if (!merging.has(lead.id)) { c.log(`release grant of ${decl?.target?.projectId ?? lead.id}: ${error.message}`); return null; }
+    c.log(`release grant of ${decl?.target?.projectId ?? lead.id}: ${error.message}`);
+    return { campaign: lead, error: String(error.message) };
   }
   if (merging.has(chosen.id)) return { campaign: chosen, merging: true };
   return pointer ? { campaign: chosen, merging: false, repo } : null;
@@ -584,7 +624,7 @@ async function releaseCampaign(c, ctx, campaign) {
       if (row) { launch(c, ctx, row, repo); return true; }
       return false;
     }
-    const grant = await readProjectGrant(c, ctx, decl, repo, { fresh: false });
+    const grant = await checkedGrant(c, ctx, decl, repo, { fresh: false });
     if (grant.reason) { waiting(c, ctx, null, null, grant.reason); return false; }
     const newest = newestMerge(c, decl.target.projectId, repo, grant.base);
     if (newest?.campaign_id !== campaign.id) return false;

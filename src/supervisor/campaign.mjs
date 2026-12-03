@@ -15,16 +15,33 @@ import { OverlayError, validateOverlayEntry } from './local-overlay.mjs';
 import { LOCAL_SOURCES } from './local-candidates.mjs';
 
 // The registry's own schema (governance provider's schemas/project-contract.schema.json, read from the governance root),
-// compiled once per root on first use: it alone decides which registry fields are legal.
+// The provider may update the schema in place while the supervisor is running.
 const projectContracts = new Map();
+const projectContractValidator = (root) => {
+  const bytes = readFileSync(join(root, 'schemas', 'project-contract.schema.json'), 'utf8');
+  const cached = projectContracts.get(root);
+  if (cached?.bytes === bytes) return cached.validate;
+  const validate = new Ajv2020({ allErrors: true }).compile(JSON.parse(bytes));
+  projectContracts.set(root, { bytes, validate });
+  return validate;
+};
 const contractSchemaErrors = (contract, root) => {
-  if (!projectContracts.has(root)) {
-    projectContracts.set(root, new Ajv2020({ allErrors: true })
-      .compile(JSON.parse(readFileSync(join(root, 'schemas', 'project-contract.schema.json'), 'utf8'))));
-  }
-  const validate = projectContracts.get(root);
+  const validate = projectContractValidator(root);
   return validate(contract) ? null : validate.errors;
 };
+
+// Older provider schemas stored the executable record directly in source. In the current schema an omitted executor means owner.
+export function releaseRecordPath(pointer, root) {
+  if (!pointer) return null;
+  const fields = projectContractValidator(requireGovernanceRoot(root)).schema.$defs?.releaseAuthorization?.properties;
+  const explicitExecutor = fields?.executor || Object.hasOwn(pointer, 'executor') || Object.hasOwn(pointer, 'record');
+  if (explicitExecutor && pointer.executor !== 'aiworks') return null;
+  return registryFilePath(explicitExecutor ? pointer.record : pointer.source);
+}
+
+export function registryFilePath(reference) {
+  return reference?.split('#')[0] || null;
+}
 
 const ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;

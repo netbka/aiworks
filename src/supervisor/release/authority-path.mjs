@@ -1,5 +1,5 @@
 // A standing grant is owner authority, never an ordinary worker deliverable.
-import { governanceForContract, registryEntriesFor } from '../campaign.mjs';
+import { governanceForContract, registryEntriesFor, registryFilePath } from '../campaign.mjs';
 import { changedPaths } from '../adapters/git.mjs';
 
 export function authorityPaths(controller, declaration) {
@@ -9,8 +9,8 @@ export function authorityPaths(controller, declaration) {
   const entries = registryEntriesFor(declaration.target.repository, controller.governanceRoot);
   if (entries.length !== 1) throw new Error('The registered project authority is missing or ambiguous');
   governanceForContract(entries[0], controller.governanceRoot, declaration.target.repository);
-  const source = entries[0].governance?.releaseAuthorization?.source;
-  return source ? [source] : [];
+  const grant = entries[0].governance?.releaseAuthorization;
+  return [...new Set([grant?.source, grant?.record].map(registryFilePath).filter(Boolean))];
 }
 
 export function authorityChange(controller, declaration, repo, from, to) {
