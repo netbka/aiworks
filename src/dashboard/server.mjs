@@ -26,6 +26,7 @@ import { applyResult, approvePlan, editPlan, requestPlanAndDo, undoApply, workVi
 import { projectSettingsView, saveProjectSettings } from './project-settings.mjs';
 import { alertsView, saveAlerts } from './alerts.mjs';
 import { knowledgeView, saveKnowledge, usageView } from './knowledge.mjs';
+import { sharedKnowledgeSync } from './shared-knowledge.mjs';
 import { closeImportedIssues, commentWorkItem, createWorkItem, ownerOnly, recordTrustedMain, setWorkItemState, workItemView, workListView } from './work-list.mjs';
 import { connectionsView, EVENT_TYPES, homeView, markReportRead, markSeen, overviewView, readLastSeen, readReports, releasesView, trustedMainView, typedEvents, withReadOnlyStore } from './views.mjs';
 
@@ -59,6 +60,8 @@ function campaignApiRoute(method, path) {
   return read ? { id: read[1], kind: read[2] } : null;
 }
 
+// One shared-knowledge sync per process (shared-knowledge.mjs).
+let sharedSync = null;
 const readConfig = (dataDir) => {
   try { const config = JSON.parse(readFileSync(join(dataDir, 'config.json'), 'utf8')); return config && typeof config === 'object' && !Array.isArray(config) ? config : {}; }
   catch { return {}; }
@@ -325,7 +328,11 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
         if (knowledge) {
           let project = null;
           try { project = decodeURIComponent(knowledge[1]); } catch { /* refused below */ }
-          return send(200, knowledgeView(dataDir, project));
+          // Shared knowledge (shared-knowledge.mjs): the facts other computers wrote are added first, at most every 5 minutes;
+          // the page waits for that at most 5 seconds, and a slower sync shows on the next read.
+          const pending = (sharedSync ??= sharedKnowledgeSync())(dataDir, readConfig(dataDir)).catch(() => null);
+          const shared = await Promise.race([pending, new Promise((done) => { setTimeout(done, 5_000, null).unref?.(); })]);
+          return send(200, { ...knowledgeView(dataDir, project), ...(shared ? { shared: { state: shared.state, at: shared.at, reason: shared.reason ?? null, conflicts: shared.conflicts } } : {}) });
         }
         // Project settings (WP5): the project id is one encoded segment, so `owner%2Fname/settings` is never an Overview.
         const settings = /^\/api\/v2\/projects\/([^/]+)\/settings$/.exec(path);
@@ -510,7 +517,12 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
       // Alert rules (WP6): the caller check runs first, so no program AIWorks started can mute the owner's alerts.
       if (path === '/api/v2/settings/alerts') return send(200, await saveAlerts(dataDir, value, { caller }));
       // Knowledge (WP8): the caller check runs first, so only the owner confirms, edits or sets aside a fact.
-      if (path === '/api/v2/projects/knowledge') return send(200, await saveKnowledge(dataDir, value, { caller }));
+      if (path === '/api/v2/projects/knowledge') {
+        const saved = await saveKnowledge(dataDir, value, { caller });
+        // The owner's act goes to the shared branch at once; a failure leaves it for the next sync.
+        void (sharedSync ??= sharedKnowledgeSync())(dataDir, readConfig(dataDir), { force: true }).catch(() => {});
+        return send(200, saved);
+      }
       // The local work list (UI20): every change runs the caller check first and binds the version and request id it was sent with.
       if (path === '/api/work-list/items') return send(200, await createWorkItem(dataDir, value, { caller }));
       if (path === '/api/work-list/comment') return send(200, await commentWorkItem(dataDir, value, { caller }));

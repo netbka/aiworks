@@ -552,6 +552,21 @@ The worker-context runtime is part of AIWorks: `scripts/lib/worker-context.mjs`,
 
 AIWorks never writes to the governance checkout. The operator updates it by pulling governance provider's main; `scripts/supervisor/deploy.ps1` does this on every deploy (fast-forward only, refusing local changes); `npm run rebuild` never does. With `-Main origin` (the default) a failed pull stops the deploy, as before. With `-Main local` a failed pull keeps the checkout at its current commit and the deploy writes a warning naming that commit; the network is then not on the deploy's critical path, and a governance change takes effect at the next successful pull. Local changes still stop the deploy in both modes. A registry change takes effect for new registrations and dispatches once pulled. The dashboard reads release authorizations once at start, so restart it to pick up such a change.
 
+### Shared knowledge
+
+When the operator runs AIWorks on more than one computer for the same projects, the owner's facts (Knowledge) can be shared through one branch of a private Git repository (`src/dashboard/shared-knowledge.mjs`). It is off unless `config.json` names it:
+
+```json
+"sharedKnowledge": { "checkout": "C:/example/aiworks/.local/knowledge", "branch": "aiworks-knowledge" }
+```
+
+- `checkout` is a plain clone made for this alone and already on `branch` (for a new branch: `git checkout --orphan <branch>` and an empty first commit). It is never the governance checkout, which AIWorks only reads. Each computer clones with its own Git sign-in; no sign-in is copied between computers.
+- The branch holds one file per version of one fact, `knowledge/<project>/<fact id>.v<version>.json`, with the same fields as `project_facts`. Rows stay append-only.
+- A sync fetches the branch and merges it (a merge commit when both sides moved; never a rebase or a force push), adds the rows this computer lacks, writes the rows the branch lacks, commits only valid rows and pushes. A push refused because the branch moved is merged and pushed once more; any other failure keeps the rows local for the next sync.
+- An imported row passes the checks a fact passes when the owner writes it (one line of at most 400 characters, no credential, the project limit, the project matching its folder). If two computers wrote the same version of one fact before they synced, the branch keeps the first; the other stays on its own computer and the import counts a conflict. Nothing is written over.
+- The dashboard syncs when Knowledge is read (at most every 5 minutes, and the page waits for it at most 5 seconds; the answer carries `shared: { state, at, reason, conflicts }`) and right after the owner saves a fact. `node scripts/knowledge-sync.mjs --data <data directory>` syncs once, for the first export.
+- Facts stay what they were: read by Knowledge only, never given to workers, never changing a plan, a declaration or its authority. A step's decision answers stay with their goal: a goal accepted by one computer is never continued by another.
+
 ### Upgrade
 
 The live runtime changes only through this procedure. The supervisor never upgrades itself. Only one session restarts the runtime at a time.
