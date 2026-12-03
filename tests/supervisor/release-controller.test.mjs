@@ -11,10 +11,11 @@ import { Store } from '../../src/supervisor/store.mjs';
 import { Controller } from '../../src/supervisor/controller.mjs';
 import { campaignStart, campaignStatus } from '../../src/supervisor/api.mjs';
 import { releasePass } from '../../src/supervisor/release/controller.mjs';
-import { authorityChange } from '../../src/supervisor/release/authority-path.mjs';
+import { supervisorSnapshot } from '../../src/dashboard/supervisor.mjs';
+import { authorityChange, authorityPaths } from '../../src/supervisor/release/authority-path.mjs';
 import { observeGrant, readProjectGrant } from '../../src/supervisor/release/grant-source.mjs';
 import { parseAuthorization } from '../../src/supervisor/release/authorization.mjs';
-import { acquireLock } from '../../src/supervisor/release/state.mjs';
+import { acquireLock, setReviewOnly } from '../../src/supervisor/release/state.mjs';
 import { declaration, GOVERNANCE, skipWithoutSqlite } from './helpers.mjs';
 
 function git(dir, ...args) {
@@ -135,6 +136,18 @@ test('the production continuation releases two finished projects exactly once an
   for (const p of [one, two]) assert.equal(p.calls().filter((n) => n === 'deploy').length, 1);
   assert.equal(campaignStatus(r.store, older.campaignId, r.clock, { config: r.config }).release.complete, true,
     'the accepted successor delivers included work from an earlier campaign');
+  writeFileSync(join(r.dataDir, 'config.json'), JSON.stringify(r.config));
+  const mode = (p) => supervisorSnapshot(r.dataDir, r.clock).settings.releases.find((item) => item.repository === p.decl.target.repository).mode;
+  const currentGrant = (p) => JSON.parse(readFileSync(join(p.repo, 'deploy/AGENTS.md'), 'utf8'));
+  assert.equal(mode(one), 'auto-release');
+  setReviewOnly(r.store, { project: one.id, destination: 'prod', grantVersion: currentGrant(one).version, now: r.clock });
+  assert.equal(mode(one), 'review-only');
+  assert.equal(mode(two), 'auto-release');
+  writeFileSync(join(two.repo, 'deploy/AGENTS.md'), JSON.stringify({ ...currentGrant(two), classes: { 'app-code': ['app.txt'] } }));
+  git(two.repo, 'add', 'deploy/AGENTS.md'); git(two.repo, 'commit', '-qm', 'change grant without raising its version'); git(two.repo, 'push', '-q', 'origin', 'main');
+  r.clock += 61000;
+  await releasePass(r.c);
+  assert.equal(mode(two), 'review-only');
 });
 
 test('a project given a grant before its first merge has its grant recorded on the first pass, so no cached gate is offered', { skip: skipWithoutSqlite }, async (t) => {
@@ -143,6 +156,12 @@ test('a project given a grant before its first merge has its grant recorded on t
   await releasePass(r.c);
   assert.ok(!r.c.releaseJob, 'nothing is released without a merge');
   assert.equal(r.store.get('SELECT revoked FROM release_grants WHERE project = ?', fresh.id)?.revoked, 0);
+  writeFileSync(join(r.dataDir, 'config.json'), JSON.stringify(r.config));
+  const mode = (now) => supervisorSnapshot(r.dataDir, now).settings.releases.find((item) => item.repository === fresh.decl.target.repository).mode;
+  assert.equal(mode(r.clock), 'auto-release');
+  assert.equal(mode(Date.parse(fresh.record.expiresAt)), 'review-only');
+  r.store.run('UPDATE release_grants SET revoked = 1 WHERE project = ?', fresh.id);
+  assert.equal(mode(r.clock), 'review-only');
 });
 
 test('ordinary worker changes cannot amend standing release authority and grant versions cannot regress or revive', (t) => {
@@ -180,6 +199,35 @@ test('a release pointer removed or replaced while the release base is read autho
     assert.match(grant.reason ?? '', /changed while the release base was read/);
     assert.equal(grant.record, undefined, 'no grant record reaches a deployment');
   }
+});
+
+test('the current registry keeps the owner policy and machine record separate and treats omitted executor as owner', { skip: skipWithoutSqlite }, async (t) => {
+  const r = rig(t), p = r.project('sample-executor');
+  r.c = r.controller();
+  const ctx = { id: p.id, generation: r.store.acquireLease(p.id, r.c.instanceId, r.clock, 60000).generation };
+  const read = () => readProjectGrant(r.c, ctx, p.decl, { path: p.repo });
+  assert.equal((await read()).record.project, p.id);
+  const schemaFile = join(r.governance, 'schemas/project-contract.schema.json');
+  const schema = JSON.parse(readFileSync(schemaFile, 'utf8'));
+  Object.assign(schema.$defs.releaseAuthorization.properties, {
+    executor: { enum: ['owner', 'aiworks'] }, record: { $ref: '#/$defs/projectPath' },
+  });
+  writeFileSync(schemaFile, JSON.stringify(schema));
+  const file = join(r.governance, 'registry/projects', p.id + '.json');
+  const contract = JSON.parse(readFileSync(file, 'utf8')), pointer = contract.governance.releaseAuthorization;
+  const save = () => writeFileSync(file, JSON.stringify(contract));
+  assert.equal((await read()).ownerManaged, true);
+  pointer.record = pointer.source + '#release-record';
+  pointer.source = 'AGENTS.md#release';
+  pointer.executor = 'aiworks';
+  save();
+  assert.deepEqual(authorityPaths(r.c, p.decl).sort(), ['AGENTS.md', 'deploy/AGENTS.md']);
+  assert.equal((await read()).record.project, p.id);
+  pointer.executor = 'owner';
+  save();
+  assert.equal((await read()).ownerManaged, true);
+  await releasePass(r.c);
+  assert.equal(r.store.get('SELECT COUNT(*) AS n FROM releases').n, 0);
 });
 
 test('after an integration repair a candidate is classified by its own change, while preflight still classifies everything since the live revision', { skip: skipWithoutSqlite }, async (t) => {

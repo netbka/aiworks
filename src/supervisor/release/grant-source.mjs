@@ -2,7 +2,7 @@
 // freshly fetched base. Private receipts remember version/digest continuity;
 // neither a worker branch nor a dashboard label supplies release authority.
 import { mkdirSync, readFileSync } from 'node:fs';
-import { governanceForContract, registryEntriesFor } from '../campaign.mjs';
+import { governanceForContract, registryEntriesFor, releaseRecordPath } from '../campaign.mjs';
 import { writeAtomic } from '../proc.mjs';
 import { loadAuthorization, recordDigest, validateAuthorization } from './authorization.mjs';
 import { releasePath } from './paths.mjs';
@@ -19,7 +19,8 @@ export function projectReleasePointer(controller, declaration) {
   const pointer = contract.governance?.releaseAuthorization;
   if (!pointer) return null;
   if (typeof pointer.source !== 'string' || typeof pointer.approval !== 'string') throw new Error('Release authority needs its project source and owner approval reference');
-  return { project: contract.id, repository, source: pointer.source, approval: pointer.approval };
+  return { project: contract.id, repository, source: releaseRecordPath(pointer, controller.governanceRoot),
+    authoritySource: pointer.source, approval: pointer.approval };
 }
 
 /** Called inside the campaign fence. Remember revocation even when the grant cannot admit new work. */
@@ -56,11 +57,12 @@ export function observeGrant(store, pointer, loaded, now) {
 function currentPointer(controller, declaration) {
   try { return projectReleasePointer(controller, declaration); } catch { return null; }
 }
-const samePointer = (a, b) => Boolean(a && b) && a.project === b.project && a.repository === b.repository && a.source === b.source && a.approval === b.approval;
+const samePointer = (a, b) => Boolean(a && b) && a.project === b.project && a.repository === b.repository && a.source === b.source && a.authoritySource === b.authoritySource && a.approval === b.approval;
 
 export async function readProjectGrant(controller, ctx, declaration, repo, { fetch = true, fresh = true } = {}) {
   const pointer = projectReleasePointer(controller, declaration);
   if (!pointer) return { reason: 'No standing release grant is registered for this project', absent: true };
+  if (!pointer.source) return { reason: 'The registry assigns this release to the owner', ownerManaged: true };
   // Fresh by default: the release job runs beside the controller's passes, and the base it reads authorizes a deploy. The
   // release pass passes fresh: false and takes the base its pass shares, since it only plans a release, and the job reads
   // the grant afresh before it deploys. The read is bounded and runs before the fence (aiworks#140); a failed one
