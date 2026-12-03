@@ -22,6 +22,16 @@ const SOURCE = fileURLToPath(new URL('../../../', import.meta.url));
 const POLL_MS = 60_000;
 const leaseOf = (c, ctx) => ({ instanceId: c.instanceId, generation: ctx.generation });
 const maintenance = (c) => existsSync(join(c.dataDir, '..', 'runtime-maintenance.lock')) || existsSync(join(c.dataDir, 'STOP'));
+// The release pass polls every project each minute, including projects whose old campaigns name a repository AIWorks
+// no longer keeps a checkout of. Their grant error is logged when it first appears or changes, not on every poll.
+const grantErrors = new WeakMap();
+const logGrantError = (c, project, message) => {
+  if (!grantErrors.has(c)) grantErrors.set(c, new Map());
+  const seen = grantErrors.get(c);
+  if (seen.get(project) === message) return;
+  seen.set(project, message);
+  c.log(`release grant of ${project}: ${message}`);
+};
 const runGit = (c, repo, args) => git.exec(c.cmd.git, args, { cwd: repo.path, timeoutMs: 30_000 });
 const ancestor = (c, repo, from, to) => Boolean(from && to && git.isAncestor({ git: c.cmd.git, path: repo.path, ancestor: from, descendant: to }));
 /**
@@ -604,9 +614,10 @@ async function releaseCandidate(c, campaigns, merging) {
       chosen = campaigns.find((campaign) => campaign.id === newest?.campaign_id) ?? lead;
     }
   } catch (error) {
-    c.log(`release grant of ${decl?.target?.projectId ?? lead.id}: ${error.message}`);
+    logGrantError(c, decl?.target?.projectId ?? lead.id, error.message);
     return { campaign: lead, error: String(error.message) };
   }
+  grantErrors.get(c)?.delete(decl?.target?.projectId ?? lead.id);
   if (merging.has(chosen.id)) return { campaign: chosen, merging: true };
   return pointer ? { campaign: chosen, merging: false, repo } : null;
 }
