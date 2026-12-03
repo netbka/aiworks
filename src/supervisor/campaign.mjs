@@ -604,6 +604,12 @@ export function webDeployEnvRefusal(repository, task, governanceRoot) {
     : `task ${task.id} declares web.deployEnv, which the governance registry entry of ${repository} does not allow (web.deployEnv: true)`;
 }
 
+/** Whether the project's registry entry grants PROD deploys to its build tasks: `"web": { "deployProd": true }`. */
+export function webDeployProdGranted(repository, governanceRoot) {
+  const entries = registryEntries(join(requireGovernanceRoot(governanceRoot), 'registry', 'projects'), String(repository ?? ''));
+  return entries.length === 1 && entries[0]?.web?.deployEnv === true && entries[0]?.web?.deployProd === true;
+}
+
 /** A new campaign's tasks may declare web.deployEnv only when its project's registry entry allows it (WEB_DEPLOY_ENV_NOT_ALLOWED). */
 export function assertWebDeployEnv(declaration, governanceRoot) {
   for (const task of Array.isArray(declaration?.tasks) ? declaration.tasks : []) {

@@ -47,7 +47,7 @@ async function finish(failure) {
   clearInterval(heartbeat);
   // The worker has ended: its output, Claude's transcript and every other file of the run lose the deploy values
   // before the controller reads any of them (it waits for result.json).
-  const redaction = deploy?.secrets.length ? redactRun({ runDir, secrets: deploy.secrets, env: deploy.workerEnv, cwd: spec.cwd,
+  const redaction = deploy?.secrets.length ? redactRun({ runDir, secrets: deploy.secrets, env: deploy.workerEnv,
     sessionId: spec.deployEnv.sessionId }) : null;
   // `attached: false` is the durable proof that no worker started: the helper creates it only after reporting ready.
   writeAtomic(file('result.json'), JSON.stringify({ ...(failure ?? outcome ?? { spawnError: 'containment-helper-failed' }),

@@ -14,8 +14,8 @@ import { researchContext } from './adapters/research-context.mjs';
 import { browserLoginSettings } from './browser-login.mjs';
 import * as gitA from './adapters/git.mjs';
 import * as github from './adapters/github.mjs';
-import { authorityDigest, canonicalJson, executorOrder, overlayGovernance, projectGovernance, webBuildOrigins, webBuildRefusal, webDeployEnvRefusal } from './campaign.mjs';
-import { deployEnvNames, deployEnvSpec } from './deploy-env.mjs';
+import { authorityDigest, canonicalJson, executorOrder, overlayGovernance, projectGovernance, webBuildOrigins, webBuildRefusal, webDeployEnvRefusal, webDeployProdGranted } from './campaign.mjs';
+import { deployEnvNames, deployEnvSpec, redactAbandonedRun } from './deploy-env.mjs';
 import { localProjectName, resolveCheckout, resolveLocalProject } from './project-connect.mjs';
 import { admissionBudget } from './api.mjs';
 import { currentSettings, effectiveLimits, projectOf, protectedAreasFor, protectedPaths } from './project-settings.mjs';
@@ -1469,6 +1469,8 @@ export class Controller {
       const stopped = this.fenced(ctx, () => runner ? stopOwnedRun(runner)
         : existsSync(join(op.run_dir, 'run.lock')) || existsSync(join(op.run_dir, 'launch.json')) ? 'ownership-unavailable' : 'not-running');
       if (!['stopped', 'not-running'].includes(stopped)) { this.blockOwnership(ctx, op, stopped); return; }
+      // A stopped build run never reached its runner's own redaction (deploy-env.mjs).
+      redactAbandonedRun(op.run_dir);
       this.fenced(ctx, () => {
         this.store.updateOperation(op.id, { state: 'abandoned', outcome: { class: 'cancelled', detail: stopped } }, this.now());
         const task = this.store.task(ctx.id, op.task_id);
@@ -1512,6 +1514,7 @@ export class Controller {
       : existsSync(join(op.run_dir, 'run.lock')) || existsSync(join(op.run_dir, 'launch.json')) ? 'ownership-unavailable' : 'not-running');
     if (!['stopped', 'not-running'].includes(stopped)) { this.blockOwnership(ctx, op, stopped); return; }
     if (readJsonIfExists(join(op.run_dir, 'result.json'))) return; // finished meanwhile; consume next tick
+    redactAbandonedRun(op.run_dir);
     this.applyOutcome(ctx, op, { class: 'lost', detail: `runner heartbeat stale; ${stopped}`, receipt: { measured: false } });
   }
 
@@ -1716,6 +1719,7 @@ export class Controller {
         this.blockOwnership(ctx, op, stopped);
         return;
       }
+      redactAbandonedRun(op.run_dir);
       this.applyOutcome(ctx, op, { class: 'lost', detail: 'run has no confirmed process containment', receipt: { measured: false } });
       return;
     }
@@ -4106,6 +4110,7 @@ export class Controller {
       // run's process environment alone. Never for the verifier or a publication repair.
       const deployEnv = spec.web?.deployEnv && !codePolicy && executor.kind === 'claude-cli' ? deployEnvSpec({ web: spec.web, kind, publicationRepair: Boolean(publication || proof),
         buildOrigins: webBuildOrigins(decl.target.repository, this.governanceRoot), environment: decl.target.environment,
+        prodGranted: webDeployProdGranted(decl.target.repository, this.governanceRoot),
         credentialStore: this.config.browserLogin?.credentialStore, sessionId }) : null;
       if (deployEnv) prompt += `\nDeploy environment: this run's process environment holds ${deployEnvNames(deployEnv).join(', ')} for the platform's deploy command. Never print, echo or report their values.\n`;
       const timeoutMs = (kind === 'verify' ? decl.executor.verifierTimeoutMinutes : decl.executor.implementerTimeoutMinutes) * 60_000;

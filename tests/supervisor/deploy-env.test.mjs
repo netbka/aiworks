@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { assertRegisteredTarget, scopeDigest, validateDeclaration } from '../../src/supervisor/campaign.mjs';
-import { deployEnvSpec, resolveDeployEnv } from '../../src/supervisor/deploy-env.mjs';
+import { deployEnvSpec, redactAbandonedRun, resolveDeployEnv } from '../../src/supervisor/deploy-env.mjs';
 import { declaration, environment, GOVERNANCE, runUntil, skipWithoutSqlite } from './helpers.mjs';
 
 const DEV = 'https://dev.example.invalid';
@@ -52,21 +52,22 @@ test('a deploy environment is declared by allowlisted name and reference, in the
   assert.doesNotThrow(() => assertRegisteredTarget(d, governanceWith(t, { buildOrigins: [DEV], deployEnv: true })));
 });
 
-test('a run gets the values only for allowed origins, and DEPLOY_ALLOW_PROD only for a declared, listed, prod-scoped PROD', () => {
+test('a run gets the values only for allowed origins, and DEPLOY_ALLOW_PROD only for a declared, listed, prod-scoped, registry-granted PROD', () => {
   const PROD = 'https://prod.example.invalid';
   const store = (values) => ({ get: (ref) => values[ref] ?? null });
   const web = { urls: [`${DEV}/app`, `${PROD}/app`], mode: 'build', allowProd: true,
     deployEnv: { ELMA_TEST_CREDENTIAL_HOST: 'test-host', ELMA_PROD_CREDENTIAL_HOST: 'prod-host', ELMA_PROD_TOKEN: 'prod-token' } };
   const values = { 'test-host': DEV, 'prod-host': 'prod.example.invalid', 'prod-token': 'SYNTHETICprodTOKEN' };
-  const spec = (change = {}) => deployEnvSpec({ web, kind: 'implement', buildOrigins: [DEV, PROD], environment: 'prod', sessionId: 's1', ...change });
+  const spec = (change = {}) => deployEnvSpec({ web, kind: 'implement', buildOrigins: [DEV, PROD], environment: 'prod', prodGranted: true, sessionId: 's1', ...change });
 
   const granted = resolveDeployEnv(spec(), store(values));
   assert.equal(granted.env.DEPLOY_ALLOW_PROD, 'true');
   assert.equal(granted.env.ELMA_PROD_TOKEN, values['prod-token']);
   assert.ok(granted.secrets.includes(values['prod-token']));
   assert.equal(resolveDeployEnv(spec({ environment: 'implementation' }), store(values)).env.DEPLOY_ALLOW_PROD, undefined, 'not a prod campaign');
+  assert.equal(resolveDeployEnv(spec({ prodGranted: false }), store(values)).env.DEPLOY_ALLOW_PROD, undefined, 'not granted in the registry');
   assert.equal(resolveDeployEnv(deployEnvSpec({ web: { ...web, allowProd: undefined }, kind: 'implement', buildOrigins: [DEV, PROD],
-    environment: 'prod' }), store(values)).env.DEPLOY_ALLOW_PROD, undefined, 'not declared');
+    environment: 'prod', prodGranted: true }), store(values)).env.DEPLOY_ALLOW_PROD, undefined, 'not declared');
   assert.equal(spec({ kind: 'verify' }), null, 'the verifier gets nothing');
   assert.equal(spec({ publicationRepair: true }), null, 'nor does a report-text repair');
 
@@ -77,13 +78,31 @@ test('a run gets the values only for allowed origins, and DEPLOY_ALLOW_PROD only
   assert.throws(() => resolveDeployEnv(spec(), store({ ...values, 'prod-token': null })), (error) => error.code === 'WEB_DEPLOY_ENV_UNRESOLVED');
 });
 
+test('a run that ended without its runner loses the values from its files and its Claude transcript', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aiworks-deploy-abandoned-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const runDir = join(dir, 'run'), config = join(dir, 'claude-config');
+  const transcript = join(config, 'projects', `long-${'x'.repeat(40)}-hashed`);
+  mkdirSync(runDir); mkdirSync(transcript, { recursive: true });
+  const value = FAKE['sampleapp-test-password'];
+  writeFileSync(join(runDir, 'spec.json'), JSON.stringify({ env: { CLAUDE_CONFIG_DIR: config },
+    deployEnv: { refs: deployEnv, origins: [DEV], prod: false, credentialStore: { kind: 'windows' }, sessionId: 'session-1' } }));
+  writeFileSync(join(runDir, 'stdout.json'), JSON.stringify({ result: `echo ${value}` }));
+  writeFileSync(join(transcript, 'session-1.jsonl'), `${JSON.stringify({ content: JSON.stringify({ out: value }) })}
+`);
+  redactAbandonedRun(runDir, { store: { get: (ref) => FAKE[ref] ?? null } });
+  assert.deepEqual(filesWith(dir, [value]), []);
+  assert.equal(JSON.parse(readFileSync(join(runDir, 'stdout.json'), 'utf8')).result, 'echo [credential]', 'the result stays valid JSON');
+});
+
 /** Every file under `dir` whose bytes contain one of `values`. */
 function filesWith(dir, values) {
   const hits = [];
   const walk = (path) => {
     if (statSync(path).isDirectory()) { for (const name of readdirSync(path)) walk(join(path, name)); return; }
     const text = readFileSync(path, 'utf8');
-    if (values.some((value) => text.includes(value) || text.includes(JSON.stringify(value).slice(1, -1)))) hits.push(path);
+    const forms = (value) => { const once = JSON.stringify(value).slice(1, -1); return [value, once, JSON.stringify(once).slice(1, -1)]; };
+    if (values.flatMap(forms).some((form) => text.includes(form))) hits.push(path);
   };
   walk(dir);
   return hits;
@@ -125,4 +144,20 @@ test('deploy values reach only the implementer process: never its packet, prompt
   assert.ok(!secret.some((value) => posted[0].body.includes(value)), 'the published report');
   // Run files (prompt, spec, stdout, stderr, files the worker wrote), the store and journal, the checkouts and gh state.
   assert.deepEqual(filesWith(env.tmp, secret), []);
+});
+
+test('a stored build campaign whose registry switch is off is held before dispatch with WEB_DEPLOY_ENV_NOT_ALLOWED', { skip: skipWithoutSqlite }, async (t) => {
+  const { Store } = await import('../../src/supervisor/store.mjs');
+  const { Controller } = await import('../../src/supervisor/controller.mjs');
+  const { campaignStart } = await import('../../src/supervisor/api.mjs');
+  const env = environment({ config: { governanceRoot: governanceWith(t, { buildOrigins: [DEV] }) } });
+  const store = new Store(join(env.dataDir, 'supervisor.db'));
+  const d = buildDeclaration();
+  campaignStart(store, d);
+  const controller = new Controller({ store, config: env.config, dataDir: env.dataDir, fault: null });
+  t.after(() => { controller.release(); store.close(); env.cleanup(); });
+  for (let tick = 0; tick < 5; tick++) await controller.tick();
+  assert.equal(store.campaign(d.campaignId).blocker.code, 'WEB_DEPLOY_ENV_NOT_ALLOWED');
+  assert.equal(store.all('SELECT id FROM operations WHERE campaign_id = ?', d.campaignId).length, 0, 'no run started');
+  assert.deepEqual(env.calls(), []);
 });

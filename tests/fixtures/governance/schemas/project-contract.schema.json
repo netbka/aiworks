@@ -62,7 +62,8 @@
       "type": "object", "required": ["buildOrigins"],
       "properties": {
         "buildOrigins": { "type": "array", "uniqueItems": true, "maxItems": 16, "items": { "type": "string", "pattern": "^https?://[^/?#@\\s]+$" } },
-        "deployEnv": { "type": "boolean", "$comment": "true: build tasks may declare web.deployEnv (credential references the implementer run gets as environment variables). Absent or false: refused with WEB_DEPLOY_ENV_NOT_ALLOWED." }
+        "deployEnv": { "type": "boolean", "$comment": "true: build tasks may declare web.deployEnv (credential references the implementer run gets as environment variables). Absent or false: refused with WEB_DEPLOY_ENV_NOT_ALLOWED." },
+        "deployProd": { "type": "boolean", "$comment": "true (with deployEnv): a build task that declares allowProd in a campaign whose target.environment is prod may get DEPLOY_ALLOW_PROD=true. Absent or false: never." }
       },
       "additionalProperties": false
     },
