@@ -13,6 +13,7 @@ import * as claude from './claude.mjs';
 import { isCursorWsl, cursorWslInvocation } from './cursor-wsl.mjs';
 import { DEVELOPMENT_RESOURCE_RULE } from '../development-policy.mjs';
 import { readerServer as workListServer, SERVER as WORK_LIST_SERVER, TOOL as WORK_LIST_TOOL } from '../work-list-reader.mjs';
+import { DEPLOY_SERVER, DEPLOY_TOOLS, deployToolServer } from '../deploy-tool.mjs';
 
 export const AGY_LOG_LIMIT = agy.LOG_LIMIT;
 // The browser workers: AGY, and Claude given the same isolated browser. When AGY is out of credits or waiting, a web task
@@ -334,7 +335,8 @@ export function roleUnavailableReason(executor, role, deliverable, platform = pr
 // workList (LOCAL_OPERATION.md section 5.3, slice SELF6): for the self-hosted repository with local main trusted, the
 // scoped work-list reader replaces the GitHub reader, and Claude gets it too. Null: every argument is as before.
 export function prepare({ executor, command, role, deliverable, sessionId, digest, runDir, workspace, prompt, repository, ghCommand, projectSettings = null,
-  web = null, chromeCommand = null, browserLogin = null, timeoutMs = 60 * 60_000, profileHome = null, stage = null, workList = null, publicationRewrite = false }) {
+  web = null, chromeCommand = null, browserLogin = null, timeoutMs = 60 * 60_000, profileHome = null, stage = null, workList = null, publicationRewrite = false,
+  deployTool = null }) {
   // Resolved first, so a bad home or a kind CAAM does not rotate fails before any run file is written.
   const profile = profileEnv(executor.kind, profileHome);
   if (executor.kind === 'agy-cli') {
@@ -349,14 +351,18 @@ export function prepare({ executor, command, role, deliverable, sessionId, diges
     if (deliverable !== 'report' || executor.researchOnly) throw new Error('Claude browses only for a web task with a report deliverable');
     const cwd = join(runDir, 'web-scratch');
     mkdirSync(cwd, { recursive: true });
+    // A build implementer with a deploy environment (deploy-tool.mjs) also gets the run's deploy tools; nobody else does.
+    const servers = agy.browserServers({ runDir, web, chromeCommand, browserLogin });
+    if (deployTool) servers.mcpServers[DEPLOY_SERVER] = deployToolServer({ runDir, ...deployTool });
     return {
       argv: [...command, '-p', '--output-format', 'json', '--model', executor.model, '--session-id', sessionId,
-        ...claude.ISOLATION_ARGS, '--mcp-config', JSON.stringify(agy.browserServers({ runDir, web, chromeCommand, browserLogin })),
+        ...claude.ISOLATION_ARGS, '--mcp-config', JSON.stringify(servers),
         // No built-in tool at all (no shell, files, web search or subagents): the browser server is all this worker has,
         // and only its listed tools run; dontAsk denies anything else without a prompt.
         '--tools', '', '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
         '--json-schema', JSON.stringify(stageSchema(role, stage)),
         '--allowedTools', ...agy.TOOLS.map((name) => `mcp__${agy.BROWSER_SERVER}__${name}`),
+        ...(deployTool ? DEPLOY_TOOLS.map((name) => `mcp__${DEPLOY_SERVER}__${name}`) : []),
         '--disallowedTools', `mcp__${agy.BROWSER_SERVER}__upload_file`],
       prompt, cwd, env: { ...profile, ...claude.ISOLATION_ENV,
         // Login happens before MCP exposes any browser tools. Wait for that server in the first turn as well as

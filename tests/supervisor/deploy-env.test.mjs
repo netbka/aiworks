@@ -38,6 +38,7 @@ test('a deploy environment is declared by allowlisted name and reference, in the
   const invalid = (change) => { const copy = structuredClone(d); change(copy.tasks[0].web); assert.throws(() => validateDeclaration(copy), /deployEnv|allowProd/); };
   invalid((web) => { web.deployEnv.PATH = 'sampleapp-path'; });
   invalid((web) => { web.deployEnv.ELMA_DEV_TOKEN = 'sampleapp-dev-token'; });
+  invalid((web) => { web.deployEnv.ELMA_DEV2_SSH_PASS = 'sampleapp-dev2-ssh'; }); // DEV2 is an export source only
   invalid((web) => { web.deployEnv.ELMA_TEST_TOKEN = 'a value with spaces'; });
   invalid((web) => { delete web.deployEnv.ELMA_TEST_CREDENTIAL_HOST; });
   invalid((web) => { delete web.mode; });
@@ -122,7 +123,9 @@ test('deploy values reach only the implementer process: never its packet, prompt
   const chrome = mkdtempSync(join(tmpdir(), 'aiworks-chrome-'));
   writeFileSync(join(chrome, 'chrome.exe'), '');
   mkdirSync(join(chrome, '155.0.8059.39'));
-  const config = { ...env.config, commands: { ...env.config.commands, chrome: [join(chrome, 'chrome.exe')] } };
+  // The deploy tool's settings (deploy-tool.mjs); its paths are never used here, as the fake worker calls no tool.
+  const config = { ...env.config, commands: { ...env.config.commands, chrome: [join(chrome, 'chrome.exe')] },
+    deployTool: { elmaWorktree: join(chrome, 'platform'), elmaTaskId: 'aiworks-deploy', packer: { command: [join(chrome, 'packer.exe')], hostEnv: 'PACKER_HOST', tokenEnv: 'PACKER_TOKEN' } } };
   const store = new Store(join(env.dataDir, 'supervisor.db'));
   const d = buildDeclaration();
   campaignStart(store, d);
@@ -133,6 +136,10 @@ test('deploy values reach only the implementer process: never its packet, prompt
   const calls = env.calls();
   assert.deepEqual(calls.map((call) => `${call.role}:${call.deployEnv.join(',')}`),
     ['implement:ELMA_TEST_ADMIN_PASSWORD,ELMA_TEST_CREDENTIAL_HOST,ELMA_TEST_TOKEN', 'verify:'], 'only the implementer had them');
+  // The deploy tools exist only in the implementer run that has the deploy environment.
+  const deployServer = (call) => Object.keys(JSON.parse(call.args[call.args.indexOf('--mcp-config') + 1]).mcpServers).includes('aiworks_deploy')
+    && call.args.includes('mcp__aiworks_deploy__deploy');
+  assert.deepEqual(calls.map(deployServer), [true, false], 'the verifier gets no deploy tool');
   const secret = [FAKE['sampleapp-test-token'], FAKE['sampleapp-test-password']];
   const ops = store.all('SELECT kind, packet, run_dir FROM operations WHERE campaign_id = ? ORDER BY created_at', d.campaignId);
   for (const op of ops) assert.ok(!secret.some((value) => JSON.stringify(op.packet).includes(value)), `${op.kind} packet`);
