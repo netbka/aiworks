@@ -1202,12 +1202,18 @@ function deniedLine(text) {
 }
 
 const origin = (url) => new URL(url).origin;
+// A task page's own WebSocket: an application that pushes updates over it (some wait for their socket before they start
+// an action) is otherwise taken offline by the allowlist, since a wss:// URL never matches an https:// pattern.
+// Only the scheme changes and only for the task's page origins (not resource origins); host and port stay those already
+// allowed, so no new destination opens.
+const socketOrigin = (item) => item.replace(/^http(s?):/, 'ws$1:');
 /** Hosts the agent may navigate to (agy execute_url) and the origins Chrome may load anything from. */
 export function webScope(web) {
   const pages = [...new Set(web.urls.map(origin))];
   return {
     hosts: [...new Set(web.urls.map((url) => new URL(url).hostname))],
-    patterns: [...new Set([...pages, ...(web.resourceOrigins ?? []).map(origin)])].map((item) => `${item}/*`),
+    patterns: [...new Set([...pages, ...(web.resourceOrigins ?? []).map(origin)])].map((item) => `${item}/*`)
+      .concat(pages.map((item) => `${socketOrigin(item)}/*`)),
   };
 }
 
