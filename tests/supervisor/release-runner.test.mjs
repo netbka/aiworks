@@ -13,7 +13,7 @@ import { Store } from '../../src/supervisor/store.mjs';
 import { workerEnv } from '../../src/supervisor/proc.mjs';
 import { acquireLock, createRelease, release, releaseGate, runStep } from '../../src/supervisor/release/state.mjs';
 import { commandCredentialStore } from '../../src/supervisor/release/credential.mjs';
-import { runReleaseCommand } from '../../src/supervisor/release/runner.mjs';
+import { releaseEnv, releaseLoginEnv, runReleaseCommand } from '../../src/supervisor/release/runner.mjs';
 
 const SHA = 'c'.repeat(40);
 const REF = 'aiworks-release/sampleapp';
@@ -59,6 +59,12 @@ function holders(root, value) {
   const needles = [Buffer.from(value, 'utf8'), Buffer.from(value, 'utf16le'), Buffer.from(Buffer.from(value).toString('base64'))];
   return files(root).filter((path) => { const bytes = readFileSync(path); return needles.some((needle) => bytes.includes(needle)); });
 }
+
+test('only a Windows release using existing logins inherits the OpenSSH system directory', () => {
+  const inherited = { PROGRAMDATA: 'synthetic-system-directory', OTHER: 'unrelated', GH_TOKEN: 'synthetic' };
+  assert.deepEqual(releaseLoginEnv(inherited), process.platform === 'win32' ? { ProgramData: inherited.PROGRAMDATA } : {});
+  assert.deepEqual(releaseEnv(inherited), {});
+});
 
 test('worker environments never contain the release credential', async (t) => {
   const r = rig(t);

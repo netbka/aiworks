@@ -37,6 +37,7 @@ export const RELEASE_ENV_KEEP = Object.freeze(['PATH', 'SystemRoot']);
  * on this computer (AUTO_RELEASE.md section 6, plan section 8 (i)). Each says where a login lives, never a secret value:
  * - HOME: the home directory on Linux and macOS, where the GitHub CLI (under ~/.config), git (~/.gitconfig and its credential
  *   helper) and SSH (~/.ssh) look;
+ * - ProgramData: the system configuration directory required by Windows OpenSSH at startup;
  * - USERPROFILE, HOMEDRIVE, HOMEPATH: the same home directory on Windows, where git and SSH look for it;
  * - APPDATA: on Windows the GitHub CLI keeps its configuration and login in %APPDATA%\GitHub CLI;
  * - LOCALAPPDATA: on Windows Git Credential Manager and many command-line tools keep their login caches there;
@@ -48,7 +49,8 @@ export const RELEASE_ENV_KEEP = Object.freeze(['PATH', 'SystemRoot']);
  * GH_TOKEN, GITHUB_TOKEN and every other variable stay out.
  */
 export const RELEASE_LOGIN_ENV = Object.freeze(['HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'APPDATA', 'LOCALAPPDATA',
-  'XDG_CONFIG_HOME', 'GH_CONFIG_DIR', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK']);
+  'XDG_CONFIG_HOME', 'GH_CONFIG_DIR', 'XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK',
+  ...(process.platform === 'win32' ? ['ProgramData'] : [])]);
 const MASK = '[credential withheld]';
 const KEY = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const OUTPUT_LIMIT = 8 * 1024 * 1024;
