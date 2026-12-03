@@ -13,6 +13,7 @@ import { requireGovernanceRoot, roleCatalog } from './governance.mjs';
 // local-overlay.mjs imports canonicalJson from here; each module calls the other's functions only at run time.
 import { OverlayError, validateOverlayEntry } from './local-overlay.mjs';
 import { LOCAL_SOURCES } from './local-candidates.mjs';
+import { deployEnvProblem } from './deploy-env.mjs';
 
 // The registry's own schema (governance provider's schemas/project-contract.schema.json, read from the governance root),
 // The provider may update the schema in place while the supervisor is running.
@@ -361,11 +362,14 @@ export function validateTask(task, where, { seen, constraints, bad, local = fals
  * names a `mode`: "acceptance" (the default when absent, so older declarations digest as before) or "build".
  */
 function validateWeb(w, where, bad, { task = false } = {}) {
-  const keys = ['urls', 'resourceOrigins', ...(task ? ['mode'] : [])];
+  const keys = ['urls', 'resourceOrigins', ...(task ? ['mode', 'deployEnv', 'allowProd'] : [])];
   if (!w || typeof w !== 'object' || Array.isArray(w) || Object.keys(w).some((key) => !keys.includes(key))) {
-    bad(`${where} must be { urls, resourceOrigins?${task ? ', mode?' : ''} }`);
+    bad(`${where} must be { urls, resourceOrigins?${task ? ', mode?, deployEnv?, allowProd?' : ''} }`);
   } else {
     if (w.mode !== undefined && !WEB_MODES.includes(w.mode)) bad(`${where}.mode must be ${WEB_MODES.join(' or ')}`);
+    // A build task's deploy environment (aiworks#64): allowlisted names to credential references, part of the scope.
+    const deploy = task ? deployEnvProblem(w) : null;
+    if (deploy) bad(`${where}: ${deploy}`);
     if (!Array.isArray(w.urls) || w.urls.length < 1 || w.urls.length > 8 || !w.urls.every(webUrl)) bad(`${where}.urls must be 1..8 http(s) URLs without credentials`);
     if (w.resourceOrigins !== undefined && (!Array.isArray(w.resourceOrigins) || w.resourceOrigins.length > 16 ||
         !w.resourceOrigins.every((url) => webUrl(url) && new URL(url).origin === url))) bad(`${where}.resourceOrigins must be 0..16 http(s) origins`);
@@ -549,6 +553,7 @@ export function assertRegisteredTarget(declaration, governanceRoot) {
   }
   assertKnownRoles(declaration, governanceRoot);
   assertWebBuildOrigins(declaration, governanceRoot);
+  assertWebDeployEnv(declaration, governanceRoot);
 }
 
 /**
@@ -585,6 +590,31 @@ export function assertWebBuildOrigins(declaration, governanceRoot) {
   for (const task of Array.isArray(declaration?.tasks) ? declaration.tasks : []) {
     const refusal = webBuildRefusal(declaration?.target?.repository, task, governanceRoot);
     if (refusal) throw Object.assign(new TypeError(`WEB_BUILD_ORIGIN_NOT_ALLOWED: ${refusal}`), { code: 'WEB_BUILD_ORIGIN_NOT_ALLOWED' });
+  }
+}
+
+/**
+ * Why `task` may not have a deploy environment (web.deployEnv) under the registry now, or null. Its project's registry
+ * entry must switch it on with `"web": { "deployEnv": true }`; absent or anything else means off.
+ */
+export function webDeployEnvRefusal(repository, task, governanceRoot) {
+  if (task?.web?.deployEnv === undefined) return null;
+  const entries = registryEntries(join(requireGovernanceRoot(governanceRoot), 'registry', 'projects'), String(repository ?? ''));
+  return entries.length === 1 && entries[0]?.web?.deployEnv === true ? null
+    : `task ${task.id} declares web.deployEnv, which the governance registry entry of ${repository} does not allow (web.deployEnv: true)`;
+}
+
+/** Whether the project's registry entry grants PROD deploys to its build tasks: `"web": { "deployProd": true }`. */
+export function webDeployProdGranted(repository, governanceRoot) {
+  const entries = registryEntries(join(requireGovernanceRoot(governanceRoot), 'registry', 'projects'), String(repository ?? ''));
+  return entries.length === 1 && entries[0]?.web?.deployEnv === true && entries[0]?.web?.deployProd === true;
+}
+
+/** A new campaign's tasks may declare web.deployEnv only when its project's registry entry allows it (WEB_DEPLOY_ENV_NOT_ALLOWED). */
+export function assertWebDeployEnv(declaration, governanceRoot) {
+  for (const task of Array.isArray(declaration?.tasks) ? declaration.tasks : []) {
+    const refusal = webDeployEnvRefusal(declaration?.target?.repository, task, governanceRoot);
+    if (refusal) throw Object.assign(new TypeError(`WEB_DEPLOY_ENV_NOT_ALLOWED: ${refusal}`), { code: 'WEB_DEPLOY_ENV_NOT_ALLOWED' });
   }
 }
 

@@ -14,7 +14,8 @@ import { researchContext } from './adapters/research-context.mjs';
 import { browserLoginSettings } from './browser-login.mjs';
 import * as gitA from './adapters/git.mjs';
 import * as github from './adapters/github.mjs';
-import { authorityDigest, canonicalJson, executorOrder, overlayGovernance, projectGovernance, webBuildRefusal } from './campaign.mjs';
+import { authorityDigest, canonicalJson, executorOrder, overlayGovernance, projectGovernance, webBuildOrigins, webBuildRefusal, webDeployEnvRefusal, webDeployProdGranted } from './campaign.mjs';
+import { deployEnvNames, deployEnvSpec, redactAbandonedRun } from './deploy-env.mjs';
 import { localProjectName, resolveCheckout, resolveLocalProject } from './project-connect.mjs';
 import { admissionBudget } from './api.mjs';
 import { currentSettings, effectiveLimits, projectOf, protectedAreasFor, protectedPaths } from './project-settings.mjs';
@@ -1468,6 +1469,8 @@ export class Controller {
       const stopped = this.fenced(ctx, () => runner ? stopOwnedRun(runner)
         : existsSync(join(op.run_dir, 'run.lock')) || existsSync(join(op.run_dir, 'launch.json')) ? 'ownership-unavailable' : 'not-running');
       if (!['stopped', 'not-running'].includes(stopped)) { this.blockOwnership(ctx, op, stopped); return; }
+      // A stopped build run never reached its runner's own redaction (deploy-env.mjs).
+      redactAbandonedRun(op.run_dir);
       this.fenced(ctx, () => {
         this.store.updateOperation(op.id, { state: 'abandoned', outcome: { class: 'cancelled', detail: stopped } }, this.now());
         const task = this.store.task(ctx.id, op.task_id);
@@ -1511,6 +1514,7 @@ export class Controller {
       : existsSync(join(op.run_dir, 'run.lock')) || existsSync(join(op.run_dir, 'launch.json')) ? 'ownership-unavailable' : 'not-running');
     if (!['stopped', 'not-running'].includes(stopped)) { this.blockOwnership(ctx, op, stopped); return; }
     if (readJsonIfExists(join(op.run_dir, 'result.json'))) return; // finished meanwhile; consume next tick
+    redactAbandonedRun(op.run_dir);
     this.applyOutcome(ctx, op, { class: 'lost', detail: `runner heartbeat stale; ${stopped}`, receipt: { measured: false } });
   }
 
@@ -1715,6 +1719,7 @@ export class Controller {
         this.blockOwnership(ctx, op, stopped);
         return;
       }
+      redactAbandonedRun(op.run_dir);
       this.applyOutcome(ctx, op, { class: 'lost', detail: 'run has no confirmed process containment', receipt: { measured: false } });
       return;
     }
@@ -3828,6 +3833,17 @@ export class Controller {
           this.now(), { identity: 'web-build-origin' });
           return null;
         }
+        // A deploy environment needs the project's registry switch now, not only at registration (aiworks#64).
+        let deployRefusal = null;
+        try { deployRefusal = webDeployEnvRefusal(decl.target.repository, specOf(this.store, ctx.id, task.task_id, decl), this.governanceRoot); }
+        catch (error) { deployRefusal = String(error.message); }
+        if (deployRefusal) {
+          this.raiseBlocker(ctx, decl, { kind: 'project-governance', class: 'B2', code: 'WEB_DEPLOY_ENV_NOT_ALLOWED',
+            reason: `No new worker dispatched: ${deployRefusal.slice(0, 400)}`,
+            requestedAction: `Set "web": { "deployEnv": true } in the project's registry entry in the governance checkout if its build tasks may deploy, or cancel the campaign; then run: supervisor recheck ${ctx.id}` },
+          this.now(), { identity: 'web-deploy-env' });
+          return null;
+        }
       }
       // A project and a config.json entry that disagree about this repository: B2, and nothing is dispatched (design 8.2).
       const checkout = local ? local.checkout : resolveCheckout(this.store, this.config, decl.target.repository);
@@ -4090,6 +4106,13 @@ export class Controller {
           (areas.length ? `Protected areas: never change ${areas.join(', ')}; a commit that does is a boundary violation.\n` : '') +
           (notes ? `Notes for the AI: ${notes}\n` : '');
       }
+      // A build implementer's deploy environment (aiworks#64): references only; the runner resolves the values into this
+      // run's process environment alone. Never for the verifier or a publication repair.
+      const deployEnv = spec.web?.deployEnv && !codePolicy && executor.kind === 'claude-cli' ? deployEnvSpec({ web: spec.web, kind, publicationRepair: Boolean(publication || proof),
+        buildOrigins: webBuildOrigins(decl.target.repository, this.governanceRoot), environment: decl.target.environment,
+        prodGranted: webDeployProdGranted(decl.target.repository, this.governanceRoot),
+        credentialStore: this.config.browserLogin?.credentialStore, sessionId }) : null;
+      if (deployEnv) prompt += `\nDeploy environment: this run's process environment holds ${deployEnvNames(deployEnv).join(', ')} for the platform's deploy command. Never print, echo or report their values.\n`;
       const timeoutMs = (kind === 'verify' ? decl.executor.verifierTimeoutMinutes : decl.executor.implementerTimeoutMinutes) * 60_000;
 
       // The run directory is written before the durable record; an unrecorded directory is never launched.
@@ -4164,6 +4187,7 @@ export class Controller {
         argv: invocation.argv, ...(invocation.env || cacheEnv ? { env: { ...invocation.env, ...cacheEnv } } : {}),
         ...(invocation.externalContainment ? { externalContainment: invocation.externalContainment } : {}),
         ...(codePolicy ? { codeBroker: { nativeModel: codePolicy.nativeModel } } : {}),
+        ...(deployEnv ? { deployEnv } : {}),
         cwd: invocation.cwd ?? workspace, timeoutMs, heartbeatMs: this.config.heartbeatMs, ...this.workerJob,
       }));
 
