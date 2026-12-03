@@ -489,7 +489,7 @@ async function serve() {
   // The authorized check-service caller (check-service-caller.mjs): verified commits offered, as information only, to
   // the services that opted in. Its services and credential brokers come from this config.json, never from the
   // environment above. It runs on its own timer, outside every controller tick, and changes no task.
-  const checkCaller = createCheckServiceCaller({ store, config, log, checkoutOf: (decl) => controller.checkout(decl)?.path ?? null });
+  const checkCaller = createCheckServiceCaller({ store, config, base: dataDir, log, checkoutOf: (decl) => controller.checkout(decl)?.path ?? null });
   if (checkCaller.services.length) log(`verified commits are offered to check service(s) ${checkCaller.services.map((service) => service.name).join(', ')}`);
   const checkTimer = checkCaller.services.length ? setInterval(() => {
     try { checkCaller.tick(); } catch (error) { log(`check service caller: ${error.message}`); }
