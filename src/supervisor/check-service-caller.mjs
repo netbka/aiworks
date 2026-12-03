@@ -14,6 +14,7 @@
 // after RETRY_MS, a recorded job is re-attached to, and only the end of the offer window records it as unavailable.
 // Every offer ends with one result record: a commit whose window ended while its service was busy, or whose recorded
 // job outlived its wait, is recorded unavailable the next time the due offers are listed.
+import { isAbsolute, resolve } from 'node:path';
 import { setTimeout as sleepFor } from 'node:timers/promises';
 import { acceptsSources, bundleOf, checkServiceSettings, fullBundleOf, offerOnService, OFFER_VERIFIED, onOrigin, originRepository,
   SOURCES_FULL } from './check-services.mjs';
@@ -32,9 +33,13 @@ const RETRY_MS = 5 * 60_000;
 // How long a resolved credential is reused, in memory only, before the store is asked again.
 const CREDENTIAL_TTL_MS = 10 * 60_000;
 
-/** The services of the controller's own config.json that opted in to offers of verified commits. */
-export function offeringServices(config) {
-  return checkServiceSettings(config).services.filter((service) => service.offer === OFFER_VERIFIED);
+/**
+ * The services of the controller's own config.json that opted in to offers of verified commits, with a relative caFile
+ * read from `base` (the supervisor data folder), as checkServicesEnvironment does for the gate helpers.
+ */
+export function offeringServices(config, base = process.cwd()) {
+  return checkServiceSettings(config).services.filter((service) => service.offer === OFFER_VERIFIED)
+    .map((service) => (isAbsolute(service.caFile) ? service : { ...service, caFile: resolve(base, service.caFile) }));
 }
 
 const keyOf = (service, sha) => `${service}\n${sha}`;
@@ -82,11 +87,11 @@ export function checkServiceView(store, campaignId) {
  * The caller. `tick()` starts due offers and returns at once; `stop()` ends the waits (never a remote job) and settles.
  * `checkoutOf(declaration)` is the campaign's checkout folder or null. Everything else is injectable for tests.
  */
-export function createCheckServiceCaller({ store, config, log = () => {}, checkoutOf = () => null, client, now = Date.now, pollMs = 30_000,
+export function createCheckServiceCaller({ store, config, base = process.cwd(), log = () => {}, checkoutOf = () => null, client, now = Date.now, pollMs = 30_000,
   windowMs = OFFER_WINDOW_MS, readerFor = (service) => asyncTokenReader(service.auth.credentialStore ?? { kind: 'windows' }),
   repositoryOf = null, available = (sha, cwd) => (cwd ? onOrigin(sha, cwd) : false), bundle = (sha, cwd) => (cwd ? bundleOf(sha, cwd) : null),
   fullBundle = (sha, cwd) => (cwd ? fullBundleOf(sha, cwd) : null), sleep = null }) {
-  const services = offeringServices(config);
+  const services = offeringServices(config, base);
   const inFlight = new Map();
   // The (service, commit) keys an offer is working on now: never closed by due() while their own offer may still record.
   const active = new Set();
