@@ -16,7 +16,7 @@ import * as gitA from './adapters/git.mjs';
 import * as github from './adapters/github.mjs';
 import { authorityDigest, canonicalJson, executorOrder, overlayGovernance, projectGovernance, webBuildOrigins, webBuildRefusal, webDeployEnvRefusal, webDeployProdGranted } from './campaign.mjs';
 import { deployEnvNames, deployEnvSpec, redactAbandonedRun } from './deploy-env.mjs';
-import { deployToolPrompt, deployToolSettings, takeDeployEvents } from './deploy-tool.mjs';
+import { deployToolPrompt, deployToolSettings, finishDeployTool, readDeployEvents } from './deploy-tool.mjs';
 import { localProjectName, resolveCheckout, resolveLocalProject } from './project-connect.mjs';
 import { admissionBudget } from './api.mjs';
 import { currentSettings, effectiveLimits, projectOf, protectedAreasFor, protectedPaths } from './project-settings.mjs';
@@ -1711,13 +1711,19 @@ export class Controller {
     return taskId === PLAN_TASK ? 0 : (specOf(this.store, ctx.id, taskId).acceptance ?? []).length;
   }
 
-  /** The run's deploy tool calls (deploy-tool.mjs), journaled once when it ends: tool, server, Solution, archive sha256, exit code. */
+  /**
+   * The run's deploy tool calls (deploy-tool.mjs), journaled once after its processes have stopped: tool, server, Solution,
+   * archive sha256, exit code, or interrupted. Read, journaled under the lease, then marked journaled; never throws.
+   */
   journalDeployTool(ctx, op) {
-    for (const event of takeDeployEvents(op.run_dir)) this.store.journal(ctx.id, 'deploy-tool-call', { op: op.id, ...event }, this.now());
+    try {
+      const events = readDeployEvents(op.run_dir);
+      if (events.length) this.fenced(ctx, () => { for (const event of events) this.store.journal(ctx.id, 'deploy-tool-call', { op: op.id, ...event }, this.now()); });
+      finishDeployTool(op.run_dir);
+    } catch (error) { this.log(`deploy tool events of ${op.id} not journaled: ${String(error?.message ?? error).slice(0, 200)}`); }
   }
 
   consume(ctx, op, run) {
-    this.journalDeployTool(ctx, op);
     const external = readJsonIfExists(join(op.run_dir, 'spec.json'))?.externalContainment;
     if (run.containment !== 'windows-job-v1' || run.containmentStopped !== true ||
         external && (run.externalContainmentStopped !== true || run.externalNonce !== external.nonce)) {
@@ -1729,9 +1735,11 @@ export class Controller {
         return;
       }
       redactAbandonedRun(op.run_dir);
+      this.journalDeployTool(ctx, op);
       this.applyOutcome(ctx, op, { class: 'lost', detail: 'run has no confirmed process containment', receipt: { measured: false } });
       return;
     }
+    this.journalDeployTool(ctx, op);
     const decl = this.store.campaign(ctx.id).declaration, executor = decl.executor;
     const broker = readJsonIfExists(join(op.run_dir, 'spec.json'))?.codeBroker;
     let outcome = executors.classify({

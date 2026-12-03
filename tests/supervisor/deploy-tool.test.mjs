@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createDeployTools, takeDeployEvents } from '../../src/supervisor/deploy-tool.mjs';
+import { createDeployTools, finishDeployTool, readDeployEvents } from '../../src/supervisor/deploy-tool.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const VALUES = { ELMA_TEST_CREDENTIAL_HOST: 'https://test.example.invalid', ELMA_TEST_TOKEN: 'SYNTHtestTOKEN-0001',
@@ -37,8 +37,10 @@ function setup(t) {
   const logs = { FAKE_PM_LOG: join(dir, 'pm.jsonl'), FAKE_ELMA_LOG: join(dir, 'elma.jsonl') };
   const config = { scratch, state, runId: 'run-1', home: dir, node: process.execPath, elmaWorktree: worktree,
     elmaTaskId: 'aiworks-deploy', packer: { command: [process.execPath, join(here, 'fixtures', 'fake-packer.mjs')], hostEnv: 'PACKER_HOST', tokenEnv: 'PACKER_TOKEN' } };
-  const tools = (extra = {}) => createDeployTools(config, { ...process.env, ...logs, ...VALUES, ...extra });
-  return { dir, runDir, worktree, scratch, tools, pm: () => lines(logs.FAKE_PM_LOG), elma: () => lines(logs.FAKE_ELMA_LOG) };
+  // Only what a child needs to start, never the host's own deploy names: a host with DEPLOY_ALLOW_PROD set must not matter.
+  const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|HOME|USERPROFILE|GIT_.*)$/i.test(key)));
+  const tools = (extra = {}) => createDeployTools(config, { ...base, ...logs, ...VALUES, ...extra });
+  return { dir, runDir, state, worktree, scratch, tools, pm: () => lines(logs.FAKE_PM_LOG), elma: () => lines(logs.FAKE_ELMA_LOG) };
 }
 
 test('the file tools reach only the scratch folder: no parent path, absolute path or link out of it', (t) => {
@@ -64,7 +66,7 @@ test('the file tools reach only the scratch folder: no parent path, absolute pat
 });
 
 test('a deploy gets only its tier\'s values on the elma-dev child, from a committed clean worktree; outputs are cut and every call recorded', async (t) => {
-  const { runDir, worktree, scratch, tools: make, pm, elma } = setup(t);
+  const { runDir, state, worktree, scratch, tools: make, pm, elma } = setup(t);
   const tools = make();
   // Read-only exports from the source and the target: each packer child gets only its server's host and token.
   const source = await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
@@ -77,11 +79,11 @@ test('a deploy gets only its tier\'s values on the elma-dev child, from a commit
   const solutionToken = `SOLUTIONtoken-${VALUES.ELMA_TEST_CREDENTIAL_HOST.length}-synthetic`;
   assert.doesNotMatch(readFileSync(join(scratch, 'target', 'package.json'), 'utf8'), new RegExp(solutionToken));
   tools.copy({ from: 'source/objects/form.json', to: 'target/objects/form.json' });
-  const packed = await tools.pack({ dir: 'target', archive: 'out/target.e365' });
+  const packed = await tools.pack({ dir: 'target', archive: 'target.e365' });
   assert.match(packed.sha256, /^[a-f0-9]{64}$/);
-  assert.match(readFileSync(join(scratch, 'out', 'target.e365'), 'utf8'), new RegExp(solutionToken), 'the archive carries the real token');
+  assert.match(readFileSync(join(state, 'archives', 'target.e365'), 'utf8'), new RegExp(solutionToken), 'the archive, outside the scratch folder, carries the real token');
 
-  const deployed = await tools.deploy({ server: 'test', archive: 'out/target.e365' });
+  const deployed = await tools.deploy({ server: 'test', archive: 'target.e365' });
   assert.equal(deployed.exitCode, 0);
   assert.equal(deployed.archiveSha256, packed.sha256);
   const [call] = elma();
@@ -99,13 +101,15 @@ test('a deploy gets only its tier\'s values on the elma-dev child, from a commit
   for (const value of [...SECRETS, solutionToken]) assert.ok(!results.includes(value), 'no value in a tool result');
   assert.match(deployed.output, /with \[credential\]/);
 
-  const events = takeDeployEvents(runDir);
+  const events = readDeployEvents(runDir);
   assert.deepEqual(events.map(({ tool, server, code, exitCode }) => `${tool}:${server}:${code}:${exitCode}`),
     ['export_solution:dev2:sample_solution:0', 'export_solution:test:sample_solution:0', 'deploy:test:sample_solution:0']);
   assert.equal(events[2].archiveSha256, packed.sha256);
   assert.equal(events[2].commit, deployed.commit);
   for (const value of [...SECRETS, solutionToken]) assert.ok(!JSON.stringify(events).includes(value), 'no value in an event');
-  assert.deepEqual(takeDeployEvents(runDir), [], 'journaled once');
+  finishDeployTool(runDir);
+  assert.deepEqual(readDeployEvents(runDir), [], 'journaled once');
+  assert.ok(!existsSync(join(state, 'archives')) && !existsSync(join(state, 'solution-tokens.json')), 'nothing holding the token is left');
 });
 
 test('PROD is deployed only when the run holds DEPLOY_ALLOW_PROD=true, and then the child gets it with PROD values only', async (t) => {
@@ -124,4 +128,19 @@ test('PROD is deployed only when the run holds DEPLOY_ALLOW_PROD=true, and then 
   // A TEST deploy from the same run never carries the permit.
   await make({ DEPLOY_ALLOW_PROD: 'true' }).deploy({ server: 'test', archive: 'pkg.e365' });
   assert.equal(elma()[1].env.DEPLOY_ALLOW_PROD, 'false');
+});
+
+test('a failed export leaves no readable solution token, and a call stopped mid-run is recorded as interrupted', async (t) => {
+  const { runDir, state, tools: make } = setup(t);
+  const tools = make({ FAKE_PM_FAIL: '1' });
+  const result = await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'broken' });
+  assert.equal(result.exitCode, 1);
+  const solutionToken = `SOLUTIONtoken-${VALUES.ELMA_TEST_CREDENTIAL_HOST.length}-synthetic`;
+  assert.doesNotMatch(tools.read_file({ path: 'broken/package.json' }).text, new RegExp(solutionToken));
+  // The start record of a deploy whose run was stopped before its child returned.
+  writeFileSync(join(state, 'events.jsonl'), `${readFileSync(join(state, 'events.jsonl'), 'utf8')}${JSON.stringify({ id: 'a1b2c3d4e5f60718',
+    phase: 'start', tool: 'deploy', server: 'prod', origin: VALUES.ELMA_PROD_CREDENTIAL_HOST, code: 'sample_solution' })}\n`);
+  const events = readDeployEvents(runDir);
+  assert.deepEqual(events.map(({ tool, exitCode, interrupted }) => `${tool}:${exitCode}:${interrupted ?? false}`),
+    ['export_solution:1:false', 'deploy:null:true']);
 });

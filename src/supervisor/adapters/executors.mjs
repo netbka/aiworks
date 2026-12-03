@@ -13,7 +13,7 @@ import * as claude from './claude.mjs';
 import { isCursorWsl, cursorWslInvocation } from './cursor-wsl.mjs';
 import { DEVELOPMENT_RESOURCE_RULE } from '../development-policy.mjs';
 import { readerServer as workListServer, SERVER as WORK_LIST_SERVER, TOOL as WORK_LIST_TOOL } from '../work-list-reader.mjs';
-import { DEPLOY_SERVER, DEPLOY_TOOLS, deployToolServer } from '../deploy-tool.mjs';
+import { DEPLOY_SERVER, DEPLOY_TIMEOUT_MS, DEPLOY_TOOLS, deployToolServer } from '../deploy-tool.mjs';
 
 export const AGY_LOG_LIMIT = agy.LOG_LIMIT;
 // The browser workers: AGY, and Claude given the same isolated browser. When AGY is out of credits or waiting, a web task
@@ -365,6 +365,8 @@ export function prepare({ executor, command, role, deliverable, sessionId, diges
         ...(deployTool ? DEPLOY_TOOLS.map((name) => `mcp__${DEPLOY_SERVER}__${name}`) : []),
         '--disallowedTools', `mcp__${agy.BROWSER_SERVER}__upload_file`],
       prompt, cwd, env: { ...profile, ...claude.ISOLATION_ENV,
+        // A deploy tool call waits for the platform's deploy command; its own limit is DEPLOY_TIMEOUT_MS.
+        ...(deployTool ? { MCP_TOOL_TIMEOUT: String(DEPLOY_TIMEOUT_MS + 5 * 60_000) } : {}),
         // Login happens before MCP exposes any browser tools. Wait for that server in the first turn as well as
         // during its handshake; the normal 30-second startup limit can expire on a healthy application login.
         ...(browserLogin ? { MCP_TIMEOUT: String(30_000 + 300_000 * browserLogin.profiles.length),

@@ -25,6 +25,7 @@ if (command === 'export') {
   write(out, { 'package.json': JSON.stringify({ code, solution: { code, token: `SOLUTIONtoken-${process.env.PACKER_HOST.length}-synthetic` } }),
     'objects/form.json': JSON.stringify({ from: process.env.PACKER_HOST }) });
   process.stdout.write(`exported ${code} from ${process.env.PACKER_HOST} with ${process.env.PACKER_TOKEN}\n`);
+  if (process.env.FAKE_PM_FAIL) process.exit(1); // a packer that wrote the package and then failed (a timeout, say)
 } else if (command === 'pack') {
   writeFileSync(out, JSON.stringify({ files: read(flag('src')) }));
 } else if (command === 'unpack') {

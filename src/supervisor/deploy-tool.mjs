@@ -28,6 +28,8 @@ const MAX_READ = 100_000;
 const MAX_WRITE = 8 * 1024 * 1024;
 const MAX_LIST = 5000;
 const OUTPUT_TAIL = 6000;
+// A deploy child's limit; the implementer's MCP tool timeout is set above it (executors.mjs).
+export const DEPLOY_TIMEOUT_MS = 45 * 60_000;
 // The tier names elma-dev reads for the target it deploys (its lib/native-target-probe.mjs releaseRefs).
 const TIER_NAMES = ['ADMIN_EMAIL', 'ADMIN_PASSWORD', 'TOKEN', 'CREDENTIAL_HOST', 'SSH_LOGIN', 'SSH_PASS'];
 // Never passed to a child: a deploy name or permit of any tier, a package tool's own credential variables, Claude's own.
@@ -72,8 +74,8 @@ export function deployToolPrompt(spec, available) {
   const targets = tiers.filter((tier) => tier !== 'DEV2' && (tier !== 'PROD' || spec.prod)).map((tier) => tier.toLowerCase());
   return `Deploy tools (this run only, an exception to the browser-only rule above): the "${DEPLOY_SERVER}" MCP server with ${DEPLOY_TOOLS.join(', ')}. ` +
     'Use them only for a change the packet says to transfer by package import. They work only inside this run\'s scratch folder, by relative paths; there is no shell. ' +
-    `export_solution exports a Solution read-only from ${sources.length ? sources.join(', ') : 'no declared server'}; unpack and pack convert between a folder and a .e365 archive; list_files, read_file, write_file and copy change files of the scratch folder; ` +
-    `deploy imports a packed archive into ${targets.length ? targets.join(' or ') : 'no declared server'} through the platform's own "elma-dev deploy", which proves the server and takes a rollback snapshot before it writes. ` +
+    `export_solution exports a Solution read-only from ${sources.length ? sources.join(', ') : 'no declared server'}; pack makes a named .e365 archive of a folder (kept outside the scratch folder) and unpack reverses it; list_files, read_file, write_file and copy change files of the scratch folder; ` +
+    `deploy imports an archive this run packed, by its name, into ${targets.length ? targets.join(' or ') : 'no declared server'} through the platform's own "elma-dev deploy", which proves the server and takes a rollback snapshot before it writes. ` +
     'Take a fresh export of the target\'s Solution, replace in it only the objects the packet changes (taken from a fresh export of the source server), pack it and deploy that archive. ' +
     'The tools hold the server credentials; you never see or need them. Every export and deploy is recorded. In the report name each deploy: server, Solution, archive sha256, exit code and the command\'s result lines. ' +
     'Exit code 0 is not acceptance: check the change on the pages afterwards.\n';
@@ -150,7 +152,11 @@ function runChild(argv, { cwd, env, timeoutMs }) {
     let child;
     try { child = spawn(argv[0], argv.slice(1), { cwd, env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], shell: false }); }
     catch { resolvePromise({ code: null, output: Buffer.from('could not start') }); return; }
-    const timer = setTimeout(() => { try { child.kill(); } catch { /* ended */ } }, timeoutMs);
+    // The whole tree: elma-dev starts the packer and the server proof as its own children.
+    const timer = setTimeout(() => {
+      try { if (process.platform === 'win32') spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }); else child.kill('SIGKILL'); }
+      catch { /* ended */ }
+    }, timeoutMs);
     child.stdout.on('data', keep);
     child.stderr.on('data', keep);
     const done = (code) => { if (settled) return; settled = true; clearTimeout(timer); resolvePromise({ code, output }); };
@@ -191,12 +197,18 @@ export function createDeployTools(config, env = process.env) {
     return { name, origin, token };
   };
 
-  // Moves a package's solution token out of the scratch folder (into the state folder), leaving a marker.
+  // Moves a package's solution token out of the scratch folder (into the state folder), leaving a marker. Fails closed:
+  // a manifest that is a link or cannot be read is moved out of the scratch folder and the call is refused.
   const hideToken = (dir) => {
     const manifest = join(dir, 'package.json');
-    if (!existsSync(manifest)) return;
-    let data;
-    try { data = JSON.parse(readFileSync(manifest, 'utf8')); } catch { return; }
+    let stat;
+    try { stat = lstatSync(manifest); } catch { return; }
+    let data = null;
+    if (stat.isFile()) { try { data = JSON.parse(readFileSync(manifest, 'utf8').replace(/^\uFEFF/, '')); } catch { data = null; } }
+    if (!data || typeof data !== 'object') {
+      renameSync(manifest, join(state, `unreadable-${randomBytes(6).toString('hex')}.json`));
+      throw refusal('The package.json the packer wrote could not be read; it was moved out of the scratch folder.');
+    }
     const token = data?.solution?.token;
     if (typeof token !== 'string' || !token || TOKEN_MARK.test(token)) return;
     const id = createHash('sha256').update(token).digest('hex').slice(0, 16);
@@ -204,21 +216,28 @@ export function createDeployTools(config, env = process.env) {
     data.solution.token = `[solution-token:${id}]`;
     writeFileSync(manifest, JSON.stringify(data, null, 1));
   };
+  // After every packer run that wrote into the scratch folder, whatever its exit code: the token first, then no links.
+  const secure = (dir) => {
+    try { hideToken(dir); walk(dir); }
+    catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
+  };
   // A copy of `dir` outside the scratch folder with its solution token restored, for the packer.
   const staged = (dir) => {
     const copy = join(state, `stage-${randomBytes(6).toString('hex')}`);
     cpSync(dir, copy, { recursive: true });
-    const manifest = join(copy, 'package.json');
-    if (existsSync(manifest)) {
-      const data = JSON.parse(readFileSync(manifest, 'utf8'));
-      const id = TOKEN_MARK.exec(data?.solution?.token ?? '')?.[1];
-      if (id) {
-        const token = readTokens()[id];
-        if (!token) { rmSync(copy, { recursive: true, force: true }); throw refusal('The package names a solution token this run did not export.'); }
-        data.solution.token = token;
-        writeFileSync(manifest, JSON.stringify(data, null, 1));
+    try {
+      const manifest = join(copy, 'package.json');
+      if (existsSync(manifest)) {
+        const data = JSON.parse(readFileSync(manifest, 'utf8').replace(/^\uFEFF/, ''));
+        const id = TOKEN_MARK.exec(data?.solution?.token ?? '')?.[1];
+        if (id) {
+          const token = readTokens()[id];
+          if (!token) throw refusal('The package names a solution token this run did not export.');
+          data.solution.token = token;
+          writeFileSync(manifest, JSON.stringify(data, null, 1));
+        }
       }
-    }
+    } catch (error) { rmSync(copy, { recursive: true, force: true }); throw error; }
     return copy;
   };
   const packer = (args, extraEnv = {}, timeoutMs = 20 * 60_000) => runChild([...packerSettings.command, ...args],
@@ -229,44 +248,70 @@ export function createDeployTools(config, env = process.env) {
     mkdirSync(dir, { recursive: true });
     return dir;
   };
-  const archivePath = (rel) => {
-    if (!/\.e365$/i.test(rel ?? '')) throw refusal('An archive path ends in .e365.');
-    return confined(scratch, rel);
+  // Archives live outside the scratch folder (they hold the real solution token), by name; only archives this run's
+  // pack made, unchanged since, are unpacked or deployed.
+  const archives = join(state, 'archives'), packedFile = join(state, 'packed.json');
+  const readPacked = () => { try { return JSON.parse(readFileSync(packedFile, 'utf8')); } catch { return {}; } };
+  const archiveFile = (name) => {
+    if (typeof name !== 'string' || !/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,79}\.e365$/.test(name)) throw refusal('archive is a file name ending in .e365, without folders.');
+    return join(archives, name);
   };
+  // The packed archive `name`, copied to `into`; refused unless this run packed it and it is unchanged. Returns its sha256.
+  const packedCopy = (name, into) => {
+    const file = archiveFile(name), recorded = readPacked()[name];
+    if (!recorded || !existsSync(file)) throw refusal(`${name} is not an archive this run packed.`);
+    cpSync(file, into);
+    const sha256 = sha256File(into);
+    if (sha256 !== recorded) throw refusal(`${name} changed after it was packed.`);
+    return sha256;
+  };
+  // A start record before each export or deploy child, and an end record after it: a call killed in between is reported
+  // as interrupted (readDeployEvents).
+  const started = (record) => { const id = randomBytes(8).toString('hex'); event({ id, phase: 'start', ...record }); return id; };
 
   async function exportSolution({ server: tier, code, dir }) {
     if (!['dev2', 'test', 'prod'].includes(tier)) throw refusal('server is dev2, test or prod.');
     if (!CODE.test(code ?? '')) throw refusal('code is a Solution code: letters, digits and _.');
     const source = server(tier);
     const out = newDir(dir);
-    // Read-only: the packer's export only. Its host and token reach this child alone, by its own variables.
-    const run = await packer(['export', 'solution', `--code=${code}`, `--out=${out}`, '--allow-deps', '--dts=false'],
-      { [packerSettings.hostEnv]: source.origin, [packerSettings.tokenEnv]: source.token });
-    if (run.code === 0) hideToken(out);
-    event({ tool: 'export_solution', server: tier, origin: source.origin, code, exitCode: run.code });
+    const id = started({ tool: 'export_solution', server: tier, origin: source.origin, code });
+    let run = null;
+    try {
+      // Read-only: the packer's export only. Its host and token reach this child alone, by its own variables.
+      run = await packer(['export', 'solution', `--code=${code}`, `--out=${out}`, '--allow-deps', '--dts=false'],
+        { [packerSettings.hostEnv]: source.origin, [packerSettings.tokenEnv]: source.token });
+      secure(out);
+    } finally {
+      event({ id, phase: 'end', tool: 'export_solution', server: tier, origin: source.origin, code, exitCode: run?.code ?? null });
+    }
     return { server: tier, code, dir, exitCode: run.code, output: tail(run.output) };
   }
 
   async function unpack({ archive, dir }) {
-    const source = archivePath(archive);
-    if (!existsSync(source) || !statSync(source).isFile()) throw refusal(`${archive} is not a file.`);
     const out = newDir(dir);
-    const run = await packer(['unpack', `--src=${source}`, `--out=${out}`]);
-    if (run.code === 0) { walk(out); hideToken(out); }
-    return { archive, dir, exitCode: run.code, output: tail(run.output) };
+    const work = join(state, `unpack-${randomBytes(6).toString('hex')}.e365`);
+    try {
+      packedCopy(archive, work);
+      const run = await packer(['unpack', `--src=${work}`, `--out=${out}`]);
+      secure(out);
+      return { archive, dir, exitCode: run.code, output: tail(run.output) };
+    } finally { rmSync(work, { force: true }); }
   }
 
   async function pack({ dir, archive }) {
     const source = confined(scratch, dir);
     if (!existsSync(source) || !statSync(source).isDirectory()) throw refusal(`${dir} is not a folder.`);
     walk(source);
-    const out = archivePath(archive);
+    const out = archiveFile(archive);
     if (existsSync(out)) throw refusal(`${archive} already exists.`);
-    mkdirSync(dirname(out), { recursive: true });
+    mkdirSync(archives, { recursive: true });
     const copy = staged(source);
     try {
       const run = await packer(['pack', `--src=${copy}`, `--out=${out}`]);
-      return { dir, archive, exitCode: run.code, sha256: run.code === 0 && existsSync(out) ? sha256File(out) : null, output: tail(run.output) };
+      const sha256 = run.code === 0 && existsSync(out) ? sha256File(out) : null;
+      if (sha256) writeFileSync(packedFile, JSON.stringify({ ...readPacked(), [archive]: sha256 }));
+      else rmSync(out, { force: true });
+      return { dir, archive, exitCode: run.code, sha256, output: tail(run.output) };
     } finally { rmSync(copy, { recursive: true, force: true }); }
   }
 
@@ -311,35 +356,43 @@ export function createDeployTools(config, env = process.env) {
   const git = (args) => spawnSync('git', ['-C', elmaWorktree, ...args], { encoding: 'utf8', windowsHide: true, timeout: 120_000,
     env: baseEnv(env, packerSettings) });
 
-  // One deploy at a time in the platform worktree, across runs: an exclusive lock file holding the owner's pid.
+  // One deploy at a time in the platform worktree, across runs: an exclusive lock file holding the owner's pid and a
+  // nonce. A lock whose pid is gone is moved aside under a unique name before it is removed, so two callers cannot both
+  // take it; a lock still being written (no pid yet) counts as held.
   function lock() {
     const dir = join(elmaWorktree, '.local');
     mkdirSync(dir, { recursive: true });
     const file = join(dir, 'aiworks-deploy.lock');
+    const nonce = randomBytes(8).toString('hex');
     for (let attempt = 0; attempt < 2; attempt++) {
-      try { const fd = openSync(file, 'wx'); writeFileSync(fd, String(process.pid)); closeSync(fd); return () => rmSync(file, { force: true }); }
-      catch (error) {
+      try {
+        const fd = openSync(file, 'wx');
+        writeFileSync(fd, `${process.pid} ${nonce}`); closeSync(fd);
+        return () => { try { if (readFileSync(file, 'utf8') === `${process.pid} ${nonce}`) rmSync(file, { force: true }); } catch { /* gone */ } };
+      } catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        const pid = Number(readFileSync(file, 'utf8'));
-        let alive = false;
-        try { process.kill(pid, 0); alive = Number.isInteger(pid) && pid > 0; } catch { alive = false; }
+        let owner = '';
+        try { owner = readFileSync(file, 'utf8'); } catch { continue; }
+        const pid = Number(owner.split(' ')[0]);
+        let alive = !(Number.isInteger(pid) && pid > 0);
+        if (!alive) { try { process.kill(pid, 0); alive = true; } catch (probe) { alive = probe.code === 'EPERM'; } }
         if (alive) throw refusal('Another deploy is running in the platform worktree; try again later.');
-        rmSync(file, { force: true });
+        const aside = `${file}.stale-${nonce}`;
+        try { renameSync(file, aside); rmSync(aside, { force: true }); } catch { /* another caller moved it first */ }
       }
     }
     throw refusal('The platform worktree deploy lock could not be taken.');
   }
 
   async function deploy({ server: tier, archive }) {
-    let target = null, sha256 = null, solution = null, commit = null, code = null, run = null, refused = true;
+    let target = null, sha256 = null, solution = null, commit = null, run = null, id = null;
     try {
       if (!['test', 'prod'].includes(tier)) throw refusal('server is test or prod.');
       target = server(tier);
       // PROD only under #66's conditions: the runner sets DEPLOY_ALLOW_PROD=true in this run's environment, never otherwise.
       const prod = tier === 'prod';
       if (prod && env[ALLOW_PROD] !== 'true') throw refusal('PROD deploy is not allowed in this run (DEPLOY_ALLOW_PROD is not set for it).');
-      const source = archivePath(archive);
-      if (!existsSync(source) || !statSync(source).isFile()) throw refusal(`${archive} is not a file.`);
+      archiveFile(archive);
       const cli = join(elmaWorktree, 'elma-development', 'bin', 'elma-dev.mjs');
       if (!existsSync(cli)) throw refusal('The deploy tool is not set up on this host (elma-dev not found in deployTool.elmaWorktree).');
       // The worktree holds no credentials of its own: elma-dev would read a missing name from its .env.
@@ -349,18 +402,18 @@ export function createDeployTools(config, env = process.env) {
       try {
         const status = git(['status', '--porcelain']);
         if (status.status !== 0 || status.stdout.trim()) throw refusal('The platform worktree is not clean; the operator must restore it.');
-        // The archive is copied out of the scratch folder first, so the recorded sha256 is exactly what is imported.
+        // The archive this run packed, copied first, so the recorded sha256 is exactly what is imported.
         mkdirSync(work, { recursive: true });
         const copied = join(work, 'package.e365'), unpacked = join(work, 'package');
-        cpSync(source, copied);
-        sha256 = sha256File(copied);
+        sha256 = packedCopy(archive, copied);
         const opened = await packer(['unpack', `--src=${copied}`, `--out=${unpacked}`]);
         if (opened.code !== 0) throw refusal(`The archive could not be unpacked: ${tail(opened.output)}`);
         walk(unpacked);
         let manifest;
-        try { manifest = JSON.parse(readFileSync(join(unpacked, 'package.json'), 'utf8')); } catch { manifest = null; }
-        solution = manifest?.solution?.code ?? manifest?.code ?? null;
-        if (!CODE.test(solution ?? '')) { solution = null; throw refusal('The archive has no Solution code in its package.json.'); }
+        try { manifest = JSON.parse(readFileSync(join(unpacked, 'package.json'), 'utf8').replace(/^\uFEFF/, '')); } catch { manifest = null; }
+        const code = manifest?.solution?.code ?? manifest?.code ?? null;
+        if (!CODE.test(code ?? '')) throw refusal('The archive has no Solution code in its package.json.');
+        solution = code;
         // elma-dev deploys elma-development/elma/solutions/<code> from a clean, committed tree; the package's solution token
         // goes to its gitignored sidecar, as elma-dev pull leaves it.
         const rel = `elma-development/elma/solutions/${solution}`;
@@ -384,9 +437,9 @@ export function createDeployTools(config, env = process.env) {
           const after = git(['status', '--porcelain']);
           if (after.status !== 0 || after.stdout.trim()) throw refusal('The platform worktree is not clean after the commit.');
         } catch (error) {
-          // Only this call's own changes are discarded: the tree was clean before it.
+          // Only this call's own changes are discarded, ignored files included: the tree was clean before it.
           git(['reset', '-q', '--hard', 'HEAD']);
-          git(['clean', '-q', '-fd', '--', rel]);
+          git(['clean', '-q', '-fdx', '--', rel]);
           throw error;
         }
         commit = git(['rev-parse', 'HEAD']).stdout.trim();
@@ -394,55 +447,73 @@ export function createDeployTools(config, env = process.env) {
         const tierEnv = Object.fromEntries(TIER_NAMES.map((name) => `ELMA_${target.name}_${name}`).filter((key) => typeof env[key] === 'string')
           .map((key) => [key, env[key]]));
         const childEnv = { ...baseEnv(env, packerSettings), ...(home ? { USERPROFILE: home, HOME: home } : {}), ELMA_TASK_ID: elmaTaskId,
-          ...(packerSettings.pathEnv && packerSettings.command.length === 1 ? { [packerSettings.pathEnv]: packerSettings.command[0] } : {}), ...tierEnv, [`ELMA_${target.name}_HOST`]: target.origin,
-          [ALLOW_PROD]: prod ? 'true' : 'false' };
-        refused = false;
-        run = await runChild([node, cli, 'deploy', tier, solution], { cwd: elmaWorktree, env: childEnv, timeoutMs: 45 * 60_000 });
-        code = run.code;
+          ...(packerSettings.pathEnv && packerSettings.command.length === 1 ? { [packerSettings.pathEnv]: packerSettings.command[0] } : {}), ...tierEnv,
+          [`ELMA_${target.name}_HOST`]: target.origin, [ALLOW_PROD]: prod ? 'true' : 'false' };
+        id = started({ tool: 'deploy', server: tier, origin: target.origin, code: solution, archiveSha256: sha256, commit });
+        run = await runChild([node, cli, 'deploy', tier, solution], { cwd: elmaWorktree, env: childEnv, timeoutMs: DEPLOY_TIMEOUT_MS });
       } finally {
         rmSync(work, { recursive: true, force: true });
         release();
       }
     } finally {
       // Every call, refused or run: no value, only what identifies it.
-      event({ tool: 'deploy', server: ['test', 'prod'].includes(tier) ? tier : null, origin: target?.origin ?? null, code: solution,
-        archiveSha256: sha256, commit, exitCode: code, refused });
+      event({ ...(id ? { id } : {}), phase: 'end', tool: 'deploy', server: ['test', 'prod'].includes(tier) ? tier : null, origin: target?.origin ?? null,
+        code: solution, archiveSha256: sha256, commit, exitCode: run?.code ?? null, refused: !id });
     }
-    return { server: tier, solution, archiveSha256: sha256, commit, exitCode: code, output: tail(run.output) };
+    return { server: tier, solution, archiveSha256: sha256, commit, exitCode: run.code, output: tail(run.output) };
   }
 
   return { export_solution: exportSolution, unpack, pack, list_files: listFiles, read_file: readFile, write_file: writeFile, copy, deploy, cut };
 }
 
-/** The run's export and deploy calls for the journal, once: the file is renamed when read, and hidden tokens removed. */
-export function takeDeployEvents(runDir) {
-  const state = join(runDir, 'deploy-state');
-  rmSync(join(state, 'solution-tokens.json'), { force: true });
-  const file = join(state, 'events.jsonl');
+/**
+ * The run's export and deploy calls for the journal: one entry per call, from its end record, or `interrupted` when only
+ * its start was written (the run was stopped while the child ran). Only known fields, each checked; never a value.
+ */
+export function readDeployEvents(runDir) {
   let text = '';
-  try { text = readFileSync(file, 'utf8'); renameSync(file, join(state, 'events.journaled.jsonl')); } catch { return []; }
-  const events = [];
+  try { text = readFileSync(join(runDir, 'deploy-state', 'events.jsonl'), 'utf8'); } catch { return []; }
+  const calls = new Map();
+  let anonymous = 0;
   for (const line of text.split('\n').filter(Boolean)) {
     let item;
     try { item = JSON.parse(line); } catch { continue; }
-    if (!['export_solution', 'deploy'].includes(item?.tool)) continue;
-    events.push({ tool: item.tool, server: ['dev2', 'test', 'prod'].includes(item.server) ? item.server : null, origin: hostOrigin(item.origin ?? '') ?? null,
-      code: CODE.test(item.code ?? '') ? item.code : null, exitCode: Number.isInteger(item.exitCode) ? item.exitCode : null,
-      ...(item.tool === 'deploy' ? { archiveSha256: /^[a-f0-9]{64}$/.test(item.archiveSha256 ?? '') ? item.archiveSha256 : null,
-        commit: /^[a-f0-9]{40}$/.test(item.commit ?? '') ? item.commit : null, refused: item.refused === true } : {}), at: String(item.at ?? '').slice(0, 40) });
+    if (!['export_solution', 'deploy'].includes(item?.tool) || !['start', 'end'].includes(item.phase)) continue;
+    const key = typeof item.id === 'string' && /^[a-f0-9]{16}$/.test(item.id) ? item.id : `anonymous-${anonymous++}`;
+    if (item.phase === 'start' && calls.has(key)) continue;
+    calls.set(key, { ...item, interrupted: item.phase === 'start' });
   }
-  return events;
+  return [...calls.values()].map((item) => ({ tool: item.tool, server: ['dev2', 'test', 'prod'].includes(item.server) ? item.server : null,
+    origin: hostOrigin(item.origin ?? '') ?? null, code: CODE.test(item.code ?? '') ? item.code : null,
+    exitCode: Number.isInteger(item.exitCode) ? item.exitCode : null, ...(item.interrupted ? { interrupted: true } : {}),
+    ...(item.tool === 'deploy' ? { archiveSha256: /^[a-f0-9]{64}$/.test(item.archiveSha256 ?? '') ? item.archiveSha256 : null,
+      commit: /^[a-f0-9]{40}$/.test(item.commit ?? '') ? item.commit : null, refused: item.refused === true } : {}),
+    at: String(item.at ?? '').slice(0, 40) }));
+}
+
+/**
+ * After the journal took the events: marks them journaled, and removes everything of the run that holds a real solution
+ * token (hidden tokens, packed archives, staged and unpacked copies). Best effort.
+ */
+export function finishDeployTool(runDir) {
+  const state = join(runDir, 'deploy-state');
+  try { renameSync(join(state, 'events.jsonl'), join(state, 'events.journaled.jsonl')); } catch { /* none */ }
+  let names = [];
+  try { names = readdirSync(state); } catch { return; }
+  for (const name of names) {
+    if (/^(solution-tokens\.json|archives|stage-.*|deploy-.*|unpack-.*)$/.test(name)) rmSync(join(state, name), { recursive: true, force: true });
+  }
 }
 
 const DESCRIPTIONS = {
   export_solution: 'Export a Solution read-only from a declared server (dev2, test or prod) into a new folder of the scratch folder. Nothing is written on the server.',
-  unpack: 'Unpack a .e365 package archive of the scratch folder into a new folder of the scratch folder.',
-  pack: 'Pack a folder of the scratch folder into a new .e365 archive in the scratch folder; returns its sha256.',
+  unpack: 'Unpack an archive this run packed (by its name) into a new folder of the scratch folder.',
+  pack: 'Pack a folder of the scratch folder into a new archive, named like target.e365 (no folders); returns its sha256. Archives are kept outside the scratch folder.',
   list_files: 'List the files and folders under a folder of the scratch folder.',
   read_file: 'Read a text file of the scratch folder (up to 100000 characters per call; use offset for more).',
   write_file: 'Write a text file of the scratch folder, replacing it.',
   copy: 'Copy a file or folder of the scratch folder to another place in it, replacing what is there.',
-  deploy: 'Import a packed .e365 archive of the scratch folder into the test or prod server through the platform\'s own `elma-dev deploy`, which proves the server and takes a rollback snapshot first. Every call is recorded.',
+  deploy: 'Import an archive this run packed (by its name) into the test or prod server through the platform\'s own `elma-dev deploy`, which proves the server and takes a rollback snapshot first. Every call is recorded.',
 };
 
 async function serve(configFile) {
@@ -471,8 +542,8 @@ async function serve(configFile) {
         try { return { content: [{ type: 'text', text: JSON.stringify(await tools[name](args)) }] }; }
         catch (error) {
           // A refusal names what is wrong; any other error is cut of values like every output.
-          const message = error?.refusal ? error.message : `${name} failed: ${String(error?.message ?? error).slice(0, 300)}`;
-          return { isError: true, content: [{ type: 'text', text: tools.cut(message) }] };
+          const message = tools.cut(error?.refusal ? error.message : `${name} failed: ${String(error?.message ?? error)}`);
+          return { isError: true, content: [{ type: 'text', text: message.slice(0, 2000) }] };
         }
       });
     }
