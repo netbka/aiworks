@@ -140,6 +140,10 @@ function walk(dir, { limit = Infinity } = {}) {
 }
 
 const sha256File = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+// The forms and widgets of an exported or unpacked Solution: relative path -> sha256 of every file under widgets/.
+const widgetHashes = (dir) => existsSync(join(dir, 'widgets'))
+  ? Object.fromEntries(walk(join(dir, 'widgets')).filter((entry) => !entry.dir).map((entry) => [`widgets/${entry.path}`, sha256File(join(dir, 'widgets', ...entry.path.split('/')))]))
+  : {};
 // A child's inherited environment: no deploy name or permit, and none of the packer's own names (set per child below).
 const baseEnv = (env, packer = {}) => Object.fromEntries(Object.entries(env).filter(([key]) => !NOT_PASSED.test(key) &&
   ![packer.hostEnv, packer.tokenEnv, packer.pathEnv].includes(key)));
@@ -257,6 +261,29 @@ export function createDeployTools(config, env = process.env) {
     return join(archives, name);
   };
   // The packed archive `name`, copied to `into`; refused unless this run packed it and it is unchanged. Returns its sha256.
+  // Per `${tier}:${code}`, from this run's last export of that server: whether the server holds the Solution as its author
+  // (`locked`, from the export's own package.json) and the sha256 of its widgets/ files as a pack and unpack give them back
+  // (the real packer rewrites some forms, e.g. adds empty script fields, so raw export bytes would never match a deploy).
+  // `widgets: null` — the round trip failed; a deploy to an author server then refuses (it cannot tell what changed).
+  const exportsFile = join(state, 'exports.json');
+  const readExports = () => { try { return JSON.parse(readFileSync(exportsFile, 'utf8')); } catch { return {}; } };
+  const writeExport = (key, value) => { const all = readExports(); if (value) all[key] = value; else delete all[key]; writeFileSync(exportsFile, JSON.stringify(all)); };
+  const recordExport = async (tier, code, out) => {
+    let locked = null;
+    try { locked = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8').replace(/^﻿/, ''))?.settings?.locked ?? null; } catch { locked = null; }
+    const work = join(state, `roundtrip-${randomBytes(6).toString('hex')}`), archive = `${work}.e365`, back = join(work, 'back');
+    let widgets = null, copy = null;
+    try {
+      copy = staged(out);
+      const packed = await packer(['pack', `--src=${copy}`, `--out=${archive}`]);
+      if (packed.code === 0 && existsSync(archive)) {
+        const opened = await packer(['unpack', `--src=${archive}`, `--out=${back}`]);
+        if (opened.code === 0) widgets = widgetHashes(back);
+      }
+    } catch { widgets = null; }
+    finally { for (const path of [copy, work, archive].filter(Boolean)) rmSync(path, { recursive: true, force: true }); }
+    writeExport(`${tier}:${code}`, { locked, widgets });
+  };
   const packedCopy = (name, into) => {
     const file = archiveFile(name), recorded = readPacked()[name];
     if (!recorded || !existsSync(file)) throw refusal(`${name} is not an archive this run packed.`);
@@ -281,6 +308,8 @@ export function createDeployTools(config, env = process.env) {
       run = await packer(['export', 'solution', `--code=${code}`, `--out=${out}`, '--allow-deps', '--dts=false'],
         { [packerSettings.hostEnv]: source.origin, [packerSettings.tokenEnv]: source.token });
       secure(out);
+      // What the server holds now, for the deploy's author check below (Wiki package 34, 04.12.2026).
+      if (run.code === 0) await recordExport(tier, code, out);
     } finally {
       event({ id, phase: 'end', tool: 'export_solution', server: tier, origin: source.origin, code, exitCode: run?.code ?? null });
     }
@@ -422,6 +451,23 @@ export function createDeployTools(config, env = process.env) {
         const code = manifest?.solution?.code ?? manifest?.code ?? null;
         if (!CODE.test(code ?? '')) throw refusal('The archive has no Solution code in its package.json.');
         solution = code;
+        // Wiki package 34 (04.12.2026): TEST held the Solution as its author (settings.locked: false). There the import
+        // refuses a changed form («collision») or skips it with exit code 0, so a changed form or widget is refused here, by
+        // name, against this run's export of the same server; it is changed in the Designer instead.
+        // The target's own state decides, as this run exported it — not the archive's package.json, which may come from the
+        // source (DEV2 is the author of what it built) or be edited. Without an export of the target, an archive that says
+        // locked: false is held to the same rule.
+        const key = `${tier}:${solution}`, recorded = readExports()[key] ?? null;
+        if (recorded ? recorded.locked === false : manifest?.settings?.locked === false) {
+          if (!recorded?.widgets) throw refusal(`${tier.toUpperCase()} may hold ${solution} as its author (settings.locked: false): export it from ${tier} with export_solution first, so the deploy can tell its forms and widgets apart.`);
+          const before = recorded.widgets, now = widgetHashes(unpacked);
+          const changed = [...new Set([...Object.keys(now), ...Object.keys(before)])].filter((path) => now[path] !== before[path]).sort();
+          if (changed.length) {
+            // After a change in the Designer the record is out of date: the next deploy needs a fresh export of the target.
+            writeExport(key, null);
+            throw refusal(`${tier.toUpperCase()} holds ${solution} as its author (settings.locked: false): the import refuses a changed form or widget there («collision») or skips it silently. Change these in the Designer on ${tier.toUpperCase()}, not by deploy, then export ${tier} again before any deploy: ${changed.slice(0, 8).join(', ')}${changed.length > 8 ? ` and ${changed.length - 8} more` : ''}.`);
+          }
+        }
         // elma-dev deploys elma-development/elma/solutions/<code> from a clean, committed tree; the package's solution token
         // goes to its gitignored sidecar, as elma-dev pull leaves it.
         const rel = `elma-development/elma/solutions/${solution}`;
@@ -509,7 +555,7 @@ export function finishDeployTool(runDir) {
   let names = [];
   try { names = readdirSync(state); } catch { return; }
   for (const name of names) {
-    if (/^(solution-tokens\.json|archives|stage-.*|deploy-.*|unpack-.*|unreadable-.*)$/.test(name)) rmSync(join(state, name), { recursive: true, force: true });
+    if (/^(solution-tokens\.json|archives|stage-.*|deploy-.*|unpack-.*|roundtrip-.*|unreadable-.*)$/.test(name)) rmSync(join(state, name), { recursive: true, force: true });
   }
 }
 

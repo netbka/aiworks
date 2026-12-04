@@ -72,7 +72,8 @@ test('a deploy gets only its tier\'s values on the elma-dev child, from a commit
   const source = await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
   const target = await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
   assert.equal(source.exitCode, 0);
-  assert.deepEqual(pm().map((call) => call.env), [
+  // (Each export is also packed and unpacked once, without any server value, to record its forms: deploy's author check.)
+  assert.deepEqual(pm().filter((call) => call.command === 'export').map((call) => call.env), [
     { PACKER_HOST: VALUES.ELMA_DEV2_CREDENTIAL_HOST, PACKER_TOKEN: VALUES.ELMA_DEV2_TOKEN },
     { PACKER_HOST: VALUES.ELMA_TEST_CREDENTIAL_HOST, PACKER_TOKEN: VALUES.ELMA_TEST_TOKEN }]);
   // The package's own solution token is moved out of the scratch folder.
@@ -143,4 +144,49 @@ test('a failed export leaves no readable solution token, and a call stopped mid-
   const events = readDeployEvents(runDir);
   assert.deepEqual(events.map(({ tool, exitCode, interrupted }) => `${tool}:${exitCode}:${interrupted ?? false}`),
     ['export_solution:1:false', 'deploy:null:true']);
+  // An export's pack round trip stopped mid-run leaves its archive and folder, which hold the real token: cleanup takes them.
+  writeFileSync(join(state, 'roundtrip-0a1b2c3d4e5f.e365'), solutionToken);
+  mkdirSync(join(state, 'roundtrip-0a1b2c3d4e5f', 'back'), { recursive: true });
+  writeFileSync(join(state, 'roundtrip-0a1b2c3d4e5f', 'back', 'package.json'), JSON.stringify({ solution: { token: solutionToken } }));
+  finishDeployTool(runDir);
+  assert.ok(!existsSync(join(state, 'roundtrip-0a1b2c3d4e5f.e365')) && !existsSync(join(state, 'roundtrip-0a1b2c3d4e5f')), 'no round trip left with the token');
+});
+
+test('a Solution its target holds as author (settings.locked: false) deploys no changed form or widget: it is named and refused', async (t) => {
+  const { runDir, worktree, tools: make, elma } = setup(t);
+  const tools = make({ FAKE_PM_AUTHOR: '1' });
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  // A non-form object still goes by import.
+  tools.copy({ from: 'source/objects/form.json', to: 'target/objects/form.json' });
+  await tools.pack({ dir: 'target', archive: 'objects.e365' });
+  assert.equal((await tools.deploy({ server: 'test', archive: 'objects.e365' })).exitCode, 0);
+  const head = git(worktree, 'rev-parse', 'HEAD');
+  // A changed form is refused by name, before elma-dev runs and before the platform worktree changes; the call is recorded.
+  tools.copy({ from: 'source/widgets/entities/app/creation_form.client.ts', to: 'target/widgets/entities/app/creation_form.client.ts' });
+  await tools.pack({ dir: 'target', archive: 'form.e365' });
+  await assert.rejects(tools.deploy({ server: 'test', archive: 'form.e365' }), /settings\.locked: false[\s\S]*Designer[\s\S]*export test again[\s\S]*widgets\/entities\/app\/creation_form\.client\.ts/);
+  assert.equal(elma().length, 1, 'only the first deploy reached elma-dev');
+  assert.equal(git(worktree, 'rev-parse', 'HEAD'), head, 'no commit for the refused deploy');
+  assert.equal(git(worktree, 'status', '--porcelain'), '');
+  assert.equal(readDeployEvents(runDir).at(-1).refused, true);
+  // After a refusal (the form is then changed in the Designer) the old record no longer passes: a fresh export is asked for.
+  await tools.pack({ dir: 'target', archive: 'objects2.e365' });
+  await assert.rejects(tools.deploy({ server: 'test', archive: 'objects2.e365' }), /export it from test with export_solution first/);
+  // Without this run's export of the target, an archive that says locked: false is held to the same rule.
+  const fresh = setup(t).tools({ FAKE_PM_AUTHOR: '1' });
+  await fresh.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await fresh.pack({ dir: 'source', archive: 'source.e365' });
+  await assert.rejects(fresh.deploy({ server: 'test', archive: 'source.e365' }), /export it from test with export_solution first/);
+});
+
+test('the target decides, not the archive: an archive from the author source deploys its forms to a target that installed the Solution', async (t) => {
+  const { tools: make, elma } = setup(t);
+  // DEV2 is the author (locked: false), TEST installed the Solution (locked: true).
+  const tools = make({ FAKE_PM_AUTHOR: VALUES.ELMA_DEV2_CREDENTIAL_HOST });
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  await tools.pack({ dir: 'source', archive: 'source.e365' });
+  assert.equal((await tools.deploy({ server: 'test', archive: 'source.e365' })).exitCode, 0, 'TEST is not the author: the form goes by import');
+  assert.equal(elma().length, 1);
 });
