@@ -140,6 +140,10 @@ function walk(dir, { limit = Infinity } = {}) {
 }
 
 const sha256File = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+// The forms and widgets of an exported or unpacked Solution: relative path -> sha256 of every file under widgets/.
+const widgetHashes = (dir) => existsSync(join(dir, 'widgets'))
+  ? Object.fromEntries(walk(join(dir, 'widgets')).filter((entry) => !entry.dir).map((entry) => [`widgets/${entry.path}`, sha256File(join(dir, 'widgets', ...entry.path.split('/')))]))
+  : {};
 // A child's inherited environment: no deploy name or permit, and none of the packer's own names (set per child below).
 const baseEnv = (env, packer = {}) => Object.fromEntries(Object.entries(env).filter(([key]) => !NOT_PASSED.test(key) &&
   ![packer.hostEnv, packer.tokenEnv, packer.pathEnv].includes(key)));
@@ -257,6 +261,8 @@ export function createDeployTools(config, env = process.env) {
     return join(archives, name);
   };
   // The packed archive `name`, copied to `into`; refused unless this run packed it and it is unchanged. Returns its sha256.
+  const exportsFile = join(state, 'exports.json');
+  const readExports = () => { try { return JSON.parse(readFileSync(exportsFile, 'utf8')); } catch { return {}; } };
   const packedCopy = (name, into) => {
     const file = archiveFile(name), recorded = readPacked()[name];
     if (!recorded || !existsSync(file)) throw refusal(`${name} is not an archive this run packed.`);
@@ -281,6 +287,8 @@ export function createDeployTools(config, env = process.env) {
       run = await packer(['export', 'solution', `--code=${code}`, `--out=${out}`, '--allow-deps', '--dts=false'],
         { [packerSettings.hostEnv]: source.origin, [packerSettings.tokenEnv]: source.token });
       secure(out);
+      // What the server holds now, for the deploy's author check below (Wiki package 34, 04.12.2026).
+      if (run.code === 0) writeFileSync(exportsFile, JSON.stringify({ ...readExports(), [`${tier}:${code}`]: widgetHashes(out) }));
     } finally {
       event({ id, phase: 'end', tool: 'export_solution', server: tier, origin: source.origin, code, exitCode: run?.code ?? null });
     }
@@ -422,6 +430,15 @@ export function createDeployTools(config, env = process.env) {
         const code = manifest?.solution?.code ?? manifest?.code ?? null;
         if (!CODE.test(code ?? '')) throw refusal('The archive has no Solution code in its package.json.');
         solution = code;
+        // Wiki package 34 (04.12.2026): TEST held the Solution as its author (settings.locked: false). There the import
+        // refuses a changed form («collision») or skips it with exit code 0, so a changed form or widget is refused here, by
+        // name, against this run's export of the same server; it is changed in the Designer instead.
+        if (manifest?.settings?.locked === false) {
+          const before = readExports()[`${tier}:${solution}`];
+          if (!before) throw refusal(`${tier.toUpperCase()} holds ${solution} as its author (settings.locked: false): export it from ${tier} with export_solution first, so the deploy can tell its forms and widgets apart.`);
+          const now = widgetHashes(unpacked), changed = [...new Set([...Object.keys(now), ...Object.keys(before)])].filter((path) => now[path] !== before[path]).sort();
+          if (changed.length) throw refusal(`${tier.toUpperCase()} holds ${solution} as its author (settings.locked: false): the import refuses a changed form or widget there («collision») or skips it silently. Change these in the Designer on ${tier.toUpperCase()}, not by deploy: ${changed.slice(0, 8).join(', ')}${changed.length > 8 ? ` and ${changed.length - 8} more` : ''}.`);
+        }
         // elma-dev deploys elma-development/elma/solutions/<code> from a clean, committed tree; the package's solution token
         // goes to its gitignored sidecar, as elma-dev pull leaves it.
         const rel = `elma-development/elma/solutions/${solution}`;

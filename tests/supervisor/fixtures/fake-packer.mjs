@@ -22,8 +22,12 @@ const read = (dir) => {
 const out = flag('out');
 if (command === 'export') {
   const code = flag('code');
-  write(out, { 'package.json': JSON.stringify({ code, solution: { code, token: `SOLUTIONtoken-${process.env.PACKER_HOST.length}-synthetic` } }),
-    'objects/form.json': JSON.stringify({ from: process.env.PACKER_HOST }) });
+  // FAKE_PM_AUTHOR: the server holds the Solution as its author (settings.locked: false) and it has a form under widgets/.
+  const author = process.env.FAKE_PM_AUTHOR ? { settings: { locked: false, isAuthor: true } } : {};
+  write(out, { 'package.json': JSON.stringify({ code, ...author, solution: { code, token: `SOLUTIONtoken-${process.env.PACKER_HOST.length}-synthetic` } }),
+    'objects/form.json': JSON.stringify({ from: process.env.PACKER_HOST }),
+    ...(process.env.FAKE_PM_AUTHOR ? { 'widgets/entities/app/creation_form.client.ts': `// from ${process.env.PACKER_HOST}
+` } : {}) });
   process.stdout.write(`exported ${code} from ${process.env.PACKER_HOST} with ${process.env.PACKER_TOKEN}\n`);
   if (process.env.FAKE_PM_FAIL) process.exit(1); // a packer that wrote the package and then failed (a timeout, say)
 } else if (command === 'pack') {

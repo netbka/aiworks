@@ -144,3 +144,24 @@ test('a failed export leaves no readable solution token, and a call stopped mid-
   assert.deepEqual(events.map(({ tool, exitCode, interrupted }) => `${tool}:${exitCode}:${interrupted ?? false}`),
     ['export_solution:1:false', 'deploy:null:true']);
 });
+
+test('a Solution its target holds as author (settings.locked: false) deploys no changed form or widget: it is named and refused', async (t) => {
+  const { tools: make, elma } = setup(t);
+  const tools = make({ FAKE_PM_AUTHOR: '1' });
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  // A non-form object still goes by import.
+  tools.copy({ from: 'source/objects/form.json', to: 'target/objects/form.json' });
+  await tools.pack({ dir: 'target', archive: 'objects.e365' });
+  assert.equal((await tools.deploy({ server: 'test', archive: 'objects.e365' })).exitCode, 0);
+  // A changed form is refused by name, before elma-dev runs.
+  tools.copy({ from: 'source/widgets/entities/app/creation_form.client.ts', to: 'target/widgets/entities/app/creation_form.client.ts' });
+  await tools.pack({ dir: 'target', archive: 'form.e365' });
+  await assert.rejects(tools.deploy({ server: 'test', archive: 'form.e365' }), /settings\.locked: false[\s\S]*Designer[\s\S]*widgets\/entities\/app\/creation_form\.client\.ts/);
+  assert.equal(elma().length, 1, 'only the first deploy reached elma-dev');
+  // Without this run's export of the target there is nothing to compare with.
+  const fresh = setup(t).tools({ FAKE_PM_AUTHOR: '1' });
+  await fresh.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await fresh.pack({ dir: 'source', archive: 'source.e365' });
+  await assert.rejects(fresh.deploy({ server: 'test', archive: 'source.e365' }), /export it from test with export_solution first/);
+});
