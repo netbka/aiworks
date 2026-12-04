@@ -555,7 +555,7 @@ export function finishDeployTool(runDir) {
   let names = [];
   try { names = readdirSync(state); } catch { return; }
   for (const name of names) {
-    if (/^(solution-tokens\.json|archives|stage-.*|deploy-.*|unpack-.*|unreadable-.*)$/.test(name)) rmSync(join(state, name), { recursive: true, force: true });
+    if (/^(solution-tokens\.json|archives|stage-.*|deploy-.*|unpack-.*|roundtrip-.*|unreadable-.*)$/.test(name)) rmSync(join(state, name), { recursive: true, force: true });
   }
 }
 

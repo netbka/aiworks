@@ -144,6 +144,12 @@ test('a failed export leaves no readable solution token, and a call stopped mid-
   const events = readDeployEvents(runDir);
   assert.deepEqual(events.map(({ tool, exitCode, interrupted }) => `${tool}:${exitCode}:${interrupted ?? false}`),
     ['export_solution:1:false', 'deploy:null:true']);
+  // An export's pack round trip stopped mid-run leaves its archive and folder, which hold the real token: cleanup takes them.
+  writeFileSync(join(state, 'roundtrip-0a1b2c3d4e5f.e365'), solutionToken);
+  mkdirSync(join(state, 'roundtrip-0a1b2c3d4e5f', 'back'), { recursive: true });
+  writeFileSync(join(state, 'roundtrip-0a1b2c3d4e5f', 'back', 'package.json'), JSON.stringify({ solution: { token: solutionToken } }));
+  finishDeployTool(runDir);
+  assert.ok(!existsSync(join(state, 'roundtrip-0a1b2c3d4e5f.e365')) && !existsSync(join(state, 'roundtrip-0a1b2c3d4e5f')), 'no round trip left with the token');
 });
 
 test('a Solution its target holds as author (settings.locked: false) deploys no changed form or widget: it is named and refused', async (t) => {
