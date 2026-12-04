@@ -22,8 +22,10 @@ const read = (dir) => {
 const out = flag('out');
 if (command === 'export') {
   const code = flag('code');
-  // FAKE_PM_AUTHOR: the server holds the Solution as its author (settings.locked: false) and it has a form under widgets/.
-  const author = process.env.FAKE_PM_AUTHOR ? { settings: { locked: false, isAuthor: true } } : {};
+  // FAKE_PM_AUTHOR: '1' — every server holds the Solution as its author (settings.locked: false), or one server's host; any
+  // value gives the Solution a form under widgets/, and a server that is not its author says settings.locked: true.
+  const author = process.env.FAKE_PM_AUTHOR ? { settings: [ '1', process.env.PACKER_HOST ].includes(process.env.FAKE_PM_AUTHOR)
+    ? { locked: false, isAuthor: true } : { locked: true, isAuthor: false } } : {};
   write(out, { 'package.json': JSON.stringify({ code, ...author, solution: { code, token: `SOLUTIONtoken-${process.env.PACKER_HOST.length}-synthetic` } }),
     'objects/form.json': JSON.stringify({ from: process.env.PACKER_HOST }),
     ...(process.env.FAKE_PM_AUTHOR ? { 'widgets/entities/app/creation_form.client.ts': `// from ${process.env.PACKER_HOST}
