@@ -31,6 +31,13 @@ import { closeImportedIssues, commentWorkItem, createWorkItem, ownerOnly, record
 import { connectionsView, EVENT_TYPES, homeView, markReportRead, markSeen, overviewView, readLastSeen, readReports, releasesView, trustedMainView, typedEvents, withReadOnlyStore } from './views.mjs';
 import { watchView } from './watch.mjs';
 
+// Now and Board are for looking only. If their view fails on a record it does not expect, it alone reads as unavailable:
+// /api/state, and with it every owner screen, still answers.
+function watch(input) {
+  try { return watchView(input); }
+  catch { return { available: false, stopped: null, counts: null, stalls: [], goals: [], steps: [], landed: null }; }
+}
+
 /**
  * The caller check of a protected owner action that writes through a synchronous store transaction (Review of a result):
  * run on its own read-only store before anything is written, and refused as the other owner routes refuse it.
@@ -309,7 +316,7 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
           const homeData = home(supervisor, owner, projects);
           const body = JSON.stringify({ observedAt: new Date(now).toISOString(), host: machine, supervisor, roadmap: roadmap.snapshot(),
             merges: { refreshing: merged.refreshing, repositories: merged.repositories }, owner, projects, work, worklist,
-            home: homeData, watch: watchView({ supervisor, owner, projects, home: homeData, now }), connections: connections(supervisor, merged),
+            home: homeData, watch: watch({ supervisor, owner, projects, home: homeData, now }), connections: connections(supervisor, merged),
             overviews: Object.fromEntries((projects.projects ?? []).map((row) => [row.id, overviewView(row.id, { supervisor, projects })])) });
           keptState = Date.now() - now >= SLOW_STATE_MS ? { raw, at: Date.now(), body } : null;
           return send(200, body);
@@ -322,7 +329,7 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
         // Now and Board: what is moving, what is not and why, and how much is left. Read-only, like every view here.
         if (path === '/api/v2/watch') {
           const now = Date.now(), { supervisor, owner, projects } = readState(now);
-          return send(200, watchView({ supervisor, owner, projects, home: home(supervisor, owner, projects), now }));
+          return send(200, watch({ supervisor, owner, projects, home: home(supervisor, owner, projects), now }));
         }
         if (path === '/api/v2/settings') {
           const { supervisor, merged } = readState(Date.now());
