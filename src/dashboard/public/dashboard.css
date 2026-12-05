@@ -607,3 +607,35 @@ a.home-goal-title{display:inline-flex;align-items:center;min-height:44px}
 .home-quiet{flex-direction:row;flex-wrap:wrap;gap:4px 16px}
 .home-quiet a,.home-quiet li{display:inline-flex;align-items:center;min-height:44px}
 @media(max-width:599px){.home h1{font-size:28px}.home-card{padding:16px}.home-options{grid-template-columns:minmax(0,1fr)}.home-goal-top{align-items:flex-start}.home-answer .button{width:100%}.home-landed li .home-note{margin-left:0;flex-basis:100%}}
+/* Now and Board (watch.mjs): a list and columns of the same steps, for someone who only looks. They reuse Home's blocks,
+   strips and badges; only what Home does not have is here. Nothing on them acts except the view links and a column's fold. */
+.watch-wide{display:flex;flex-direction:column;gap:20px}
+.watch-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px 24px}
+.watch-top .home-summary{margin:0;flex:1 1 320px}
+.watch-views{display:flex;gap:4px;flex:none}
+.watch-view{display:inline-flex;align-items:center;justify-content:center;min-height:44px;min-width:64px;padding:0 14px;border-radius:9px;color:var(--muted);font-weight:600;font-size:13px}
+.watch-view:hover{background:#f5f7fc;text-decoration:none}
+.watch-view.active{background:#edf2ff;color:#335ed8}
+.watch-stalls,.watch-cards{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:12px}
+.watch-stall,.watch-card{display:flex;flex-direction:column;gap:6px;padding:14px 16px;background:var(--surface);border:1px solid var(--line);border-radius:10px;min-width:0;overflow-wrap:anywhere}
+.watch-stall-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:6px 12px}
+.watch-stall .badge,.watch-card .badge{white-space:normal}
+.watch-reason{margin:0;font-size:13px;line-height:1.5;color:var(--ink)}
+.watch-goal-name{display:flex;flex-direction:column;min-width:0}
+.watch-board{display:flex;align-items:flex-start;gap:12px;overflow-x:auto;padding-bottom:8px}
+.watch-col{flex:1 0 216px;min-width:0;display:flex;flex-direction:column;gap:10px}
+.watch-col.folded{flex:0 0 56px}
+.watch-col-head{display:flex;align-items:center;gap:8px;min-height:44px;padding:0 2px}
+.watch-col-head h2{margin:0;font-size:14px}
+.watch-col-head .home-all{margin-left:auto}
+.watch-fold{display:flex;flex-direction:column;align-items:center;gap:10px;width:100%;min-height:180px;padding:12px 0;background:var(--surface);border:1px solid var(--line);border-radius:10px;color:var(--muted);font:inherit;font-size:13px;font-weight:600}
+button.watch-fold:hover{background:#f5f7fc}
+.watch-fold-name,.watch-fold-act{writing-mode:vertical-rl}
+.watch-fold-act{color:#335ed8;font-weight:550}
+@media(max-width:699px){
+.watch-board{flex-direction:column;align-items:stretch;overflow-x:visible}
+.watch-col,.watch-col.folded{flex:none;width:100%}
+.watch-fold{flex-direction:row;min-height:44px;padding:0 14px;justify-content:flex-start}
+.watch-fold-name,.watch-fold-act{writing-mode:horizontal-tb}
+.watch-fold-act{margin-left:auto}
+}
