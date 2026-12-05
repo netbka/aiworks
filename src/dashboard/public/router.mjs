@@ -1,8 +1,8 @@
 // Hash addresses of the owner workspace (docs/design/OWNER_WORKSPACE.md §3.2). Pure functions with no DOM access, so
 // the page and Node tests import the same module. The address is the state: reload, Back, Forward and bookmarks work.
 
-/** The global destinations, in navigation order. Home leads (OWNER_UI_V2 section 2, WP1). */
-export const GLOBAL = ['home', 'projects', 'settings'];
+/** The global destinations, in navigation order. Home leads (OWNER_UI_V2 section 2, WP1); Now is where one only looks. */
+export const GLOBAL = ['home', 'now', 'projects', 'settings'];
 /**
  * The project tabs, in order (OWNER_UI_V2 section 2); they fit at 320px. Releases is shown only for a project with a
  * configured release, but its address always opens.
@@ -32,6 +32,9 @@ function parse(hash) {
   if (parts.some((part) => part === null || part === '')) return null;
   const [first, ...rest] = parts;
   if (first === 'home') return rest.length ? null : HOME;
+  // Now and its Board (watch.mjs): what is moving, what is not and how much is left, with nothing to press.
+  if (first === 'now') return rest.length ? null : { screen: 'watch' };
+  if (first === 'board') return rest.length ? null : { screen: 'board' };
   if (first === 'projects') return !rest.length ? PROJECTS : rest.length === 1 && rest[0] === 'add' ? { screen: 'add-project' } : null;
   // The old Needs you address opens Home, where what waits for the owner is now answered.
   if (first === 'needs') return rest.length ? null : HOME;
@@ -73,6 +76,8 @@ export function formatRoute(route) {
   const p = (value) => encodeURIComponent(value);
   switch (route?.screen) {
     case 'home': return '#/home';
+    case 'watch': return '#/now';
+    case 'board': return '#/board';
     case 'chats': return route.chat ? `#/chats/${route.chat}` : '#/chats';
     case 'worklist': return '#/worklist';
     case 'worklist-import': return '#/worklist/import';
@@ -108,7 +113,8 @@ export function resolveRoute(hash) {
 }
 
 /** The route's global destination, for aria-current in the global bar. Project screens belong to Projects; the work list to Settings; Chats has its own link. */
-export const globalOf = (route) => ['home', 'settings', 'chats'].includes(route.screen) ? route.screen : route.screen.startsWith('worklist') ? 'settings' : 'projects';
+export const globalOf = (route) => ['home', 'settings', 'chats'].includes(route.screen) ? route.screen : ['watch', 'board'].includes(route.screen) ? 'now'
+  : route.screen.startsWith('worklist') ? 'settings' : 'projects';
 /**
  * The project tab a route belongs to, or null. Start work and a plan's review belong to Plan; a step and Project settings
  * to Overview, whose details hold running work (the page moves a step with a result to review to Review).

@@ -29,6 +29,7 @@ import { knowledgeView, saveKnowledge, usageView } from './knowledge.mjs';
 import { sharedKnowledgeSync } from './shared-knowledge.mjs';
 import { closeImportedIssues, commentWorkItem, createWorkItem, ownerOnly, recordTrustedMain, setWorkItemState, workItemView, workListView } from './work-list.mjs';
 import { connectionsView, EVENT_TYPES, homeView, markReportRead, markSeen, overviewView, readLastSeen, readReports, releasesView, trustedMainView, typedEvents, withReadOnlyStore } from './views.mjs';
+import { watchView } from './watch.mjs';
 
 /**
  * The caller check of a protected owner action that writes through a synchronous store transaction (Review of a result):
@@ -167,6 +168,7 @@ const staticFiles = new Map([
   ['/dashboard.js', ['dashboard.js', 'text/javascript; charset=utf-8']],
   ['/router.mjs', ['router.mjs', 'text/javascript; charset=utf-8']],
   ['/home.mjs', ['home.mjs', 'text/javascript; charset=utf-8']],
+  ['/watch.mjs', ['watch.mjs', 'text/javascript; charset=utf-8']],
   // The state copy module (OWNER_WORKSPACE S4): one file that both the page and Node load.
   ['/copy.mjs', ['../copy.mjs', 'text/javascript; charset=utf-8']],
 ]);
@@ -303,9 +305,11 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
           const since = Number.isSafeInteger(raw) && raw > 0 ? Math.min(now, Math.max(raw, now - 30 * 86_400_000)) : undefined;
           const { supervisor, merged, owner, work, projects, worklist } = readState(now, since);
           // Home, Settings -> Connections (OWNER_UI_V2 WP1): the same allowlisted views /api/v2 serves, in the one poll.
+          // Home once for both: Now and Board (watch.mjs) show each goal exactly as Home does.
+          const homeData = home(supervisor, owner, projects);
           const body = JSON.stringify({ observedAt: new Date(now).toISOString(), host: machine, supervisor, roadmap: roadmap.snapshot(),
             merges: { refreshing: merged.refreshing, repositories: merged.repositories }, owner, projects, work, worklist,
-            home: home(supervisor, owner, projects), connections: connections(supervisor, merged),
+            home: homeData, watch: watchView({ supervisor, owner, projects, home: homeData, now }), connections: connections(supervisor, merged),
             overviews: Object.fromEntries((projects.projects ?? []).map((row) => [row.id, overviewView(row.id, { supervisor, projects })])) });
           keptState = Date.now() - now >= SLOW_STATE_MS ? { raw, at: Date.now(), body } : null;
           return send(200, body);
@@ -314,6 +318,11 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
         if (path === '/api/v2/home') {
           const { supervisor, owner, projects } = readState(Date.now());
           return send(200, home(supervisor, owner, projects));
+        }
+        // Now and Board: what is moving, what is not and why, and how much is left. Read-only, like every view here.
+        if (path === '/api/v2/watch') {
+          const now = Date.now(), { supervisor, owner, projects } = readState(now);
+          return send(200, watchView({ supervisor, owner, projects, home: home(supervisor, owner, projects), now }));
         }
         if (path === '/api/v2/settings') {
           const { supervisor, merged } = readState(Date.now());
