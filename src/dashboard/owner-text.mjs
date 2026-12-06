@@ -19,14 +19,16 @@ const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** Replaces the ids of known campaigns, and their runs and steps. `names` maps a campaign id to the words that name it. */
 function withoutCampaignIds(text, names) {
   let out = String(text ?? '');
+  let folded = out.toLowerCase();
   // Longest first, so a campaign id that starts another is never half replaced.
   for (const [id, words] of [...names].sort(([a], [b]) => b.length - a.length)) {
-    if (!id) continue;
+    if (!id || !folded.includes(id.toLowerCase())) continue;
     // A run or a step named by the work's id says whose it is: "a run of “Tag recipes”", never "recipes-tags run 3".
     const named = String.raw`(?:\b(?:the\s+)?campaign\s+)?(?<![\w-])${escape(id)}`;
     out = out.replace(new RegExp(String.raw`${named}(?:'s)?\s+(?:run|attempt)\s*#?\d+\b`, 'gi'), `a run of ${words}`)
       .replace(new RegExp(String.raw`${named}\s+T\d+\b`, 'gi'), `a step of ${words}`)
       .replace(new RegExp(String.raw`${named}(?:[./][\w.-]+)*(?![\w-])`, 'gi'), words);
+    folded = out.toLowerCase();
   }
   return out;
 }

@@ -4829,7 +4829,8 @@ function showHeader() {
 
 async function poll() {
   try {
-    const response = await fetch(`/api/state?since=${since}`, { signal: AbortSignal.timeout(6000) });
+    // A cold dashboard rebuilds historical views. A refused connection still rejects immediately.
+    const response = await fetch(`/api/state?since=${since}`, { signal: AbortSignal.timeout(state ? 45_000 : 180_000) });
     if (!response.ok) throw new Error('state unavailable');
     // A dashboard that restarted while this page was offline has a new command session: take it before any command.
     if (offline) await refreshSession();
