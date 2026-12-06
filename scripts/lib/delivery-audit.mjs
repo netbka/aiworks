@@ -31,7 +31,7 @@ const outcomes = {
 };
 
 function resultOf(row, rule, readDecision) {
-  if (row.control === 'cancelled') return 'cancelled';
+  if (row.control === 'cancelled' && row.state !== 'done') return 'cancelled';
   if (row.verification?.verdict === 'rejected') return 'rejected';
   if (row.state !== 'done') return 'pending';
   if (row.verification?.verdict !== 'accepted' || typeof row.result?.report !== 'string' ||
@@ -69,15 +69,18 @@ function inspectChain(store, rule, readDecision) {
       }
       attempts.push(attempt);
       if (!packages.has(key)) packages.set(key, new Map());
-      packages.get(key).set(stage.name, attempt);
+      const stages=packages.get(key), previous=stages.get(stage.name);
+      stages.set(stage.name,{ latest:attempt, confirmed:outcome==='success'||Boolean(previous?.confirmed) });
     }
   }
   const last = rule.stages.at(-1).name;
   const rows = [...packages].map(([key, stages]) => [key, ...rule.stages.map(s => {
-    const attempt = stages.get(s.name);
-    return attempt ? outcomes[attempt.outcome] : 'Кампания не зарегистрирована';
+    const record = stages.get(s.name);
+    if (!record) return 'Кампания не зарегистрирована';
+    const latest = outcomes[record.latest.outcome];
+    return record.confirmed && record.latest.outcome!=='success' ? latest+' · есть ранее подтверждённый перенос' : latest;
   })]);
-  const transferred = [...packages.values()].filter(stages => stages.get(last)?.outcome === 'success').length;
+  const transferred = [...packages.values()].filter(stages => stages.get(last)?.confirmed).length;
   return { title:rule.name ?? rule.repository, stages:rule.stages.map(s => s.name), rows, attempts, transferred, unmatched };
 }
 
@@ -107,7 +110,7 @@ export function auditHtml(audit, history, {page,table,escape,utc}) {
     table(['Состояние кампании','Количество'],audit.counts.map(c=>[c.control,c.n]));
   for (const c of audit.chains) {
     body+='<h2>'+escape(c.title)+'</h2><p>Пакетов — '+c.rows.length+', с подтверждённым результатом последнего этапа — '+c.transferred+
-      '. Попыток с неизвестным ключом пакета — '+c.unmatched+'. Для каждого этапа показана последняя попытка.</p>'+table(['Пакет',...c.stages],c.rows);
+      '. Попыток с неизвестным ключом пакета — '+c.unmatched+'. Для каждого этапа показана последняя попытка. Ранее подтверждённый перенос учитывается и после неудачного повтора.</p>'+table(['Пакет',...c.stages],c.rows);
     body+='<details><summary>История всех попыток и причины</summary>'+table(['Пакет','Этап','Кампания','Создание UTC','Исход','Причина или следующая проверка'],c.attempts.map(a=>[a.key,a.stage,a.id,utc(a.at),outcomes[a.outcome],a.reason]))+'</details>';
   }
   if (!audit.chains.length) body+='<p>Для сопоставления этапов между кампаниями требуется правило идентификации пакета. Статистика выпусков и операций доступна ниже.</p>';
