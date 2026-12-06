@@ -12,7 +12,7 @@ import { campaignApiAuthorized, campaignApiScope, campaignApiSettings, campaignR
 import { PREVIEW_POLICY, PreviewSessions } from '../supervisor/preview.mjs';
 import { PreviewCaptures } from '../supervisor/preview-capture.mjs';
 import { ServerPreviews } from '../supervisor/preview-server.mjs';
-import { ownerView } from './owner.mjs';
+import { ownerView, recentSummary } from './owner.mjs';
 import { elmaReach } from './elma-reach.mjs';
 import { configuredMergeDelegation } from './merges.mjs';
 import { mergeSettings } from '../supervisor/merge.mjs';
@@ -247,8 +247,7 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
   // Settings -> Connections, with the trusted main and its backup read locally (never fetched).
   const connections = (supervisor, merged) => connectionsView({ supervisor, merges: merged,
     trustedMain: withReadOnlyStore(dataDir, (store, config) => trustedMainView(store, config), null) });
-  // The page's poll gives up after 6 s and comes back 5 s later. When building the state takes longer, the finished answer
-  // is kept for that next poll, or no poll would ever be answered. A change made here drops it at once.
+  // Tabs share a slow snapshot and get their own last-visit summaries from its journal window.
   let keptState = null;
   const server = createServer(async (req, res) => {
     if (req.method !== 'GET') { keptState = null; res.once('finish', () => { keptState = null; }); }
@@ -308,18 +307,23 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
           if (req.socket.destroyed) return undefined;
           // `since`: the viewer's last visit (ms), for "since you last looked"; bounded to the last 30 days.
           const now = Date.now(), raw = Number(new URL(req.url, origin).searchParams.get('since'));
-          if (keptState?.raw === raw && now - keptState.at < STATE_KEPT_MS) return send(200, keptState.body);
-          const since = Number.isSafeInteger(raw) && raw > 0 ? Math.min(now, Math.max(raw, now - 30 * 86_400_000)) : undefined;
-          const { supervisor, merged, owner, work, projects, worklist } = readState(now, since);
-          // Home, Settings -> Connections (OWNER_UI_V2 WP1): the same allowlisted views /api/v2 serves, in the one poll.
-          // Home once for both: Now and Board (watch.mjs) show each goal exactly as Home does.
-          const homeData = home(supervisor, owner, projects);
-          const body = JSON.stringify({ observedAt: new Date(now).toISOString(), host: machine, supervisor, roadmap: roadmap.snapshot(),
-            merges: { refreshing: merged.refreshing, repositories: merged.repositories }, owner, projects, work, worklist,
-            home: homeData, watch: watch({ supervisor, owner, projects, home: homeData, now }), connections: connections(supervisor, merged),
-            overviews: Object.fromEntries((projects.projects ?? []).map((row) => [row.id, overviewView(row.id, { supervisor, projects })])) });
-          keptState = Date.now() - now >= SLOW_STATE_MS ? { raw, at: Date.now(), body } : null;
-          return send(200, body);
+          let snapshot = keptState?.body;
+          if (!snapshot || now - keptState.at >= STATE_KEPT_MS) {
+            const { supervisor, merged, owner, work, projects, worklist } = readState(now, now - 30 * 86_400_000);
+            const homeData = home(supervisor, owner, projects);
+            snapshot = { observedAt: new Date(now).toISOString(), host: machine, supervisor, roadmap: roadmap.snapshot(),
+              merges: { refreshing: merged.refreshing, repositories: merged.repositories }, owner, projects, work, worklist,
+              home: homeData, watch: watch({ supervisor, owner, projects, home: homeData, now }), connections: connections(supervisor, merged),
+              overviews: Object.fromEntries((projects.projects ?? []).map((row) => [row.id, overviewView(row.id, { supervisor, projects })])) };
+            keptState = Date.now() - now >= SLOW_STATE_MS ? { at: Date.now(), body: snapshot } : null;
+          }
+          const events = snapshot.supervisor.recent;
+          if (!events) return send(200, snapshot);
+          const since = Number.isSafeInteger(raw) && raw > 0 ? Math.min(Date.parse(snapshot.observedAt), Math.max(raw, events.since)) : null;
+          const recent = since === null ? null : { since, published: events.published.filter(row => row.at >= since),
+            failures: events.failures.filter(row => row.at >= since) };
+          const supervisor = { ...snapshot.supervisor, recent };
+          return send(200, { ...snapshot, supervisor, owner: { ...snapshot.owner, recent: recentSummary(supervisor, snapshot.owner.campaigns) } });
         }
         // The view layer of the owner UI v2 (OWNER_UI_V2 section 8, WP1): one allowlisted view per screen, read-only.
         if (path === '/api/v2/home') {

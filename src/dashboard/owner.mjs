@@ -1042,7 +1042,7 @@ function alsoForYou(supervisor, campaigns, releases) {
 }
 
 /** "Since you last looked": merged, delivered, newly waiting for the owner, and failed or rejected runs. */
-function recentSummary(supervisor, campaigns) {
+export function recentSummary(supervisor, campaigns) {
   const recent = supervisor.recent;
   if (!recent) return null;
   const merged = [], waiting = [];
