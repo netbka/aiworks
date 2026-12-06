@@ -324,9 +324,12 @@ export function validateTask(task, where, { seen, constraints, bad, local = fals
       task.writes.length > 32 || !task.writes.every(writeEntry) || new Set(task.writes.map((w) => w.toLowerCase())).size !== task.writes.length)) {
     bad(`${where}.writes must be 1..32 unique repository-relative path prefixes or resource:<name> entries on a commit task`);
   }
-  if (!text(task.goal, 1500)) bad(`${where}.goal required (max 1500)`, {
-    field: `${where}.goal`, actual: typeof task.goal === 'string' ? task.goal.length : null, max: 1500,
-  });
+  if (!text(task.goal, 1500)) {
+    const actual = typeof task.goal === 'string' ? task.goal.length : null;
+    const field = `${where}.goal`;
+    bad(actual > 1500 ? `${field} contains ${actual} characters (maximum 1500). Shorten the goal before resubmitting`
+      : `${field} requires a non-empty string (maximum 1500 characters)`, { field, actual, max: 1500 });
+  }
   if (!Array.isArray(task.dependsOn)) bad(`${where}.dependsOn must be an array`);
   if (task.requiresMergedDependencies !== undefined && task.requiresMergedDependencies !== true) bad(`${where}.requiresMergedDependencies must be true when specified`);
   // Dependencies must be declared earlier: the declared order is a topological order, so no cycles.
