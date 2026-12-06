@@ -15,6 +15,7 @@ import http from 'node:http';
 import { createCampaignApiServer, createDashboardServer } from '../../src/dashboard/server.mjs';
 import { recentAdmissionRefusals } from '../../src/dashboard/admission-refusals.mjs';
 import { Store } from '../../src/supervisor/store.mjs';
+import { authorityDigest } from '../../src/supervisor/campaign.mjs';
 import { campaignApiAuthorized, campaignApiSettings } from '../../src/supervisor/remote-campaigns.mjs';
 import { declaration, GOVERNANCE, runtimeCheckout } from '../supervisor/helpers.mjs';
 
@@ -331,7 +332,11 @@ test('with two project tokens active at once, each reaches only its own project\
   assert.equal((await post('/api/campaigns', wiki, wikiAuth)).status, 201);
   assert.equal((await post('/api/campaigns', appCampaign, appAuth)).status, 201);
   for (const [auth, own, foreign] of [[wikiAuth, wiki, appCampaign], [appAuth, appCampaign, wiki]]) {
-    assert.equal((await get(`/api/campaigns/${own.campaignId}/status`, auth)).status, 200);
+    const reply = await get(`/api/campaigns/${own.campaignId}/status`, auth);
+    assert.equal(reply.status, 200);
+    const status = await reply.json();
+    assert.equal(status.authorityDigest, authorityDigest(own));
+    assert.equal(status.declaredMaxWorkerRuns, own.limits.maxWorkerRuns);
     assert.equal((await get(`/api/campaigns/${own.campaignId}/report`, auth)).status, 200);
     const refused = await post('/api/campaigns', foreign, auth);
     assert.equal(refused.status, 403, 'nor may it amend or register another project\'s campaign');

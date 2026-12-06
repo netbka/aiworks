@@ -1491,9 +1491,10 @@ no CORS answer; every other dashboard route retains its Host, Origin, CSRF and c
   `SCOPE_CONFLICT`, a declaration validation message, and so on), at the HTTP status that best fits it: `503` for an
   operator-side condition (unmerged runtime, a missing governance checkout), `403` for a target this installation has
   not registered, `409` for a conflict with existing work, `400` otherwise.
-- **`GET /api/campaigns/:id/status`** answers exactly the reading `cli.mjs status <id>` prints (`api.mjs`
+- **`GET /api/campaigns/:id/status`** includes the reading `cli.mjs status <id>` prints (`api.mjs`
   `campaignStatus`): phase, readiness, tasks, budget, CI and release status, never worker output or a local path. An
-  unregistered id answers `404` with `code: "CAMPAIGN_NOT_FOUND"`.
+  unregistered id answers `404` with `code: "CAMPAIGN_NOT_FOUND"`. An authenticated client can reconcile a lost receipt using
+  `authorityDigest` (SHA-256 of the canonical registered declaration) and `declaredMaxWorkerRuns` (the original grant or null).
 - **`GET /api/campaigns/:id/report`** answers the campaign's report tasks (`remote-campaigns.mjs` `campaignReports`):
   per task its id, state, verified revision, report text and the report's sha256. The text is present only once
   independent verification accepted that exact revision and report digest, passed every required acceptance criterion
