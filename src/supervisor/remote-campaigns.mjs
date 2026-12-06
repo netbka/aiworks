@@ -165,7 +165,7 @@ export function registerRemoteCampaign(store, declaration, { provenanceRoot = CO
     return { status, created: !existing && campaignId !== null };
   } catch (error) {
     if (error instanceof CampaignError) throw remoteFail(STATUS_BY_CODE[error.code] ?? 400, error.code, error.message);
-    if (error instanceof TypeError) throw remoteFail(400, 'INVALID_DECLARATION', error.message);
+    if (error instanceof TypeError) throw Object.assign(remoteFail(400, 'INVALID_DECLARATION', error.message), { fieldIssue: error.fieldIssue });
     throw error;
   }
 }

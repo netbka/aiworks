@@ -1460,6 +1460,24 @@ no CORS answer; every other dashboard route retains its Host, Origin, CSRF and c
   token in the query string is ignored. This token is never the dashboard's
   own per-process CSRF secret that a browser session reads from `GET /api/session` (server.mjs): the two surfaces share
   no secret, so a token good for one never reaches a route of the other.
+- **Admission refusals.** An authenticated, unsuccessful `POST /api/campaigns` returns its normal HTTP
+  status and `error`, together with a `code`, a new `requestId`, and a `refusal` object. For an
+  overlong goal, for example, `field` is `tasks[0].goal`, `actual` is the string length and `max`
+  is 1500. Measurements without a known field are null. `action` is one of `correct-request`,
+  `check-access`, `check-farm`, `check-authorization`, `check-campaign`, or `retry-same-farm`.
+  `retryable` is true only for the last action. A client can show the request ID to correlate an
+  attempt and must reconcile an uncertain outcome with the same farm. Invalid credentials keep the
+  generic authentication response and create no journal entry.
+
+  Authenticated refusals keep their time, request ID, project from the authenticated credential (if
+  scoped), status, code and bounded diagnostic fields in a private SQLite file under
+  `<dataDir>/admission-audit/`. It retains the newest 1000 refusals. The HTTP response includes
+  `auditRecorded: false` if the journal could not be written. Configure `dashboardOwnerSid` in
+  the installation's private `config.json` with the owner's Windows account SID (shown by
+  `whoami /user` in the owner's session). The local dashboard's **Admission refusals** link shows
+  the newest 100 entries after checking the loopback peer's Windows token and existing worker
+  containment checks. A missing binding closes access. Keep the dashboard local and publish only
+  the separate campaign API listener to external clients.
 - **`POST /api/campaigns`** accepts exactly the JSON a private declaration file holds — the same contract
   `src/supervisor/campaign.mjs` `validateDeclaration` checks, the same examples under `tests/fixtures/campaigns/` — up
   to the same 1 MiB a file may be. It does exactly what `cli.mjs start <file>` does with no `--approval`, in order:

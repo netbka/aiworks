@@ -14,6 +14,7 @@ import { PreviewCaptures } from '../supervisor/preview-capture.mjs';
 import { ServerPreviews } from '../supervisor/preview-server.mjs';
 import { ownerView, recentSummary } from './owner.mjs';
 import { elmaReach } from './elma-reach.mjs';
+import { admissionRefusal, recentAdmissionRefusals, admissionRefusalsHtml } from './admission-refusals.mjs';
 import { configuredMergeDelegation } from './merges.mjs';
 import { mergeSettings } from '../supervisor/merge.mjs';
 import { checkConnectedProject, configuredRepositories, confirmProjectRules, connectedProjects, connectProject, createSampleProject, disconnectConnectedProject, listConnectedProjects,
@@ -106,14 +107,16 @@ async function answerCampaignApi(req, route, { dataDir, settings, config, proven
   }
   const governanceRoot = configuredGovernanceRoot(dataDir);
   if (route.register) {
-    const declaration = await readJsonBody(req, CAMPAIGN_API_BYTES);
-    if (!existsSync(join(dataDir, 'supervisor.db'))) return [503, { error: RECORDS_UNREADABLE }];
-    const scope = campaignApiScope(caller, governanceRoot);
-    const store = new Store(join(dataDir, 'supervisor.db'));
     try {
-      const { status, created } = registerRemoteCampaign(store, declaration, { provenanceRoot, governanceRoot, config, scope });
-      return [created ? 201 : 200, status];
-    } finally { store.close(); }
+      const declaration = await readJsonBody(req, CAMPAIGN_API_BYTES);
+      if (!existsSync(join(dataDir, 'supervisor.db'))) throw Object.assign(new Error(RECORDS_UNREADABLE), { status: 503 });
+      const scope = campaignApiScope(caller, governanceRoot);
+      const store = new Store(join(dataDir, 'supervisor.db'));
+      try {
+        const { status, created } = registerRemoteCampaign(store, declaration, { provenanceRoot, governanceRoot, config, scope });
+        return [created ? 201 : 200, status];
+      } finally { store.close(); }
+    } catch (error) { return admissionRefusal(dataDir, caller.projectId, error); }
   }
   let id = null;
   try { id = decodeURIComponent(route.id); } catch { /* refused below */ }
@@ -157,16 +160,20 @@ export function createCampaignApiServer({ dataDir, provenanceRoot = undefined, r
 
 /** Read a JSON request body up to `limit` bytes, or throw a `{ status }` error the route's catch can send as-is. */
 async function readJsonBody(req, limit) {
-  if (req.headers['content-type'] !== 'application/json') throw Object.assign(new Error('The request body must be JSON.'), { status: 415 });
-  if (Number(req.headers['content-length']) > limit) throw Object.assign(new Error('The request body is too large.'), { status: 413 });
+  if (req.headers['content-type'] !== 'application/json') throw Object.assign(new Error('The request body must be JSON.'), { status: 415, code: 'UNSUPPORTED_CONTENT_TYPE' });
+  const bytes = Number(req.headers['content-length']);
+  const oversized = actual => Object.assign(new Error('The request body is too large.'), {
+    status: 413, code: 'REQUEST_TOO_LARGE', fieldIssue: { field: 'bodyBytes', actual, max: limit },
+  });
+  if (bytes > limit) throw oversized(Number.isSafeInteger(bytes) ? bytes : null);
   const chunks = []; let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > limit) throw Object.assign(new Error('The request body is too large.'), { status: 413 });
+    if (size > limit) throw oversized(null);
     chunks.push(chunk);
   }
   try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); }
-  catch { throw Object.assign(new Error('Invalid JSON.'), { status: 400 }); }
+  catch { throw Object.assign(new Error('Invalid JSON.'), { status: 400, code: 'INVALID_JSON' }); }
 }
 
 const staticFiles = new Map([
@@ -297,6 +304,15 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
         req.headers['sec-fetch-site'] === 'cross-site' && !pageNavigation(req, path)) return send(403, { error: 'Only the local dashboard origin is allowed.' });
     try {
       if (req.method === 'GET') {
+        if (path === '/admission-refusals') {
+          if (req.headers.authorization) return send(403, { error: 'A campaign credential cannot read the admission journal.' });
+          const ownerSid = readConfig(dataDir).dashboardOwnerSid;
+          if (typeof ownerSid !== 'string' || !/^S-1-(?:\d+-){1,14}\d+$/.test(ownerSid)) {
+            return send(403, { error: 'The installation owner must be configured to read the admission journal.' });
+          }
+          await ownerCaller(dataDir, store => checkCaller(store, { ...callerCheck, connection: req.socket, ownerSid }));
+          return send(200, admissionRefusalsHtml(recentAdmissionRefusals(dataDir)), 'text/html; charset=utf-8');
+        }
         // Local dashboard only. The remote campaign API never serves cross-project reports.
         const reportFile = /^\/campaign-reports\/(index|audit|[a-f0-9]{64})\.html$/.exec(path);
         if (reportFile) {

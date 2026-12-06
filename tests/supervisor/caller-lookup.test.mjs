@@ -26,6 +26,9 @@ test('the caller lookup names the exact loopback peer and fails closed when it c
   t.after(() => { socket.destroy(); try { process.kill(peerPid); } catch { /* already gone */ } server.close(); });
 
   const found = await windowsCallerLookup(socket);
+  const identified = await windowsCallerLookup(socket, { readOwner: true });
+  assert.match(identified.ownerSid, /^S-1-(\d+-)+\d+$/);
+  assert.equal(identified.pid, peerPid);
   assert.equal(found.pid, peerPid, 'the client end of this exact connection');
   assert.deepEqual(found.jobs, []);
   assert.ok(!found.ancestors.includes(process.pid));

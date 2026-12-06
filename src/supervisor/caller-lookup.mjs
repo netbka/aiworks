@@ -18,7 +18,7 @@ export class CallerLookupError extends Error {
  * `connection` is the request's socket; `jobNames` the job objects of AIWorks's open runs and `runners` their runners'
  * `{ jobName, pid, creationTime }`, so a job that is not visible from here while its runner lives refuses.
  */
-export async function windowsCallerLookup(connection, { jobNames = [], runners = [] } = {}) {
+export async function windowsCallerLookup(connection, { jobNames = [], runners = [], readOwner = false } = {}) {
   if (!POWERSHELL) throw new CallerLookupError('LOOKUP_UNSUPPORTED');
   const { remoteAddress, remotePort, localAddress, localPort } = connection ?? {};
   if (!LOOPBACK.test(remoteAddress ?? '') || !LOOPBACK.test(localAddress ?? '') || !port(remotePort) || !port(localPort)) {
@@ -30,7 +30,7 @@ export async function windowsCallerLookup(connection, { jobNames = [], runners =
     return Number.isSafeInteger(runner?.pid) && /^\d+$/.test(runner?.creationTime ?? '') ? `${runner.pid}:${runner.creationTime}` : '0:0';
   };
   const args = helperArgs(WINDOWS_CALLER_HELPER, { ClientAddress: remoteAddress, ClientPort: remotePort, ServerAddress: localAddress,
-    ServerPort: localPort, Jobs: jobNames.join('|'), Runners: jobNames.map(identity).join('|') });
+    ServerPort: localPort, Jobs: jobNames.join('|'), Runners: jobNames.map(identity).join('|'), ReadOwner: readOwner ? 'yes' : undefined });
   const stdout = await new Promise((resolve) => execFile(POWERSHELL, args, { encoding: 'utf8', windowsHide: true, timeout: 30_000 },
     (error, out) => resolve(error ? null : out.trim())));
   let found = null;
