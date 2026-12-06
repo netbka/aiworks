@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostname } from 'node:os';
@@ -297,6 +297,19 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
         req.headers['sec-fetch-site'] === 'cross-site' && !pageNavigation(req, path)) return send(403, { error: 'Only the local dashboard origin is allowed.' });
     try {
       if (req.method === 'GET') {
+        // Local dashboard only. The remote campaign API never serves cross-project reports.
+        const reportFile = /^\/campaign-reports\/(index|audit|[a-f0-9]{64})\.html$/.exec(path);
+        if (reportFile) {
+          if (req.headers.authorization) return send(403, { error: 'Campaign credentials cannot read installation reports.' });
+          const dir = join(dataDir, 'campaign-reports'), file = join(dir, reportFile[1]+'.html');
+          if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ||
+              !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return send(404, { error: 'Report has not been collected yet.' });
+          const body = readFileSync(file);
+          res.writeHead(200, { 'Content-Type':'text/html; charset=utf-8', 'Cache-Control':'no-store',
+            'Content-Security-Policy':"sandbox allow-same-origin; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            'X-Content-Type-Options':'nosniff', 'Cross-Origin-Resource-Policy':'same-origin', 'Referrer-Policy':'no-referrer' });
+          return res.end(body);
+        }
         if (staticFiles.has(path)) {
           const [file, type] = staticFiles.get(path);
           return send(200, readFileSync(fileURLToPath(new URL(`./public/${file}`, import.meta.url))), type);

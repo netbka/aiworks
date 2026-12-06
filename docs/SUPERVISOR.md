@@ -321,6 +321,22 @@ A changed `.env.example` can pass the path guard only as a regular Git blob of a
 
 ## 5. Commands
 
+The local dashboard collects a private closeout report for each finished or cancelled campaign at startup and every 15 minutes. Open `campaign-reports/index.html` under the supervisor data directory. To collect immediately, run `npm run report:campaigns -- --data <supervisor-directory>`. Repeated collections update the same report when release evidence or a sealed review arrives. The collector reads the supervisor store in a transaction and writes its own files. It can catch up after downtime.
+
+Each report separates task acceptance, the operational verdict inside a structured report, merge records and destination release evidence. A verifier can accept an accurate report that a transfer failed. Model attribution follows operation receipts or launch evidence. The collector can read the installation’s optional scorecard directory (`--reviews <directory>`) for calibrated observation scores, sealed content reviews bound to the original artifact digest, and documented corrective actions. Missing evidence is displayed explicitly. Collection does not launch models or publish reports to external services.
+
+**Delivery audit** in the local dashboard opens `/campaign-reports/audit.html`. The same collection pass refreshes the audit across all campaigns, including open ones. It counts distinct campaigns per release blocker, lists release attempts, and records a new history point when the evidence changes. Both the archive and the audit remain available offline under the data directory.
+
+An installation can describe a multi-campaign handoff in its private `delivery-audit.json`. Each chain has a `tenant`, `repository`, ordered `stages` and `verdicts`. Each stage matches one task ID and an exact purpose template containing a single `{id}`. Keep this ID stable across stages. Each verdict defines the consumer’s recognized value, outcome and required nonempty lists. Only the accepted report bound to the verified head and content digest qualifies. Missing registrations, rejected claims and unreadable verdicts are distinguished.
+
+```json
+{"chains":[{"name":"Package delivery","tenant":"example-org","repository":"example-org/sampleapp",
+  "stages":[{"name":"Test","task":"INSTALL_TEST","purpose":"Install package {id} on test"},
+            {"name":"Production","task":"INSTALL_PROD","purpose":"Install package {id} on production"}],
+  "verdicts":[{"value":"INSTALLED","outcome":"success","requiredLists":["checks"]},
+              {"value":"FAILED","outcome":"failure","requiredLists":["problems"]}]}]}
+```
+
 An ordered executor may be declared as `cli-chain` with `providers` in priority order:
 `codex-cli`, `claude-cli` (model and permission mode required), then `cursor-cli`; `agy-cli`
 (model required) may be added as a fourth provider for web acceptance tasks (section 11).

@@ -200,7 +200,8 @@ test('with its own port configured, the campaign API listener serves only the ca
   assert.equal((await fetch(`${base}/api/campaigns`, { method: 'POST', headers: { ...auth, ...json }, body: JSON.stringify(d) })).status, 201);
   assert.equal((await fetch(`${base}/api/campaigns/${d.campaignId}/status`, { headers: auth })).status, 200);
   assert.equal((await fetch(`${base}/api/campaigns/${d.campaignId}/report`, { headers: auth })).status, 200);
-  for (const path of ['/', '/api/session', '/api/state', '/api/accounts', '/dashboard.js']) {
+  assert.equal((await dashboard.get('/campaign-reports/audit.html', auth)).status, 403);
+  for (const path of ['/', '/api/session', '/api/state', '/api/accounts', '/dashboard.js', '/campaign-reports/audit.html']) {
     assert.equal((await fetch(`${base}${path}`, { headers: auth })).status, 404, path);
   }
   assert.equal((await fetch(`${base}/api/commands`, { method: 'POST', headers: { ...auth, ...json }, body: '{}' })).status, 404);

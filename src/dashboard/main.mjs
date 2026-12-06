@@ -3,9 +3,9 @@ import { fileURLToPath } from 'node:url';
 import { readReleaseAuthorizations, RoadmapSource } from './roadmap.mjs';
 import { configuredGovernanceRoot } from '../supervisor/governance.mjs';
 import { configuredCheckouts, configuredGitCommand, configuredLocalMain, MergeWatcher, publishedSteps } from './merges.mjs';
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { hostname } from 'node:os';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createCampaignApiServer, createDashboardServer } from './server.mjs';
 import { campaignApiSettings } from '../supervisor/remote-campaigns.mjs';
 import { windowsCallerLookup } from '../supervisor/caller-lookup.mjs';
@@ -41,6 +41,20 @@ const server = createDashboardServer({ dataDir, roadmap, merges, host: { name: h
 server.on('error', (error) => { console.error(`Dashboard could not listen (${error.code ?? 'unknown'}).`); process.exitCode = 1; });
 server.listen(port, '127.0.0.1', () => {
   console.log(`AIWorks dashboard: http://127.0.0.1:${port}`);
+  let collecting = false;
+  function refreshCampaignReports() {
+    if (collecting || !existsSync(resolve(dataDir, 'supervisor.db'))) return;
+    collecting = true;
+    execFile(process.execPath, [resolve(root, 'scripts/campaign-reports.mjs'), '--data', dataDir],
+      { windowsHide: true }, error => {
+        collecting = false;
+        if (error) console.error('Campaign report collection failed. The next pass will retry.', error.code);
+      });
+  }
+  refreshCampaignReports();
+  const timer = setInterval(refreshCampaignReports, 15 * 60_000);
+  timer.unref();
+  server.once('close', () => clearInterval(timer));
 });
 // The campaign API's own listener (config.json campaignApi.port, off by default; docs/SUPERVISOR.md section 16): read at
 // start, so a new or changed port takes effect when the dashboard restarts.
