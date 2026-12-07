@@ -321,6 +321,22 @@ A changed `.env.example` can pass the path guard only as a regular Git blob of a
 
 ## 5. Commands
 
+The local dashboard collects a private closeout report for each finished or cancelled campaign at startup and every 15 minutes. Open `campaign-reports/index.html` under the supervisor data directory. To collect immediately, run `npm run report:campaigns -- --data <supervisor-directory>`. Repeated collections update the same report when release evidence or a sealed review arrives. The collector reads the supervisor store in a transaction and writes its own files. It can catch up after downtime.
+
+Each report separates task acceptance, the operational verdict inside a structured report, merge records and destination release evidence. A verifier can accept an accurate report that a transfer failed. Model attribution follows operation receipts or launch evidence. The collector can read the installation’s optional scorecard directory (`--reviews <directory>`) for calibrated observation scores, sealed content reviews bound to the original artifact digest, and documented corrective actions. Missing evidence is displayed explicitly. Collection does not launch models or publish reports to external services.
+
+**Delivery audit** in the local dashboard opens `/campaign-reports/audit.html`. The same collection pass refreshes the audit across all campaigns, including open ones. It counts distinct campaigns per release blocker, lists release attempts, and records a new history point when the evidence changes. Both the archive and the audit remain available offline under the data directory.
+
+An installation can describe a multi-campaign handoff in its private `delivery-audit.json`. Each chain has a `tenant`, `repository`, ordered `stages` and `verdicts`. Each stage matches one task ID and an exact purpose template containing a single `{id}`. Keep this ID stable across stages. Each verdict defines the consumer’s recognized value, outcome and required nonempty lists. Only the accepted report bound to the verified head and content digest qualifies. Missing registrations, rejected claims and unreadable verdicts are distinguished.
+
+```json
+{"chains":[{"name":"Package delivery","tenant":"example-org","repository":"example-org/sampleapp",
+  "stages":[{"name":"Test","task":"INSTALL_TEST","purpose":"Install package {id} on test"},
+            {"name":"Production","task":"INSTALL_PROD","purpose":"Install package {id} on production"}],
+  "verdicts":[{"value":"INSTALLED","outcome":"success","requiredLists":["checks"]},
+              {"value":"FAILED","outcome":"failure","requiredLists":["problems"]}]}]}
+```
+
 An ordered executor may be declared as `cli-chain` with `providers` in priority order:
 `codex-cli`, `claude-cli` (model and permission mode required), then `cursor-cli`; `agy-cli`
 (model required) may be added as a fourth provider for web acceptance tasks (section 11).
@@ -1444,6 +1460,24 @@ no CORS answer; every other dashboard route retains its Host, Origin, CSRF and c
   token in the query string is ignored. This token is never the dashboard's
   own per-process CSRF secret that a browser session reads from `GET /api/session` (server.mjs): the two surfaces share
   no secret, so a token good for one never reaches a route of the other.
+- **Admission refusals.** An authenticated, unsuccessful `POST /api/campaigns` returns its normal HTTP
+  status and `error`, together with a `code`, a new `requestId`, and a `refusal` object. For an
+  overlong goal, for example, `field` is `tasks[0].goal`, `actual` is the string length and `max`
+  is 1500. Measurements without a known field are null. `action` is one of `correct-request`,
+  `check-access`, `check-farm`, `check-authorization`, `check-campaign`, or `retry-same-farm`.
+  `retryable` is true only for the last action. A client can show the request ID to correlate an
+  attempt and must reconcile an uncertain outcome with the same farm. Invalid credentials keep the
+  generic authentication response and create no journal entry.
+
+  Authenticated refusals keep their time, request ID, project from the authenticated credential (if
+  scoped), status, code and bounded diagnostic fields in a private SQLite file under
+  `<dataDir>/admission-audit/`. It retains the newest 1000 refusals. The HTTP response includes
+  `auditRecorded: false` if the journal could not be written. Configure `dashboardOwnerSid` in
+  the installation's private `config.json` with the owner's Windows account SID (shown by
+  `whoami /user` in the owner's session). The local dashboard's **Admission refusals** link shows
+  the newest 100 entries after checking the loopback peer's Windows token and existing worker
+  containment checks. A missing binding closes access. Keep the dashboard local and publish only
+  the separate campaign API listener to external clients.
 - **`POST /api/campaigns`** accepts exactly the JSON a private declaration file holds — the same contract
   `src/supervisor/campaign.mjs` `validateDeclaration` checks, the same examples under `tests/fixtures/campaigns/` — up
   to the same 1 MiB a file may be. It does exactly what `cli.mjs start <file>` does with no `--approval`, in order:
@@ -1457,9 +1491,10 @@ no CORS answer; every other dashboard route retains its Host, Origin, CSRF and c
   `SCOPE_CONFLICT`, a declaration validation message, and so on), at the HTTP status that best fits it: `503` for an
   operator-side condition (unmerged runtime, a missing governance checkout), `403` for a target this installation has
   not registered, `409` for a conflict with existing work, `400` otherwise.
-- **`GET /api/campaigns/:id/status`** answers exactly the reading `cli.mjs status <id>` prints (`api.mjs`
+- **`GET /api/campaigns/:id/status`** includes the reading `cli.mjs status <id>` prints (`api.mjs`
   `campaignStatus`): phase, readiness, tasks, budget, CI and release status, never worker output or a local path. An
-  unregistered id answers `404` with `code: "CAMPAIGN_NOT_FOUND"`.
+  unregistered id answers `404` with `code: "CAMPAIGN_NOT_FOUND"`. An authenticated client can reconcile a lost receipt using
+  `authorityDigest` (SHA-256 of the canonical registered declaration) and `declaredMaxWorkerRuns` (the original grant or null).
 - **`GET /api/campaigns/:id/report`** answers the campaign's report tasks (`remote-campaigns.mjs` `campaignReports`):
   per task its id, state, verified revision, report text and the report's sha256. The text is present only once
   independent verification accepted that exact revision and report digest, passed every required acceptance criterion

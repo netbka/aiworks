@@ -1,6 +1,6 @@
 param(
   [string]$ClientAddress, [int]$ClientPort, [string]$ServerAddress, [int]$ServerPort,
-  [string]$Jobs = '', [string]$Runners = ''
+  [string]$Jobs = '', [string]$Runners = '', [string]$ReadOwner = ''
 )
 # The dashboard's caller lookup (local-admission.mjs checkCaller, caller-lookup.mjs). It names the process at the client
 # end of one IPv4 loopback connection, by the whole endpoint tuple, then its parent chain and which of the named job
@@ -12,6 +12,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Net;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 
 public static class CallerLookup {
@@ -19,6 +20,7 @@ public static class CallerLookup {
   const int ESTABLISHED = 5, ROW = 160, MAX_DEPTH = 64;
   [DllImport("iphlpapi.dll")] static extern uint GetExtendedTcpTable(IntPtr table, ref int size, bool order, int family, int kind, uint reserved);
   [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+  [DllImport("advapi32.dll", SetLastError=true)] static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
   [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] static extern IntPtr OpenJobObject(uint access, bool inherit, string name);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool IsProcessInJob(IntPtr process, IntPtr job, out bool result);
   [DllImport("kernel32.dll", SetLastError=true)] static extern bool GetProcessTimes(IntPtr process, out long creation, out long exit, out long kernel, out long user);
@@ -79,7 +81,7 @@ public static class CallerLookup {
     return process;
   }
 
-  public static string Lookup(string clientText, int clientPort, string serverText, int serverPort, string[] jobs, string[] runners) {
+  public static string Lookup(string clientText, int clientPort, string serverText, int serverPort, string[] jobs, string[] runners, bool readOwner) {
     uint client = Address(clientText), server = Address(serverText);
     List<IntPtr> held = new List<IntPtr>();
     try {
@@ -131,7 +133,17 @@ public static class CallerLookup {
         } finally { CloseHandle(job); }
       }
 
-      StringBuilder json = new StringBuilder("{\"pid\":" + row.pid + ",\"ancestors\":[");
+      StringBuilder json = new StringBuilder("{\"pid\":" + row.pid);
+      if (readOwner) {
+        IntPtr token;
+        Check(OpenProcessToken(caller, 8 /* TOKEN_QUERY */, out token));
+        try {
+          using (WindowsIdentity identity = new WindowsIdentity(token)) {
+            json.Append(",\"ownerSid\":\"").Append(identity.User.Value).Append("\"");
+          }
+        } finally { CloseHandle(token); }
+      }
+      json.Append(",\"ancestors\":[");
       for (int i = 0; i < ancestors.Count; i++) json.Append(i > 0 ? "," : "").Append(ancestors[i]);
       json.Append("],\"jobs\":[");
       for (int i = 0; i < member.Count; i++) json.Append(i > 0 ? "," : "").Append("\"" + member[i].Replace("\\", "\\\\") + "\"");
@@ -153,5 +165,5 @@ try {
   $jobList = [string[]]@($Jobs -split '\|' | Where-Object { $_ })
   $runnerList = [string[]]@($Runners -split '\|' | Where-Object { $_ })
   if ($jobList.Count -ne $runnerList.Count) { exit 1 }
-  [CallerLookup]::Lookup($ClientAddress, $ClientPort, $ServerAddress, $ServerPort, $jobList, $runnerList)
+  [CallerLookup]::Lookup($ClientAddress, $ClientPort, $ServerAddress, $ServerPort, $jobList, $runnerList, ($ReadOwner -eq 'yes'))
 } catch { exit 1 }

@@ -139,7 +139,11 @@ export const executorOrder = (executor) => executor.kind === 'cli-chain' ? execu
 
 export function validateDeclaration(declaration) {
   const errors = [];
-  const bad = (message) => errors.push(message);
+  let fieldIssue;
+  const bad = (message, issue) => {
+    errors.push(message);
+    if (issue && !fieldIssue) fieldIssue = issue;
+  };
   const d = declaration;
   if (!d || typeof d !== 'object' || Array.isArray(d)) throw new TypeError('campaign declaration must be an object');
   // Only a version 2 declaration may carry `envelope`; on version 1 it stays an unknown key, as before.
@@ -259,7 +263,7 @@ export function validateDeclaration(declaration) {
   // A task without web on an all-agy declaration registers: whether agy may run it is the runtime switch config.json
   // agy.codeRoles, which registration cannot see. With it off, or for a commit task, the task waits as unavailable
   // (executors.roleUnavailableReason).
-  if (errors.length) throw new TypeError(`invalid campaign declaration: ${errors.join('; ')}`);
+  if (errors.length) throw Object.assign(new TypeError(`invalid campaign declaration: ${errors.join('; ')}`), { fieldIssue });
   return d;
 }
 
@@ -320,7 +324,12 @@ export function validateTask(task, where, { seen, constraints, bad, local = fals
       task.writes.length > 32 || !task.writes.every(writeEntry) || new Set(task.writes.map((w) => w.toLowerCase())).size !== task.writes.length)) {
     bad(`${where}.writes must be 1..32 unique repository-relative path prefixes or resource:<name> entries on a commit task`);
   }
-  if (!text(task.goal, 1500)) bad(`${where}.goal required (max 1500)`);
+  if (!text(task.goal, 1500)) {
+    const actual = typeof task.goal === 'string' ? task.goal.length : null;
+    const field = `${where}.goal`;
+    bad(actual > 1500 ? `${field} contains ${actual} characters (maximum 1500). Shorten the goal before resubmitting`
+      : `${field} requires a non-empty string (maximum 1500 characters)`, { field, actual, max: 1500 });
+  }
   if (!Array.isArray(task.dependsOn)) bad(`${where}.dependsOn must be an array`);
   if (task.requiresMergedDependencies !== undefined && task.requiresMergedDependencies !== true) bad(`${where}.requiresMergedDependencies must be true when specified`);
   // Dependencies must be declared earlier: the declared order is a topological order, so no cycles.
