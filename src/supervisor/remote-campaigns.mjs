@@ -22,7 +22,7 @@ import { CampaignError, campaignStatus } from './api.mjs';
 import { specsOf } from './plan.mjs';
 import { passedCheck } from './result-review.mjs';
 import { CODE_ROOT, revisionNotMerged, runtimeTrust } from './provenance.mjs';
-import { assertRegisteredTarget } from './campaign.mjs';
+import { assertRegisteredTarget, authorityDigest, campaignLimits } from './campaign.mjs';
 import { approvalRequired, approvedStart } from './approvals.mjs';
 import { requireGovernanceRoot } from './governance.mjs';
 import { CAMPAIGN_TOKEN_PREFIX, PROJECT_ID, configuredTokenRefs } from './campaign-token.mjs';
@@ -165,7 +165,7 @@ export function registerRemoteCampaign(store, declaration, { provenanceRoot = CO
     return { status, created: !existing && campaignId !== null };
   } catch (error) {
     if (error instanceof CampaignError) throw remoteFail(STATUS_BY_CODE[error.code] ?? 400, error.code, error.message);
-    if (error instanceof TypeError) throw remoteFail(400, 'INVALID_DECLARATION', error.message);
+    if (error instanceof TypeError) throw Object.assign(remoteFail(400, 'INVALID_DECLARATION', error.message), { fieldIssue: error.fieldIssue });
     throw error;
   }
 }
@@ -177,5 +177,7 @@ export function registerRemoteCampaign(store, declaration, { provenanceRoot = CO
 export function remoteCampaignStatus(store, id, { scope = null, config = {}, releaseStop = false, now = Date.now() } = {}) {
   const row = store.campaign(id);
   if (!row || (scope !== null && storedRepository(row) !== scope)) throw remoteFail(404, 'CAMPAIGN_NOT_FOUND', `campaign ${id} is not registered`);
-  return campaignStatus(store, id, now, { config, selfHostingConfig: config, releaseStop });
+  const status = campaignStatus(store, id, now, { config, selfHostingConfig: config, releaseStop });
+  // A caller reconciling a lost admission receipt needs the registered authorization, including its original limit.
+  return { ...status, authorityDigest: authorityDigest(row.declaration), declaredMaxWorkerRuns: campaignLimits(row.declaration).maxWorkerRuns };
 }

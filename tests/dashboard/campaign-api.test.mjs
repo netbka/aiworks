@@ -13,7 +13,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import http from 'node:http';
 import { createCampaignApiServer, createDashboardServer } from '../../src/dashboard/server.mjs';
+import { recentAdmissionRefusals } from '../../src/dashboard/admission-refusals.mjs';
 import { Store } from '../../src/supervisor/store.mjs';
+import { authorityDigest } from '../../src/supervisor/campaign.mjs';
 import { campaignApiAuthorized, campaignApiSettings } from '../../src/supervisor/remote-campaigns.mjs';
 import { declaration, GOVERNANCE, runtimeCheckout } from '../supervisor/helpers.mjs';
 
@@ -53,16 +55,16 @@ process.exit(0);
 }
 
 /** A data directory with an empty but schema-ready store and a config.json pointing at the synthetic governance fixture. */
-function fixture(t, { campaignApi } = {}) {
+function fixture(t, { campaignApi, dashboardOwnerSid } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'aiworks-campaign-api-'));
   t.after(() => rmSync(dataDir, { recursive: true, force: true, maxRetries: 5 }));
   new Store(join(dataDir, 'supervisor.db')).close();
-  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ governanceRoot: GOVERNANCE, ...(campaignApi ? { campaignApi } : {}) }));
+  writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ governanceRoot: GOVERNANCE, campaignApi, dashboardOwnerSid }));
   return dataDir;
 }
 
-async function serve(t, dataDir, { provenanceRoot, apiOnly = false } = {}) {
-  const server = apiOnly ? createCampaignApiServer({ dataDir, provenanceRoot }) : createDashboardServer({ dataDir, provenanceRoot,
+async function serve(t, dataDir, { provenanceRoot, apiOnly = false, callerCheck } = {}) {
+  const server = apiOnly ? createCampaignApiServer({ dataDir, provenanceRoot }) : createDashboardServer({ dataDir, provenanceRoot, callerCheck,
     roadmap: { snapshot: () => ({ entries: [], governance: { configured: false, reason: 'Synthetic test.' } }) } });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -162,6 +164,43 @@ test('refuses unmerged runtime code and an unregistered target, without register
   try { assert.equal(store.campaign(notRegistered.campaignId), null); } finally { store.close(); }
 });
 
+test('a refused registration keeps its diagnostics private to the bound owner', async t => {
+  const token = tokenHelper(t);
+  const campaignApi = { enabled: true, port: 4319, tokenRef: token.ref, credentialStore: { kind: 'command', command: token.command } };
+  const sid = 'S-1-5-21-101-102-103-1001';
+  const dataDir = fixture(t, { campaignApi, dashboardOwnerSid: sid });
+  const runtime = runtimeCheckout();
+  t.after(() => runtime.cleanup());
+  const api = await serve(t, dataDir, { provenanceRoot: runtime.root, apiOnly: true });
+  let peerSid = 'S-1-5-21-101-102-103-1002';
+  const dashboard = await serve(t, dataDir, { provenanceRoot: runtime.root,
+    callerCheck: { platform: 'win32', lookup: (_connection, { readOwner }) =>
+      ({ pid: 999991, ancestors: [], jobs: [], ownerSid: readOwner ? peerSid : null }) } });
+  const d = declaration({ campaignId: 'private-request-identifier' });
+  d.tasks[0].goal = 'private-text-'.padEnd(1660, 'x');
+  d['private-validation-key'] = true;
+  const auth = { authorization: `Bearer ${token.value}` };
+  assert.equal((await api.post('/api/campaigns', d)).status, 401);
+  assert.equal(recentAdmissionRefusals(dataDir).length, 0);
+  const answer = await api.post('/api/campaigns', d, auth);
+  assert.equal(answer.status, 400);
+  const { requestId, refusal, code, auditRecorded } = await answer.json();
+  assert.equal(code, 'INVALID_DECLARATION');
+  assert.equal(auditRecorded, true);
+  assert.deepEqual(refusal, { field: 'tasks[0].goal', actual: 1660, max: 1500, action: 'correct-request', retryable: false });
+  const records = recentAdmissionRefusals(dataDir);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].requestId, requestId);
+  assert.ok(!JSON.stringify(records).includes('private-') && !JSON.stringify(records).includes(token.value));
+  assert.equal((await api.get('/admission-refusals', auth)).status, 404);
+  assert.equal((await dashboard.get('/admission-refusals')).status, 403);
+  peerSid = sid;
+  assert.equal((await dashboard.get('/admission-refusals', auth)).status, 403);
+  const report = await dashboard.get('/admission-refusals');
+  assert.equal(report.status, 200);
+  assert.ok((await report.text()).includes(requestId));
+});
+
 test('rejects an oversized, non-JSON or malformed body before touching the store', async (t) => {
   const token = tokenHelper(t);
   const dataDir = fixture(t, { campaignApi: { enabled: true, tokenRef: token.ref, credentialStore: { kind: 'command', command: token.command } } });
@@ -200,7 +239,8 @@ test('with its own port configured, the campaign API listener serves only the ca
   assert.equal((await fetch(`${base}/api/campaigns`, { method: 'POST', headers: { ...auth, ...json }, body: JSON.stringify(d) })).status, 201);
   assert.equal((await fetch(`${base}/api/campaigns/${d.campaignId}/status`, { headers: auth })).status, 200);
   assert.equal((await fetch(`${base}/api/campaigns/${d.campaignId}/report`, { headers: auth })).status, 200);
-  for (const path of ['/', '/api/session', '/api/state', '/api/accounts', '/dashboard.js']) {
+  assert.equal((await dashboard.get('/campaign-reports/audit.html', auth)).status, 403);
+  for (const path of ['/', '/api/session', '/api/state', '/api/accounts', '/dashboard.js', '/campaign-reports/audit.html']) {
     assert.equal((await fetch(`${base}${path}`, { headers: auth })).status, 404, path);
   }
   assert.equal((await fetch(`${base}/api/commands`, { method: 'POST', headers: { ...auth, ...json }, body: '{}' })).status, 404);
@@ -292,7 +332,11 @@ test('with two project tokens active at once, each reaches only its own project\
   assert.equal((await post('/api/campaigns', wiki, wikiAuth)).status, 201);
   assert.equal((await post('/api/campaigns', appCampaign, appAuth)).status, 201);
   for (const [auth, own, foreign] of [[wikiAuth, wiki, appCampaign], [appAuth, appCampaign, wiki]]) {
-    assert.equal((await get(`/api/campaigns/${own.campaignId}/status`, auth)).status, 200);
+    const reply = await get(`/api/campaigns/${own.campaignId}/status`, auth);
+    assert.equal(reply.status, 200);
+    const status = await reply.json();
+    assert.equal(status.authorityDigest, authorityDigest(own));
+    assert.equal(status.declaredMaxWorkerRuns, own.limits.maxWorkerRuns);
     assert.equal((await get(`/api/campaigns/${own.campaignId}/report`, auth)).status, 200);
     const refused = await post('/api/campaigns', foreign, auth);
     assert.equal(refused.status, 403, 'nor may it amend or register another project\'s campaign');

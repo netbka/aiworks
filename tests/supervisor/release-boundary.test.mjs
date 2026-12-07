@@ -34,6 +34,11 @@ const ALLOWED = [
   ['src/supervisor/check-services.mjs', "git(['update-ref', 'refs/heads/aiworks-source', sha], own)",
     'the one head of a self-contained bundle, in a temporary repository fullBundleOf creates and deletes; no project ref'],
   ['src/supervisor/adapters/agy.mjs', 'update-ref|filter-branch', 'the AGY code-mode audit: a worker command naming it voids the run'],
+  ['src/dashboard/shared-knowledge.mjs', "run('merge', '--quiet', '--no-edit', '-X', 'theirs'",
+    "the shared-knowledge branch merged into the operator's own clone for it; no project, no release"],
+  ['src/dashboard/shared-knowledge.mjs', "run('merge', '--abort')", 'undoing that merge when it fails'],
+  ['src/supervisor/deploy-tool.mjs', 'async function deploy({ server: tier, archive }) {',
+    "a build worker's deploy tool (aiworks#64): a managed platform's own deploy command for a task's declared deployEnv under its registry switch; no AIWorks release"],
 ];
 
 /** Every match of a rule in one file's text: [{ file, line, rule, text }]. Matches under release/ are allowed. */

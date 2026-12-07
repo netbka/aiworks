@@ -1,6 +1,6 @@
 import { createServer } from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { hostname } from 'node:os';
@@ -12,8 +12,9 @@ import { campaignApiAuthorized, campaignApiScope, campaignApiSettings, campaignR
 import { PREVIEW_POLICY, PreviewSessions } from '../supervisor/preview.mjs';
 import { PreviewCaptures } from '../supervisor/preview-capture.mjs';
 import { ServerPreviews } from '../supervisor/preview-server.mjs';
-import { ownerView } from './owner.mjs';
+import { ownerView, recentSummary } from './owner.mjs';
 import { elmaReach } from './elma-reach.mjs';
+import { admissionRefusal, recentAdmissionRefusals, admissionRefusalsHtml } from './admission-refusals.mjs';
 import { configuredMergeDelegation } from './merges.mjs';
 import { mergeSettings } from '../supervisor/merge.mjs';
 import { checkConnectedProject, configuredRepositories, confirmProjectRules, connectedProjects, connectProject, createSampleProject, disconnectConnectedProject, listConnectedProjects,
@@ -26,8 +27,17 @@ import { applyResult, approvePlan, editPlan, requestPlanAndDo, undoApply, workVi
 import { projectSettingsView, saveProjectSettings } from './project-settings.mjs';
 import { alertsView, saveAlerts } from './alerts.mjs';
 import { knowledgeView, saveKnowledge, usageView } from './knowledge.mjs';
+import { sharedKnowledgeSync } from './shared-knowledge.mjs';
 import { closeImportedIssues, commentWorkItem, createWorkItem, ownerOnly, recordTrustedMain, setWorkItemState, workItemView, workListView } from './work-list.mjs';
 import { connectionsView, EVENT_TYPES, homeView, markReportRead, markSeen, overviewView, readLastSeen, readReports, releasesView, trustedMainView, typedEvents, withReadOnlyStore } from './views.mjs';
+import { watchView } from './watch.mjs';
+
+// Now and Board are for looking only. If their view fails on a record it does not expect, it alone reads as unavailable:
+// /api/state, and with it every owner screen, still answers.
+function watch(input) {
+  try { return watchView(input); }
+  catch { return { available: false, stopped: null, counts: null, stalls: [], goals: [], steps: [], landed: null }; }
+}
 
 /**
  * The caller check of a protected owner action that writes through a synchronous store transaction (Review of a result):
@@ -59,6 +69,8 @@ function campaignApiRoute(method, path) {
   return read ? { id: read[1], kind: read[2] } : null;
 }
 
+// One shared-knowledge sync per process (shared-knowledge.mjs).
+let sharedSync = null;
 const readConfig = (dataDir) => {
   try { const config = JSON.parse(readFileSync(join(dataDir, 'config.json'), 'utf8')); return config && typeof config === 'object' && !Array.isArray(config) ? config : {}; }
   catch { return {}; }
@@ -95,14 +107,16 @@ async function answerCampaignApi(req, route, { dataDir, settings, config, proven
   }
   const governanceRoot = configuredGovernanceRoot(dataDir);
   if (route.register) {
-    const declaration = await readJsonBody(req, CAMPAIGN_API_BYTES);
-    if (!existsSync(join(dataDir, 'supervisor.db'))) return [503, { error: RECORDS_UNREADABLE }];
-    const scope = campaignApiScope(caller, governanceRoot);
-    const store = new Store(join(dataDir, 'supervisor.db'));
     try {
-      const { status, created } = registerRemoteCampaign(store, declaration, { provenanceRoot, governanceRoot, config, scope });
-      return [created ? 201 : 200, status];
-    } finally { store.close(); }
+      const declaration = await readJsonBody(req, CAMPAIGN_API_BYTES);
+      if (!existsSync(join(dataDir, 'supervisor.db'))) throw Object.assign(new Error(RECORDS_UNREADABLE), { status: 503 });
+      const scope = campaignApiScope(caller, governanceRoot);
+      const store = new Store(join(dataDir, 'supervisor.db'));
+      try {
+        const { status, created } = registerRemoteCampaign(store, declaration, { provenanceRoot, governanceRoot, config, scope });
+        return [created ? 201 : 200, status];
+      } finally { store.close(); }
+    } catch (error) { return admissionRefusal(dataDir, caller.projectId, error); }
   }
   let id = null;
   try { id = decodeURIComponent(route.id); } catch { /* refused below */ }
@@ -146,16 +160,20 @@ export function createCampaignApiServer({ dataDir, provenanceRoot = undefined, r
 
 /** Read a JSON request body up to `limit` bytes, or throw a `{ status }` error the route's catch can send as-is. */
 async function readJsonBody(req, limit) {
-  if (req.headers['content-type'] !== 'application/json') throw Object.assign(new Error('The request body must be JSON.'), { status: 415 });
-  if (Number(req.headers['content-length']) > limit) throw Object.assign(new Error('The request body is too large.'), { status: 413 });
+  if (req.headers['content-type'] !== 'application/json') throw Object.assign(new Error('The request body must be JSON.'), { status: 415, code: 'UNSUPPORTED_CONTENT_TYPE' });
+  const bytes = Number(req.headers['content-length']);
+  const oversized = actual => Object.assign(new Error('The request body is too large.'), {
+    status: 413, code: 'REQUEST_TOO_LARGE', fieldIssue: { field: 'bodyBytes', actual, max: limit },
+  });
+  if (bytes > limit) throw oversized(Number.isSafeInteger(bytes) ? bytes : null);
   const chunks = []; let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > limit) throw Object.assign(new Error('The request body is too large.'), { status: 413 });
+    if (size > limit) throw oversized(null);
     chunks.push(chunk);
   }
   try { return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))); }
-  catch { throw Object.assign(new Error('Invalid JSON.'), { status: 400 }); }
+  catch { throw Object.assign(new Error('Invalid JSON.'), { status: 400, code: 'INVALID_JSON' }); }
 }
 
 const staticFiles = new Map([
@@ -164,6 +182,7 @@ const staticFiles = new Map([
   ['/dashboard.js', ['dashboard.js', 'text/javascript; charset=utf-8']],
   ['/router.mjs', ['router.mjs', 'text/javascript; charset=utf-8']],
   ['/home.mjs', ['home.mjs', 'text/javascript; charset=utf-8']],
+  ['/watch.mjs', ['watch.mjs', 'text/javascript; charset=utf-8']],
   // The state copy module (OWNER_WORKSPACE S4): one file that both the page and Node load.
   ['/copy.mjs', ['../copy.mjs', 'text/javascript; charset=utf-8']],
 ]);
@@ -235,8 +254,7 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
   // Settings -> Connections, with the trusted main and its backup read locally (never fetched).
   const connections = (supervisor, merged) => connectionsView({ supervisor, merges: merged,
     trustedMain: withReadOnlyStore(dataDir, (store, config) => trustedMainView(store, config), null) });
-  // The page's poll gives up after 6 s and comes back 5 s later. When building the state takes longer, the finished answer
-  // is kept for that next poll, or no poll would ever be answered. A change made here drops it at once.
+  // Tabs share a slow snapshot and get their own last-visit summaries from its journal window.
   let keptState = null;
   const server = createServer(async (req, res) => {
     if (req.method !== 'GET') { keptState = null; res.once('finish', () => { keptState = null; }); }
@@ -286,6 +304,28 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
         req.headers['sec-fetch-site'] === 'cross-site' && !pageNavigation(req, path)) return send(403, { error: 'Only the local dashboard origin is allowed.' });
     try {
       if (req.method === 'GET') {
+        if (path === '/admission-refusals') {
+          if (req.headers.authorization) return send(403, { error: 'A campaign credential cannot read the admission journal.' });
+          const ownerSid = readConfig(dataDir).dashboardOwnerSid;
+          if (typeof ownerSid !== 'string' || !/^S-1-(?:\d+-){1,14}\d+$/.test(ownerSid)) {
+            return send(403, { error: 'The installation owner must be configured to read the admission journal.' });
+          }
+          await ownerCaller(dataDir, store => checkCaller(store, { ...callerCheck, connection: req.socket, ownerSid }));
+          return send(200, admissionRefusalsHtml(recentAdmissionRefusals(dataDir)), 'text/html; charset=utf-8');
+        }
+        // Local dashboard only. The remote campaign API never serves cross-project reports.
+        const reportFile = /^\/campaign-reports\/(index|audit|[a-f0-9]{64})\.html$/.exec(path);
+        if (reportFile) {
+          if (req.headers.authorization) return send(403, { error: 'Campaign credentials cannot read installation reports.' });
+          const dir = join(dataDir, 'campaign-reports'), file = join(dir, reportFile[1]+'.html');
+          if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() ||
+              !lstatSync(file, { throwIfNoEntry: false })?.isFile()) return send(404, { error: 'Report has not been collected yet.' });
+          const body = readFileSync(file);
+          res.writeHead(200, { 'Content-Type':'text/html; charset=utf-8', 'Cache-Control':'no-store',
+            'Content-Security-Policy':"sandbox allow-same-origin; default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            'X-Content-Type-Options':'nosniff', 'Cross-Origin-Resource-Policy':'same-origin', 'Referrer-Policy':'no-referrer' });
+          return res.end(body);
+        }
         if (staticFiles.has(path)) {
           const [file, type] = staticFiles.get(path);
           return send(200, readFileSync(fileURLToPath(new URL(`./public/${file}`, import.meta.url))), type);
@@ -296,21 +336,33 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
           if (req.socket.destroyed) return undefined;
           // `since`: the viewer's last visit (ms), for "since you last looked"; bounded to the last 30 days.
           const now = Date.now(), raw = Number(new URL(req.url, origin).searchParams.get('since'));
-          if (keptState?.raw === raw && now - keptState.at < STATE_KEPT_MS) return send(200, keptState.body);
-          const since = Number.isSafeInteger(raw) && raw > 0 ? Math.min(now, Math.max(raw, now - 30 * 86_400_000)) : undefined;
-          const { supervisor, merged, owner, work, projects, worklist } = readState(now, since);
-          // Home, Settings -> Connections (OWNER_UI_V2 WP1): the same allowlisted views /api/v2 serves, in the one poll.
-          const body = JSON.stringify({ observedAt: new Date(now).toISOString(), host: machine, supervisor, roadmap: roadmap.snapshot(),
-            merges: { refreshing: merged.refreshing, repositories: merged.repositories }, owner, projects, work, worklist,
-            home: home(supervisor, owner, projects), connections: connections(supervisor, merged),
-            overviews: Object.fromEntries((projects.projects ?? []).map((row) => [row.id, overviewView(row.id, { supervisor, projects })])) });
-          keptState = Date.now() - now >= SLOW_STATE_MS ? { raw, at: Date.now(), body } : null;
-          return send(200, body);
+          let snapshot = keptState?.body;
+          if (!snapshot || now - keptState.at >= STATE_KEPT_MS) {
+            const { supervisor, merged, owner, work, projects, worklist } = readState(now, now - 30 * 86_400_000);
+            const homeData = home(supervisor, owner, projects);
+            snapshot = { observedAt: new Date(now).toISOString(), host: machine, supervisor, roadmap: roadmap.snapshot(),
+              merges: { refreshing: merged.refreshing, repositories: merged.repositories }, owner, projects, work, worklist,
+              home: homeData, watch: watch({ supervisor, owner, projects, home: homeData, now }), connections: connections(supervisor, merged),
+              overviews: Object.fromEntries((projects.projects ?? []).map((row) => [row.id, overviewView(row.id, { supervisor, projects })])) };
+            keptState = Date.now() - now >= SLOW_STATE_MS ? { at: Date.now(), body: snapshot } : null;
+          }
+          const events = snapshot.supervisor.recent;
+          if (!events) return send(200, snapshot);
+          const since = Number.isSafeInteger(raw) && raw > 0 ? Math.min(Date.parse(snapshot.observedAt), Math.max(raw, events.since)) : null;
+          const recent = since === null ? null : { since, published: events.published.filter(row => row.at >= since),
+            failures: events.failures.filter(row => row.at >= since) };
+          const supervisor = { ...snapshot.supervisor, recent };
+          return send(200, { ...snapshot, supervisor, owner: { ...snapshot.owner, recent: recentSummary(supervisor, snapshot.owner.campaigns) } });
         }
         // The view layer of the owner UI v2 (OWNER_UI_V2 section 8, WP1): one allowlisted view per screen, read-only.
         if (path === '/api/v2/home') {
           const { supervisor, owner, projects } = readState(Date.now());
           return send(200, home(supervisor, owner, projects));
+        }
+        // Now and Board: what is moving, what is not and why, and how much is left. Read-only, like every view here.
+        if (path === '/api/v2/watch') {
+          const now = Date.now(), { supervisor, owner, projects } = readState(now);
+          return send(200, watch({ supervisor, owner, projects, home: home(supervisor, owner, projects), now }));
         }
         if (path === '/api/v2/settings') {
           const { supervisor, merged } = readState(Date.now());
@@ -325,7 +377,11 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
         if (knowledge) {
           let project = null;
           try { project = decodeURIComponent(knowledge[1]); } catch { /* refused below */ }
-          return send(200, knowledgeView(dataDir, project));
+          // Shared knowledge (shared-knowledge.mjs): the facts other computers wrote are added first, at most every 5 minutes;
+          // the page waits for that at most 5 seconds, and a slower sync shows on the next read.
+          const pending = (sharedSync ??= sharedKnowledgeSync())(dataDir, readConfig(dataDir)).catch(() => null);
+          const shared = await Promise.race([pending, new Promise((done) => { setTimeout(done, 5_000, null).unref?.(); })]);
+          return send(200, { ...knowledgeView(dataDir, project), ...(shared ? { shared: { state: shared.state, at: shared.at, reason: shared.reason ?? null, conflicts: shared.conflicts } } : {}) });
         }
         // Project settings (WP5): the project id is one encoded segment, so `owner%2Fname/settings` is never an Overview.
         const settings = /^\/api\/v2\/projects\/([^/]+)\/settings$/.exec(path);
@@ -510,7 +566,12 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
       // Alert rules (WP6): the caller check runs first, so no program AIWorks started can mute the owner's alerts.
       if (path === '/api/v2/settings/alerts') return send(200, await saveAlerts(dataDir, value, { caller }));
       // Knowledge (WP8): the caller check runs first, so only the owner confirms, edits or sets aside a fact.
-      if (path === '/api/v2/projects/knowledge') return send(200, await saveKnowledge(dataDir, value, { caller }));
+      if (path === '/api/v2/projects/knowledge') {
+        const saved = await saveKnowledge(dataDir, value, { caller });
+        // The owner's act goes to the shared branch at once; a failure leaves it for the next sync.
+        void (sharedSync ??= sharedKnowledgeSync())(dataDir, readConfig(dataDir), { force: true }).catch(() => {});
+        return send(200, saved);
+      }
       // The local work list (UI20): every change runs the caller check first and binds the version and request id it was sent with.
       if (path === '/api/work-list/items') return send(200, await createWorkItem(dataDir, value, { caller }));
       if (path === '/api/work-list/comment') return send(200, await commentWorkItem(dataDir, value, { caller }));

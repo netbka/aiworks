@@ -1,4 +1,5 @@
 import { homeBlocks } from '/home.mjs';
+import { boardBlocks, nowBlocks } from '/watch.mjs';
 import { MOVED_DRAFTS, adoptDrafts, formatRoute, globalOf, resolveRoute, tabOf, tabRoute, TABS } from '/router.mjs';
 // The state copy of OWNER_WORKSPACE §7 and the Now screen (slice S4); the server serves src/dashboard/copy.mjs here.
 import { COMMANDS, DELEGATED, DIALOGS, NEEDS, NOT_READ, busyOnCommand, nowView, readingLines, resultMeaning, stateCopy, workLine, DASHBOARD_VERSION, DASHBOARD_VERSION_NAME, DASHBOARD_VERSIONS } from '/copy.mjs';
@@ -147,7 +148,7 @@ const routeLink = (text, route, cls = '') => el('a', { href: typeof route === 's
 // A connected project without GitHub is addressed by its project id and named by its own name.
 const projectName = (project) => state?.projects?.projects?.find((item) => !item.repository && item.id === project)?.name ?? (shortRepo(project) || project);
 // Each screen's heading and the one question it answers (OWNER_WORKSPACE §3.1).
-const screenText = { home: ['Home', 'What needs me, and what changed?'], projects: ['Projects', 'Which project should I open?'],
+const screenText = { home: ['Home', 'What needs me, and what changed?'], watch: ['Now', 'What is moving, what is not, and how much is left?'], board: ['Board', 'Where is every step right now?'], projects: ['Projects', 'Which project should I open?'],
   settings: ['Settings', 'What can AIWorks use on this computer?'], itself: ['Settings', 'What is AIWorks handling by itself?'], accounts: ['Worker accounts', 'Which AI worker logins and accounts are on this computer?'],
   version: ['Version and roadmap', 'Which capabilities are turned on in this version?'],
   instructions: ['Model instructions', 'Which AI models should handle what kind of work?'],
@@ -2796,6 +2797,25 @@ function homeScreen() {
 }
 
 
+// Now and Board (watch.mjs): the same Watch data as a list and as columns. Neither offers an action; a step and a goal
+// open their own screens. Which Board columns are open is this page's own, kept while it stays open.
+const boardOpen = new Set();
+let watchLandedAll = false;
+const watchHelpers = () => ({ el, timeAgo, clock, clockTimes, roleName, provider, now: () => Date.now(),
+  address: { view: (screen) => formatRoute({ screen }),
+    goal: (to) => to?.project && to.goal ? formatRoute({ screen: 'goal', project: to.project, work: to.goal }) : null,
+    step: (to) => to?.project && to.goal && to.step ? formatRoute({ screen: 'step', project: to.project, work: to.goal, step: to.step }) : null } });
+function watchScreen() {
+  const watch = state.watch;
+  if (!state.supervisor.available || !watch?.available) return [unavailable()];
+  return [el('div', { class: 'home watch' }, ...nowBlocks({ ...watch, showAll: watchLandedAll, onShowAll: () => { watchLandedAll = !watchLandedAll; render(); } }, watchHelpers()))];
+}
+function boardScreen() {
+  const watch = state.watch;
+  if (!state.supervisor.available || !watch?.available) return [unavailable()];
+  const onToggle = (key) => { if (!boardOpen.delete(key)) boardOpen.add(key); render(); };
+  return [el('div', { class: 'watch watch-wide' }, ...boardBlocks({ ...watch, open: boardOpen, onToggle }, watchHelpers()))];
+}
 
 const AVAILABLE_WORDS = { 'not-published': 'Not published: release is off', unknown: 'Not known', recorded: 'Recorded' };
 /** One goal on Overview: its state with stopping or stopped, Built, Checked and Available to users apart, its budget and pause. */
@@ -4709,6 +4729,8 @@ function render() {
   const diagnostics = route.screen === 'settings' && route.section === 'diagnostics';
   renderMetrics(route.project ? projectCampaigns(route.project) : state.supervisor.campaigns, diagnostics ? ['Platform roadmap items'] : []);
   if (route.screen === 'home') patch(content, homeScreen());
+  else if (route.screen === 'watch') patch(content, watchScreen());
+  else if (route.screen === 'board') patch(content, boardScreen());
   else if (route.screen === 'settings' && route.section === 'connections') patch(content, connectionsScreen());
   else if (route.screen === 'settings' && route.section === 'alerts' && refreshAlerts(content)) { /* the form stays as the owner typed it */ }
   else if (route.screen === 'settings' && route.section === 'alerts') patch(content, alertsScreen());
@@ -4807,7 +4829,8 @@ function showHeader() {
 
 async function poll() {
   try {
-    const response = await fetch(`/api/state?since=${since}`, { signal: AbortSignal.timeout(6000) });
+    // A cold dashboard rebuilds historical views. A refused connection still rejects immediately.
+    const response = await fetch(`/api/state?since=${since}`, { signal: AbortSignal.timeout(state ? 45_000 : 180_000) });
     if (!response.ok) throw new Error('state unavailable');
     // A dashboard that restarted while this page was offline has a new command session: take it before any command.
     if (offline) await refreshSession();

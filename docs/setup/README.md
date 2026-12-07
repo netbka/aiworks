@@ -2,6 +2,8 @@
 
 **English** · [Русский](README.ru.md)
 
+To attach a second device to an owner-managed campaign registry, follow [Pair a farm](FARM_PAIRING.md).
+
 AIWorks is built from six layers. Each one rests on the one before it, and each has its own decisions. Usually your AI assistant does all of this from the [ready-made messages on the home page](../../README.md#set-up-in-four-messages). This page covers the same thing in detail: why each layer exists, what you decide, which commands run and how to check that everything works.
 
 ```mermaid

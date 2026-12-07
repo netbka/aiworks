@@ -124,7 +124,7 @@ export function aiworksRuns(store, gates = gateActivity()) {
  *                          launched run whose runner has not reported its complete identity yet. It fails closed.
  * Returns OWNER_CALLER, the result the request receipt records.
  */
-export async function checkCaller(store, { lookup, connection = null, aiworksPids = [process.pid], platform = process.platform } = {}) {
+export async function checkCaller(store, { lookup, connection = null, aiworksPids = [process.pid], platform = process.platform, ownerSid } = {}) {
   const unchecked = (why) => refuse('APPROVAL_UNCHECKED', `AIWorks could not check that this request came from you, so it was refused (${why}). Try again from your browser`);
   if (platform !== 'win32') unchecked('the caller check runs on Windows only');
   if (typeof lookup !== 'function') unchecked('no process lookup is available');
@@ -135,7 +135,11 @@ export async function checkCaller(store, { lookup, connection = null, aiworksPid
   const jobNames = runs.map((run) => run.jobName).filter(Boolean);
   let found;
   const runners = runs.filter((run) => run.jobName).map(({ jobName, pid, creationTime }) => ({ jobName, pid, creationTime }));
-  try { found = await lookup(connection, { jobNames, runners }); } catch (error) { unchecked(`the process lookup failed: ${error?.code ?? error?.name ?? 'error'}`); }
+  try { found = await lookup(connection, { jobNames, runners, ...(ownerSid !== undefined ? { readOwner: true } : {}) }); }
+  catch (error) { unchecked(`the process lookup failed: ${error?.code ?? error?.name ?? 'error'}`); }
+  if (ownerSid !== undefined && (typeof ownerSid !== 'string' || !ownerSid || found?.ownerSid !== ownerSid)) {
+    unchecked('the caller does not match the configured installation owner');
+  }
   // A new gate may have attached while native lookup was pending. Never approve against the earlier job list.
   const after = gateActivity();
   const custody = (value) => JSON.stringify({ generation: value.generation, owner: value.owner && {

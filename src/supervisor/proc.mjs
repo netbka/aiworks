@@ -32,8 +32,11 @@ export function writeAtomic(path, text, { retries = 50 } = {}) {
  * A worker never inherits the supervisor's own Claude Code session variables (for example when the supervisor was
  * started from inside a Claude Code terminal); only the variables the controller put in the spec are added.
  */
+// Nor a deploy command's server credentials or its PROD permit (deploy-env.mjs): only a build implementer's runner sets
+// those, for that one run.
+const NOT_INHERITED = /^(CLAUDE_CODE_|CLAUDECODE$|ELMA_(TEST|PROD|DEV2)_(ADMIN_EMAIL|ADMIN_PASSWORD|TOKEN|CREDENTIAL_HOST|SSH_LOGIN|SSH_PASS)$|DEPLOY_ALLOW_PROD$)/i;
 export const workerEnv = (inherited, specEnv) => ({
-  ...Object.fromEntries(Object.entries(inherited).filter(([key]) => !/^(CLAUDE_CODE_|CLAUDECODE$)/i.test(key))),
+  ...Object.fromEntries(Object.entries(inherited).filter(([key]) => !NOT_INHERITED.test(key))),
   ...(specEnv ?? {}),
   ...DEVELOPMENT_ENV,
 });

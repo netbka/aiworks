@@ -133,7 +133,7 @@ test('each agy run gets its own profile home, explicit denies and a browser lock
   assert.deepEqual(Object.keys(servers), [BROWSER_SERVER], 'the browser is the only MCP server');
   assert.match(servers[BROWSER_SERVER].args[0], /browser-mcp\.mjs$/);
   const browser = JSON.parse(readFileSync(servers[BROWSER_SERVER].args[1], 'utf8'));
-  assert.deepEqual(browser.allowedUrlPatterns, ['http://127.0.0.1:6006/*', 'https://fonts.gstatic.com/*']);
+  assert.deepEqual(browser.allowedUrlPatterns, ['http://127.0.0.1:6006/*', 'https://fonts.gstatic.com/*', 'ws://127.0.0.1:6006/*']);
   assert.equal(browser.chrome, 'C:/Chrome/chrome.exe');
   assert.ok(browser.profileDir.startsWith(runDir), 'a fresh Chrome profile inside the run directory');
   for (const key of ['filesDir', 'tempDir']) assert.ok(browser[key].startsWith(runDir), `${key} is run-local (the browser file tools' roots)`);
@@ -141,7 +141,9 @@ test('each agy run gets its own profile home, explicit denies and a browser lock
   const schema = JSON.parse(readFileSync(argv[argv.indexOf('--json-schema') + 1], 'utf8'));
   assert.equal(schema.properties.runId.const, 'bound-run');
   assert.equal(schema.properties.packetDigest.const, digest);
-  assert.deepEqual(webScope({ urls: ['https://a.example/x', 'https://a.example/y?z=1'] }), { hosts: ['a.example'], patterns: ['https://a.example/*'] });
+  // Containment: a WebSocket pattern only for the task page's own origin (host and port unchanged), none for resources.
+  assert.deepEqual(webScope({ urls: ['https://a.example/x', 'https://a.example/y?z=1'], resourceOrigins: ['https://cdn.example/z'] }),
+    { hosts: ['a.example'], patterns: ['https://a.example/*', 'https://cdn.example/*', 'wss://a.example/*'] });
 });
 
 test('agy results bind the run and packet, and any tool outside the browser voids them without fallback', () => {

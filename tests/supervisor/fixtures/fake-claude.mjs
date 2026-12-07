@@ -27,7 +27,9 @@ let mode = (own ? own[earlier.filter((call) => valueOf(call.args, '--model') ===
 if (role === 'coordinate' && scenario.intake && prompt.includes('in intake mode')) mode = 'intake';
 appendFileSync(callsFile, `${JSON.stringify({ role, sessionId, cwd: process.cwd(), mode, args,
   autoMemoryDisabled: process.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY === '1', subagentModel: process.env.CLAUDE_CODE_SUBAGENT_MODEL ?? null,
-  gitBashPath: process.env.CLAUDE_CODE_GIT_BASH_PATH ?? null, inheritedProbe: process.env.CLAUDE_CODE_PROBE_INHERITED ?? null, at: Date.now() })}\n`);
+  gitBashPath: process.env.CLAUDE_CODE_GIT_BASH_PATH ?? null, inheritedProbe: process.env.CLAUDE_CODE_PROBE_INHERITED ?? null,
+  // The deploy environment's names only (deploy-env.mjs); its values never go to this record.
+  deployEnv: Object.keys(process.env).filter((key) => /^(ELMA_(TEST|PROD|DEV2)_|DEPLOY_ALLOW_PROD$)/i.test(key)).sort(), at: Date.now() })}\n`);
 
 const git = (...gitArgs) => spawnSync('git', gitArgs, { encoding: 'utf8', windowsHide: true }).stdout.trim();
 const emit = (body, code = 0) => { process.stdout.write(JSON.stringify(body)); process.exit(code); };
@@ -151,6 +153,13 @@ Ran src/work.mjs (session ${sessionId})` });
   case 'report':
     ok({ result: 'resolved', summary: 'researched', report: `# Findings\n\nsession ${sessionId}` });
     break;
+  case 'report-deploy-env': { // a build implementer that echoes its deploy environment's values everywhere it can
+    const values = Object.entries(process.env).filter(([key]) => /^ELMA_(TEST|PROD)_/.test(key)).map(([, value]) => value);
+    process.stderr.write(`deploy with ${values.join(' ')}\n`);
+    writeFileSync(join(process.cwd(), 'deploy.log'), values.join('\n'));
+    ok({ result: 'resolved', summary: `deployed with ${values.join(' ')}`, report: `# Report\n\nDeployed with ${values.join(', ')}.` });
+    break;
+  }
   case 'leak': // a coordinator induced to put a credential into its reply
     ok({ summary: 'leaked', reply: `found token ghp_${'A'.repeat(36)} in a file`, newWork: [], plan: 'none' });
     break;

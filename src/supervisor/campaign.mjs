@@ -13,6 +13,7 @@ import { requireGovernanceRoot, roleCatalog } from './governance.mjs';
 // local-overlay.mjs imports canonicalJson from here; each module calls the other's functions only at run time.
 import { OverlayError, validateOverlayEntry } from './local-overlay.mjs';
 import { LOCAL_SOURCES } from './local-candidates.mjs';
+import { deployEnvProblem } from './deploy-env.mjs';
 
 // The registry's own schema (governance provider's schemas/project-contract.schema.json, read from the governance root),
 // The provider may update the schema in place while the supervisor is running.
@@ -138,7 +139,11 @@ export const executorOrder = (executor) => executor.kind === 'cli-chain' ? execu
 
 export function validateDeclaration(declaration) {
   const errors = [];
-  const bad = (message) => errors.push(message);
+  let fieldIssue;
+  const bad = (message, issue) => {
+    errors.push(message);
+    if (issue && !fieldIssue) fieldIssue = issue;
+  };
   const d = declaration;
   if (!d || typeof d !== 'object' || Array.isArray(d)) throw new TypeError('campaign declaration must be an object');
   // Only a version 2 declaration may carry `envelope`; on version 1 it stays an unknown key, as before.
@@ -258,7 +263,7 @@ export function validateDeclaration(declaration) {
   // A task without web on an all-agy declaration registers: whether agy may run it is the runtime switch config.json
   // agy.codeRoles, which registration cannot see. With it off, or for a commit task, the task waits as unavailable
   // (executors.roleUnavailableReason).
-  if (errors.length) throw new TypeError(`invalid campaign declaration: ${errors.join('; ')}`);
+  if (errors.length) throw Object.assign(new TypeError(`invalid campaign declaration: ${errors.join('; ')}`), { fieldIssue });
   return d;
 }
 
@@ -319,7 +324,12 @@ export function validateTask(task, where, { seen, constraints, bad, local = fals
       task.writes.length > 32 || !task.writes.every(writeEntry) || new Set(task.writes.map((w) => w.toLowerCase())).size !== task.writes.length)) {
     bad(`${where}.writes must be 1..32 unique repository-relative path prefixes or resource:<name> entries on a commit task`);
   }
-  if (!text(task.goal, 1500)) bad(`${where}.goal required (max 1500)`);
+  if (!text(task.goal, 1500)) {
+    const actual = typeof task.goal === 'string' ? task.goal.length : null;
+    const field = `${where}.goal`;
+    bad(actual > 1500 ? `${field} contains ${actual} characters (maximum 1500). Shorten the goal before resubmitting`
+      : `${field} requires a non-empty string (maximum 1500 characters)`, { field, actual, max: 1500 });
+  }
   if (!Array.isArray(task.dependsOn)) bad(`${where}.dependsOn must be an array`);
   if (task.requiresMergedDependencies !== undefined && task.requiresMergedDependencies !== true) bad(`${where}.requiresMergedDependencies must be true when specified`);
   // Dependencies must be declared earlier: the declared order is a topological order, so no cycles.
@@ -361,11 +371,14 @@ export function validateTask(task, where, { seen, constraints, bad, local = fals
  * names a `mode`: "acceptance" (the default when absent, so older declarations digest as before) or "build".
  */
 function validateWeb(w, where, bad, { task = false } = {}) {
-  const keys = ['urls', 'resourceOrigins', ...(task ? ['mode'] : [])];
+  const keys = ['urls', 'resourceOrigins', ...(task ? ['mode', 'deployEnv', 'allowProd'] : [])];
   if (!w || typeof w !== 'object' || Array.isArray(w) || Object.keys(w).some((key) => !keys.includes(key))) {
-    bad(`${where} must be { urls, resourceOrigins?${task ? ', mode?' : ''} }`);
+    bad(`${where} must be { urls, resourceOrigins?${task ? ', mode?, deployEnv?, allowProd?' : ''} }`);
   } else {
     if (w.mode !== undefined && !WEB_MODES.includes(w.mode)) bad(`${where}.mode must be ${WEB_MODES.join(' or ')}`);
+    // A build task's deploy environment (aiworks#64): allowlisted names to credential references, part of the scope.
+    const deploy = task ? deployEnvProblem(w) : null;
+    if (deploy) bad(`${where}: ${deploy}`);
     if (!Array.isArray(w.urls) || w.urls.length < 1 || w.urls.length > 8 || !w.urls.every(webUrl)) bad(`${where}.urls must be 1..8 http(s) URLs without credentials`);
     if (w.resourceOrigins !== undefined && (!Array.isArray(w.resourceOrigins) || w.resourceOrigins.length > 16 ||
         !w.resourceOrigins.every((url) => webUrl(url) && new URL(url).origin === url))) bad(`${where}.resourceOrigins must be 0..16 http(s) origins`);
@@ -549,6 +562,7 @@ export function assertRegisteredTarget(declaration, governanceRoot) {
   }
   assertKnownRoles(declaration, governanceRoot);
   assertWebBuildOrigins(declaration, governanceRoot);
+  assertWebDeployEnv(declaration, governanceRoot);
 }
 
 /**
@@ -585,6 +599,31 @@ export function assertWebBuildOrigins(declaration, governanceRoot) {
   for (const task of Array.isArray(declaration?.tasks) ? declaration.tasks : []) {
     const refusal = webBuildRefusal(declaration?.target?.repository, task, governanceRoot);
     if (refusal) throw Object.assign(new TypeError(`WEB_BUILD_ORIGIN_NOT_ALLOWED: ${refusal}`), { code: 'WEB_BUILD_ORIGIN_NOT_ALLOWED' });
+  }
+}
+
+/**
+ * Why `task` may not have a deploy environment (web.deployEnv) under the registry now, or null. Its project's registry
+ * entry must switch it on with `"web": { "deployEnv": true }`; absent or anything else means off.
+ */
+export function webDeployEnvRefusal(repository, task, governanceRoot) {
+  if (task?.web?.deployEnv === undefined) return null;
+  const entries = registryEntries(join(requireGovernanceRoot(governanceRoot), 'registry', 'projects'), String(repository ?? ''));
+  return entries.length === 1 && entries[0]?.web?.deployEnv === true ? null
+    : `task ${task.id} declares web.deployEnv, which the governance registry entry of ${repository} does not allow (web.deployEnv: true)`;
+}
+
+/** Whether the project's registry entry grants PROD deploys to its build tasks: `"web": { "deployProd": true }`. */
+export function webDeployProdGranted(repository, governanceRoot) {
+  const entries = registryEntries(join(requireGovernanceRoot(governanceRoot), 'registry', 'projects'), String(repository ?? ''));
+  return entries.length === 1 && entries[0]?.web?.deployEnv === true && entries[0]?.web?.deployProd === true;
+}
+
+/** A new campaign's tasks may declare web.deployEnv only when its project's registry entry allows it (WEB_DEPLOY_ENV_NOT_ALLOWED). */
+export function assertWebDeployEnv(declaration, governanceRoot) {
+  for (const task of Array.isArray(declaration?.tasks) ? declaration.tasks : []) {
+    const refusal = webDeployEnvRefusal(declaration?.target?.repository, task, governanceRoot);
+    if (refusal) throw Object.assign(new TypeError(`WEB_DEPLOY_ENV_NOT_ALLOWED: ${refusal}`), { code: 'WEB_DEPLOY_ENV_NOT_ALLOWED' });
   }
 }
 

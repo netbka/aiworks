@@ -207,10 +207,10 @@ const GOAL_ORDER = { 'Asks you': 0, Building: 1, Checking: 1, Waiting: 1, Queued
 const ACTIVE = new Set(['implementing', 'implemented', 'verifying', 'verified']);
 const DROPPED = new Set(['cancelled', 'abandoned']);
 const OPEN = new Set(['registered', 'paused']);
-const stepTitle = (task) => plainTitle(task.outcome) ?? plainTitle(task.title) ?? 'A step';
+export const stepTitle = (task) => plainTitle(task.outcome) ?? plainTitle(task.title) ?? 'A step';
 
 /** A goal's title: its declared title, else one made from its purpose, outcome or first step; never a code or id. */
-function goalTitle(c) {
+export function goalTitle(c) {
   for (const text of [c.shortTitle, c.purpose, c.goalOutcome, c.title]) {
     const title = plainTitle(text);
     if (title) return title;
