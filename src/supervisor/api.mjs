@@ -18,6 +18,7 @@ import { backupStatus } from './github-backup.mjs';
 import { effectiveLimits, projectOf, protectedWriteConflicts } from './project-settings.mjs';
 import { operationGateWait } from './gate-slot.mjs';
 import { checkServiceView } from './check-service-caller.mjs';
+import { hostWaitOf } from './host-wait.mjs';
 
 export class CampaignError extends Error {
   constructor(code, message) { super(message); this.name = 'CampaignError'; this.code = code; }
@@ -425,6 +426,11 @@ export function waitReason(task, { store, campaign: c, tasks, open, held = new M
       ? `Cannot check whether "${title(missing)}" is merged into ${decl.target.baseBranch}`
       : `Waiting for "${title(missing)}" to be merged into ${decl.target.baseBranch}${pr ? ` (PR #${pr[1]})` : ''}`,
     `Checks the base branch again automatically; starts after "${title(missing)}" is merged`, task.retry_at, holder);
+  }
+  const hostWait = hostWaitOf(task);
+  if (hostWait) {
+    return reason('host-wait', `Waiting for the test host ${hostWait.service} to answer`,
+      'Asked again every 5 minutes; no worker run starts until it answers', task.retry_at);
   }
   if (task.retry_at > now) {
     return /^(quota:|waiting for executor availability)/.test(error)

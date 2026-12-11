@@ -59,6 +59,7 @@ import { captureCodeEvidence, codeEvidence, reportDigest as digestReport } from 
 import { rewriteNote, rewriteProof, withoutRewrite } from './report-rewrite.mjs';
 import { assertBrokerRoot, codeBrokerPolicy, codeBrokerPrompt, codeSnapshot, settleCodeProposal, verifyBrokerCheck } from './code-broker.mjs';
 import { deterministicNoProgress, inputKey, reviewLines, reviewStoppedStep, sameFailedInput } from './failure-review.mjs';
+import { HOST_RECHECK_MS, hostWaitOf, probeHost, requiredHosts, resultText, unreachableClaim } from './host-wait.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const POLICY = JSON.parse(readFileSync(resolve(here, '../../registry/worker-context-policy.json'), 'utf8'));
@@ -576,6 +577,10 @@ export class Controller {
     for (const problem of baseCompare?.problems ?? []) this.log(problem);
     this.baseCompare = baseCompare?.problem ? null : baseCompare;
     this.baseWaits = new Map();
+    // aiworks#151: results held until the supervisor's own probe of the host they could not reach has answered, by
+    // operation (when the hold began), and the latest probe of each check service. Memory only: a restart probes again.
+    this.hostHolds = new Map();
+    this.hostProbes = new Map();
     // Test result cache (test-cache.mjs): off unless config.json `testCache.enabled` is true. Malformed is off, logged.
     const testCache = testCacheSettings(this.config.testCache);
     if (testCache?.problem) this.log(`test cache is off: ${testCache.problem}`);
@@ -995,6 +1000,8 @@ export class Controller {
       else {
         this.releaseUnmergedHold(ctx);
         await this.timed('executor availability', () => this.recoverExecutorAvailability(ctx));
+        // aiworks#151: a step waiting for a required test host is released only once that host answers.
+        this.recheckHostWaits(ctx);
         if (this.ir) await this.timed('published integration', () => this.checkPublishedIntegration(ctx));
         if (this.ci) await this.timed('published CI', () => this.checkPublishedCi(ctx));
         await this.timed('dependency integration', () => this.reconcileIntegration(ctx));
@@ -1398,6 +1405,77 @@ export class Controller {
   }
 
   /**
+   * aiworks#151, at a run's end: `{ service, host, code }` when the worker's evidence-unavailable result names a network
+   * error and a check service configured for the campaign's repository, and the supervisor's own probe of that service,
+   * started after the run ended, got no answer; null when anything else (no claim, an answer, an unclear probe); undefined
+   * while the probe still runs. The probe is token-free and never submits a job.
+   */
+  hostProof(ctx, op, verdict) {
+    const lacked = verdict.class === 'result' && ['implement', 'verify'].includes(op.kind)
+      && (op.kind === 'implement' ? verdict.value?.result : verdict.value?.verdict) === 'evidence-unavailable';
+    const decl = lacked ? this.store.campaign(ctx.id).declaration : null;
+    const claim = decl ? unreachableClaim(resultText(verdict.value), requiredHosts(this.config, decl.target.repository, this.dataDir)) : null;
+    if (!claim) { this.hostHolds.delete(op.id); return null; }
+    if (!this.hostHolds.has(op.id)) this.hostHolds.set(op.id, this.now());
+    const answer = this.hostAnswer(claim.service, this.hostHolds.get(op.id));
+    if (answer === null) return undefined;
+    this.hostHolds.delete(op.id);
+    this.log(`${ctx.id}/${op.task_id}: ${op.id} could not reach check service ${claim.service.name} (${claim.code}); the supervisor's probe: ${answer}`);
+    return answer === 'unreachable' ? { service: claim.service.name, host: claim.host, code: claim.code } : null;
+  }
+
+  /**
+   * The answer of a probe of `service` started at or after `since` ('up', 'unreachable' or 'unknown'), or null while none
+   * has answered yet; then one is started, beside the tick, and read on a later call. One probe per service at a time.
+   */
+  hostAnswer(service, since) {
+    const key = `${service.name}\n${service.baseUrl}`, entry = this.hostProbes.get(key);
+    if (entry && entry.answer === undefined) return null;
+    if (entry && entry.startedAt >= since) return entry.answer;
+    const fresh = { startedAt: this.now(), answer: undefined };
+    this.hostProbes.set(key, fresh);
+    Promise.resolve().then(() => (this.probeHost ?? probeHost)(service)).catch(() => 'unknown')
+      .then((answer) => { fresh.answer = ['up', 'unreachable'].includes(answer) ? answer : 'unknown'; });
+    return null;
+  }
+
+  /**
+   * aiworks#151: each step of this campaign that waits for a required test host and is due asks that host again. Only an
+   * `ok` health releases it (one run then becomes due), as does a service no longer configured for the repository, which
+   * nothing could release otherwise; any other answer waits HOST_RECHECK_MS more. Starts no run itself.
+   */
+  recheckHostWaits(ctx) {
+    const now = this.now(), decl = this.store.campaign(ctx.id).declaration;
+    const due = this.store.tasks(ctx.id).filter((task) => hostWaitOf(task) && !task.blocked && !['done', 'cancelled'].includes(task.state)
+      && (task.retry_at ?? 0) <= now);
+    if (!due.length) return;
+    const services = requiredHosts(this.config, decl.target.repository, this.dataDir), answers = new Map();
+    for (const task of due) {
+      const name = hostWaitOf(task).service;
+      if (answers.has(name)) continue;
+      const service = services.find((item) => item.name === name);
+      answers.set(name, service ? this.hostAnswer(service, task.retry_at ?? 0) : 'gone');
+    }
+    if ([...answers.values()].every((answer) => answer === null)) return;
+    this.fenced(ctx, () => {
+      const at = this.now();
+      for (const task of due) {
+        const fresh = this.store.task(ctx.id, task.task_id), wait = hostWaitOf(fresh), answer = wait ? answers.get(wait.service) : null;
+        if (!wait || fresh.blocked || answer == null) continue;
+        if (answer === 'up' || answer === 'gone') {
+          const failures = { ...fresh.failures };
+          delete failures.hostWait;
+          this.store.patch('tasks', { campaign_id: ctx.id, task_id: fresh.task_id }, fresh.version, { failures, retry_at: at, last_error: null }, at);
+          this.store.journal(ctx.id, 'host-wait-ended', { task: fresh.task_id, service: wait.service, host: wait.host,
+            reason: answer === 'up' ? 'the service answers ok' : 'the service is no longer configured for this repository' }, at);
+        } else {
+          this.store.patch('tasks', { campaign_id: ctx.id, task_id: fresh.task_id }, fresh.version, { retry_at: at + HOST_RECHECK_MS }, at);
+        }
+      }
+    });
+  }
+
+  /**
    * Why a published, unchecked head is no longer AIWorks's to check, or null while it still is: already in the base
    * branch, or (on GitHub) its pull request closed or pushed by someone else. `undefined` when GitHub could not be read
    * or is not to be read yet: the caller waits and decides on a later pass. GitHub is read at most once per pollMs per
@@ -1793,7 +1871,7 @@ export class Controller {
 
   applyOutcome(ctx, op, outcome) {
     // A result waiting for its base check (base-check.mjs) ended its run once already; it does not prompt a sweep each poll.
-    if (!this.baseWaits.has(op.id)) this.runEnded(this.store.campaign(ctx.id)?.declaration);
+    if (!this.baseWaits.has(op.id) && !this.hostHolds.has(op.id)) this.runEnded(this.store.campaign(ctx.id)?.declaration);
     // Every result, lost run and refused containment reaches here: the run has ended (consume, reconcile).
     this.browserRunSettled(op);
     if (op.kind === 'plan') return this.settlePlan(ctx, op, outcome);
@@ -1947,6 +2025,12 @@ export class Controller {
       verdict = { ...verdict, value: settled.value, reading: { cites: settled.record } };
       citeEvents = settled.events;
     }
+    // aiworks#151: a worker that lacked evidence because a required test host did not answer waits for that host instead
+    // of counting as no progress, but only once the supervisor's own probe proves the host unreachable. Until the probe has
+    // answered, the result is read again on the next poll; a hold never settles anything.
+    const proof = this.hostProof(ctx, op, verdict);
+    if (proof === undefined) return null;
+    if (proof) verdict = { ...verdict, hostUnreachable: proof };
     this.fenced(ctx, () => {
       const now = this.now();
       const fresh = this.store.get('SELECT * FROM operations WHERE id = ?', op.id);
@@ -2158,6 +2242,24 @@ export class Controller {
       const backoff = this.config.retryBackoffMs;
       return { state, failures, retry_at: now + backoff[Math.min(Math.max(total, 1) - 1, backoff.length - 1)], last_error: `${cls}: ${detail}` };
     };
+    // aiworks#151: a run that ended on a proven unreachable required test host (applyOutcome, host-wait.mjs). The step waits
+    // for the host with no run; recheckHostWaits asks it again every HOST_RECHECK_MS and releases the step only when it
+    // answers. It is not an evidence-unavailable attempt, and it never enters the retry budget, but such runs have their
+    // own bound: a host that keeps going away stops the step at NO_PROGRESS_LIMIT, so a wait never loops paid runs.
+    const hostWait = (state) => {
+      const proof = v.hostUnreachable, count = (task.failures?.['host-unreachable'] ?? 0) + 1;
+      const failures = { ...task.failures, 'host-unreachable': count };
+      delete failures.hostWait;
+      delete failures.repeat;
+      const said = `host-unreachable: check service ${proof.service} (${proof.host}) did not answer (${proof.code})`;
+      this.store.journal(ctx.id, 'host-wait', { task: task.task_id, op: op.id, service: proof.service, host: proof.host, code: proof.code, runs: count }, now);
+      if (count >= NO_PROGRESS_LIMIT) {
+        return { state, failures, retry_at: null, last_error: said,
+          blocked: { class: 'stalled', recovery: 'system', reason: `no progress: ${count} runs found the required test host ${proof.service} (${proof.host}) unreachable; last: ${proof.code}`, at: now } };
+      }
+      return { state, failures: { ...failures, hostWait: { service: proof.service, host: proof.host, code: proof.code, since: now } },
+        retry_at: now + HOST_RECHECK_MS, last_error: `${said}; no run until it answers, asked again every ${HOST_RECHECK_MS / 60_000} min` };
+    };
     // A worker that left its boundary is never retried on the same provider: the task waits for the owner.
     if (v.violation) return { state: back, retry_at: null, last_error: `violation: ${v.detail}`,
       blocked: { class: 'B3', reason: `boundary violation on ${op.executor_kind}: ${String(v.detail).slice(0, 300)}`, at: now } };
@@ -2244,6 +2346,7 @@ export class Controller {
         const decision = structuredDecision(value);
         return { state: 'pending', result: value, blocked: { class: 'B3', reason: `owner-reserved: ${value.ownerTrigger}`, at: now, ...(decision ? { decision } : {}) } };
       }
+      if (v.hostUnreachable) return hostWait('pending');
       return retry('evidence-unavailable', value.tried || value.summary, 'pending');
     }
     if (value.verdict === 'accepted') {
@@ -2264,6 +2367,7 @@ export class Controller {
       }
       return { state: 'pending', verification: value, findings, repair_rounds: task.repair_rounds + 1, retry_at: null, last_error: null };
     }
+    if (v.hostUnreachable) return hostWait('implemented');
     return retry('evidence-unavailable', value.summary, 'implemented');
   }
 
@@ -2996,7 +3100,8 @@ export class Controller {
     const spec = specsOf(this.store, ctx.id, decl);
     const hold = decl.executor.kind === 'cli-chain' ? 0 : Math.max(quotaHoldUntil(tasks, now), this.accountHoldUntil(decl.executor.kind, now)); // a chain holds only the exhausted account
     const held = this.heldTasks(ctx.id), unread = this.repairUnread.get(ctx.id);
-    const runnable = tasks.filter((task) => RUNNABLE.includes(task.state) && !task.blocked && !held.has(task.task_id) && !unread?.has(task.task_id) && (!task.retry_at || task.retry_at <= now) &&
+    // A step waiting for its required test host is never dispatched, whatever its time: only the host's answer releases it.
+    const runnable = tasks.filter((task) => RUNNABLE.includes(task.state) && !task.blocked && !held.has(task.task_id) && !unread?.has(task.task_id) && !hostWaitOf(task) && (!task.retry_at || task.retry_at <= now) &&
       (!hold || task.state === 'verified') && (spec.get(task.task_id)?.dependsOn ?? []).every((dep) => done.has(dep)));
     // Publication is not a worker and takes no capacity: every verified task publishes this tick, whatever else is
     // running (ADAPTIVE_SCHEDULER row 2). Dependents see the new state on the next tick.
@@ -4873,7 +4978,8 @@ export class Controller {
       const waiting = tasks.filter((task) => !['done', 'cancelled'].includes(task.state));
       const blockedTasks = waiting.filter((task) => task.blocked);
       const held = this.heldTasks(ctx.id);
-      const runnable = waiting.filter((task) => !task.blocked && !held.has(task.task_id) && RUNNABLE.includes(task.state) &&
+      const hostWaits = waiting.filter((task) => !task.blocked && hostWaitOf(task));
+      const runnable = waiting.filter((task) => !task.blocked && !held.has(task.task_id) && !hostWaitOf(task) && RUNNABLE.includes(task.state) &&
         (spec.get(task.task_id)?.dependsOn ?? []).every((dep) => done.has(dep)) && (task.state === 'verified' || !c.blocker));
       let status = c.status;
       let control = c.control;
@@ -4926,6 +5032,12 @@ export class Controller {
         nextAction = hold ? `waiting for the provider usage reset at ${new Date(hold).toISOString()}; no dispatch before then`
           : due > now ? `retry ${runnable[0].task_id} after backoff (${runnable[0].last_error ?? 'wait'})`.slice(0, 1000) : `dispatch ${runnable[0].task_id}`;
         wakeup = Math.max(due, now);
+      } else if (hostWaits.length) {
+        // An external wait (aiworks#151): no run starts; the host is asked again at the wakeup.
+        const wait = hostWaitOf(hostWaits[0]);
+        status = 'active';
+        nextAction = `${hostWaits.map((task) => task.task_id).join(', ')} wait${hostWaits.length === 1 ? 's' : ''} for check service ${wait.service} (${wait.host}) to answer; no worker run until it does`.slice(0, 1000);
+        wakeup = Math.max(now, Math.min(...hostWaits.map((task) => task.retry_at ?? now)));
       } else if (blockedTasks.length) {
         status = blockedTasks.some((task) => task.blocked.class === 'B3') ? 'blocked-owner-decision' : 'blocked-child';
         nextAction = `${blockedTasks.map((task) => `${task.task_id}: ${task.blocked.reason}`).join(' | ')}; run recheck after recovery`.slice(0, 1000);
