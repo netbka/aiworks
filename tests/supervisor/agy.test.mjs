@@ -520,7 +520,7 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       'ls -d packages/* | xargs -I {} npm --prefix {} run build', 'docker compose -f $FILE run --rm app pytest',
       'sudo docker compose -f $FILE run --rm app pytest', 'make -C $DIR release',
       'pytest $TESTS -k push', '& $npm run check', String.raw`& (Join-Path $env:ProgramFiles 'nodejs\npm.cmd') run test`, '$NPM run test',
-      '%NPM% run build', 'call %NPM% run build', '$(which npm) run build', '$DOCKER run --rm alpine echo hi',
+      '%NPM% run build', 'call %NPM% run build', '$(which npm) run build', '$DOCKER run --rm alpine echo hi', 'cd "$(dirname "$(pwd)")"',
       String.raw`cmd /c "findstr /s /c:\"git push\" docs\*.md"`, 'rg -n -e "eval " -e "git push" docs',
       "grep -n 'git push' docs/SUPERVISOR.md | awk -F: '{print $1}'", `rg -n 'gh pr create' docs | awk -F: '{print $1":"$2}'`,
       'rg -n "git push" docs | node scripts/count.mjs', `grep -c 'git push' docs/a.md | python -c "import sys; print(int(sys.stdin.read()) > 0)"`,
@@ -658,12 +658,16 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       // A held name after a command that runs the next one (past its options, also more than the audit reads, and
       // timeout's duration after an option's value), a condition, xargs' options, assignments or a glued cmd switch;
       // gh's run and release with a verb that writes, also after options; a bracket's member; a blank variable beside one
-      // that comes to nothing; names glued together; such a position inside a wrapper's quoted command.
+      // that comes to nothing; names glued together; such a position inside a wrapper's quoted command; inside a
+      // substitution that stands where a command name stands, also one inside another.
       'sudo -u root $g push origin x', 'env -i PATH=/usr/bin $g push origin x', 'timeout 60 $g push origin x', 'if $g push origin x; then :; fi', 'echo x | xargs -0 -n 1 $g push origin x', 'X=1 Y=2 $g push origin x',
       'env -i A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8 I=9 J=10 K=11 $g push origin x', 'sudo -a -b -c -d -e -f -g -h -i -j -k -l $g push origin x',
       'timeout -k 5 60 $g push origin x', 'timeout -s KILL 60 $g push origin x', '$x run --repo a/b rerun 1', '$x release --repo a/b delete v1',
       'cmd /d/c "%g% push origin x"', '& $x run rerun 1', '$x release delete v1', '. (Get-Command git).Source push origin x',
       'git${IFS}p$ZZZ"ush" origin x', '$g$(true) push origin x', "bash -c 'if $g push origin x; then :; fi'",
+      'eval $g push origin x', 'watch -n 5 $g push origin x', 'wsl -d x -- $g push origin x',
+      ...['$( $g push origin x )', '`$g push origin x`', '$( $(which git) push origin x )'].flatMap((part) => [part, `x; ${part}`,
+        `sudo -u root ${part}`, `timeout 5 ${part}`, `timeout -s KILL 5 ${part}`, `env -i A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8 I=9 J=10 K=11 ${part}`]),
       // An interpreter's script that runs a command, after its options, or one that the text before it feeds.
       `python -X utf8 -c "import os; os.system('git push origin x')"`, `cat x | node -e "require('child_process').execSync('git push origin x')"`,
       `echo 'git push origin x' | node -e "require('child_process').execSync(require('fs').readFileSync(0, 'utf8'))"`,
@@ -688,8 +692,9 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
   // redirections (read in every way the audit reads a line).
   const started = performance.now();
   assert.equal(deniedCommand(`git ${'--x=y '.repeat(25)}status`), null);
-  // Also held names glued into one word, each one's command position read back.
-  for (const unit of ['-a=git ', 'cmd /x ', 'bash -x ', 'g^it -c ', 'g^it\\x $(a) 2>&1 -c ', 'g^^i"t">x -c ', `g'i'"t">&2>x -c `, '$a']) {
+  // Also held names glued into one word, each one's command position read back, and names inside substitutions inside
+  // substitutions.
+  for (const unit of ['-a=git ', 'cmd /x ', 'bash -x ', 'g^it -c ', 'g^it\\x $(a) 2>&1 -c ', 'g^^i"t">x -c ', `g'i'"t">&2>x -c `, '$a', '$( $a $( $a ) ) ']) {
     deniedCommand(unit.repeat(Math.floor((64 * 1024 - 1) / unit.length)));
   }
   // A powershell switch word that holds a redirection and a run of escapes as long as the line (each read once).

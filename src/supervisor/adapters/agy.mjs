@@ -314,12 +314,19 @@ const BASH_BREAKS = ' \t\n;&|()<>';
  * $( and ${ quotes and brackets open again), as a backtick does outside them. The & or | of a redirection (2>&1, <&0,
  * &>file, >|file) ends no command. A here-document (<<) is not read: null. `spans`, when given, receives the [start, end)
  * of each outermost substitution ($(...), ${...} or backticks, also inside double quotes, and PowerShell's @(...)), which
- * may expand to nothing.
+ * may expand to nothing; `all`, when given, that of every substitution, those inside another included.
  */
-function bashEnds(text, spans = null) {
+function bashEnds(text, spans = null, all = null) {
   const ends = new Uint8Array(text.length);
-  // The open regions, innermost last: ( and { (groups and substitutions), " (double quotes), and the backtick.
+  // The open regions, innermost last: ( and { (groups and substitutions), " (double quotes), and the backtick; and where
+  // each starts if it is a substitution (-1: it is none).
   const open = [];
+  const starts = [];
+  const close = (at) => {
+    open.pop();
+    const start = starts.pop();
+    if (start >= 0) all?.push([start, at + 1]);
+  };
   // Whether the previous character belongs to a word, so that a # is not a comment.
   let word = false;
   // Where the outermost open substitution starts (-1: none), and how many regions lie outside it.
@@ -339,15 +346,17 @@ function bashEnds(text, spans = null) {
     const region = open.at(-1);
     if (region === '"' || region === '\x60') {
       if (c === region) {
-        open.pop();
+        close(i);
         word = true;
         leave(i);
       } else if (c === '\\') i = escaped(text, i);
       else if (region === '"' && c === '\x60') {
         enter(i);
         open.push(c);
+        starts.push(i);
       } else if (region === '"' && c === '$' && (text[i + 1] === '(' || text[i + 1] === '{')) {
         enter(i);
+        starts.push(i);
         open.push(text[++i]);
         word = text[i] === '{';
       }
@@ -372,12 +381,14 @@ function bashEnds(text, spans = null) {
       i = end < 0 ? text.length : end;
       word = true;
     } else if (c === '"' || c === '\x60' || c === '(' || c === '{') {
-      if (c === '\x60') enter(i);
-      else if (c !== '"' && (text[i - 1] === '$' || text[i - 1] === '@')) enter(i - 1);
+      const start = c === '\x60' ? i : c !== '"' && (text[i - 1] === '$' || text[i - 1] === '@') ? i - 1 : -1;
+      if (start >= 0) enter(start);
       open.push(c);
+      starts.push(start);
       word = c !== '(';
     } else if (c === ')' || c === '}') {
-      if (open.pop() !== (c === ')' ? '(' : '{')) return null;
+      if (open.at(-1) !== (c === ')' ? '(' : '{')) return null;
+      close(i);
       word = c === '}';
       leave(i);
     } else if (c === '<' && text[i + 1] === '<') {
@@ -408,10 +419,11 @@ function kept(read) {
     return result;
   };
 }
-/** bashEnds of `text` and its substitutions' spans, which the caller must not change. */
+/** bashEnds of `text` and its substitutions' spans, outermost and all, which the caller must not change. */
 const bashRead = kept((text) => {
   const spans = [];
-  return { ends: bashEnds(text, spans), spans };
+  const all = [];
+  return { ends: bashEnds(text, spans, all), spans, all };
 });
 
 // PowerShell takes the typographic quotes as quotes, and a # starts a comment at the start of a token: after one of
@@ -772,22 +784,22 @@ const BLANK_VARIABLE = /\$(?:\{IFS\}|IFS\b)|%[^%\s:]+:~[^%\n]*%/gi;
 // between; after a word that starts a command (COMMAND_WORDS: cmd's call and do, bash's do, then, else, elif, if, while,
 // until and !, find's -exec, -execdir, -ok and -okdir, PowerShell's . (dot-sourcing)), or a word that ends in cmd's /c or
 // /k, which cmd finds anywhere in its arguments (cmd /c, cmd /d/c, cmd x/c, also glued: cmd /c%g%); after a command that
-// runs the command after it (RUNNER_END: sudo, doas, nohup, time, env, command, builtin, exec, nice, ionice, stdbuf,
-// setsid, timeout, cmd's start and xargs, also named by a path), with its options between (a word that starts with - or
-// /, or a quoted title: start "" %g%), each option with a value where one follows it, assignments (env -i PATH=x $g) and
-// timeout's duration, also after an option's value (timeout -k 5 60 $g); after a shell's command switch that opens a
-// quoted string (bash -c "$g push"); and after assignments that stand there themselves (X=1 $g push). An opening quote
-// may come first. Right after xargs' -I it is the replace string (xargs -I {} npm); right after another option it may be
-// that option's value or the command, and counts as the command (fail closed: sudo -E $g push). It reads back over at
-// most 12 words or pairs of an option and its value, each found at once from where the words of the line start
-// (wordStarts) and tested on at most WORD_LIMIT of its characters, so the cost of each position is bounded; past them it
-// counts as a command (fail closed). A longer word that starts with name characters only counts as an assignment, and a
-// longer one that starts with - as a shell's command switch (fail closed).
+// runs the command after it (RUNNER_END: sudo, doas, nohup, time, env, command, builtin, exec, eval, watch, wsl, nice,
+// ionice, stdbuf, setsid, timeout, cmd's start and xargs, also named by a path), with its options between (a word that
+// starts with - or /, or a quoted title: start "" %g%), each option with a value where one follows it, assignments (env
+// -i PATH=x $g) and timeout's duration, also after an option's value (timeout -k 5 60 $g); after a shell's command
+// switch that opens a quoted string (bash -c "$g push"); and after assignments that stand there themselves (X=1 $g
+// push). An opening quote may come first. Right after xargs' -I it is the replace string (xargs -I {} npm); right after
+// another option it may be that option's value or the command, and counts as the command (fail closed: sudo -E $g
+// push). It reads back over at most 12 words or pairs of an option and its value, each found at once from where the
+// words of the line start (wordStarts) and tested on at most WORD_LIMIT of its characters, so the cost of each position
+// is bounded; past them it counts as a command (fail closed). A longer word that starts with name characters only
+// counts as an assignment, and a longer one that starts with - as a shell's command switch (fail closed).
 const COMMAND_STARTS = ';&|\n\r({\x60';
 const WORD_END_CODES = new Uint8Array(128);
 for (const character of ' \t;&|\n\r') WORD_END_CODES[character.charCodeAt(0)] = 1;
 const COMMAND_WORDS = new Set(['call', 'do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', '-exec', '-execdir', '-ok', '-okdir', '.']);
-const RUNNER_END = /(?:^|[\\/])(?:sudo|doas|nohup|time|env|command|builtin|exec|nice|ionice|stdbuf|setsid|timeout|start|xargs)(?:\.exe)?["']?$/i;
+const RUNNER_END = /(?:^|[\\/])(?:sudo|doas|nohup|time|env|command|builtin|exec|eval|watch|wsl|nice|ionice|stdbuf|setsid|timeout|start|xargs)(?:\.exe)?["']?$/i;
 const TIMEOUT_NAME = /(?:^|[\\/])timeout(?:\.exe)?["']?$/i;
 const OPTION = /^(?:-|\/[a-z?]|"[^"]*"$)/i;
 const QUOTED_SWITCH = /^--?(?:[a-z]*c|co(?:m(?:m(?:a(?:nd?)?)?)?)?)$/i;
@@ -872,11 +884,12 @@ function commandAt(text, starts, start) {
 }
 /**
  * The held names of `text`: [start, end, whether a command name stands there], by their start (see HELD). Names glued
- * together are one ($g$(true) push, $x${ZZZ} release delete). A name inside a substitution is one too ($($g push)), read
- * where the substitution itself is not.
+ * together are one ($g$(true) push, $x${ZZZ} release delete). A name inside a substitution is one too ($($g push), and a
+ * substitution inside another: $( $(which git) push )), read where the substitution itself is not, or where it stands
+ * where a command name stands (heldReadings).
  */
 function heldNames(text) {
-  const found = [...bashRead(text).spans.map(([start, end]) => [start, end]),
+  const found = [...bashRead(text).all.map(([start, end]) => [start, end]),
     ...Array.from(text.matchAll(HELD), (match) => [match.index, match.index + match[0].length])];
   if (!found.length) return found;
   found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
@@ -913,6 +926,17 @@ function heldAs(text, names, name) {
 // then each command takes its place. Where the text holds every mark, or bash's $'...' may decode a name's first letter
 // (\n), each command is read on its own.
 const MARKS = '_QZJqzj';
+/** `text` with its held names `names` read as each command of HELD_NAMES where a command name stands (see heldAs). */
+function* heldCommands(text, names) {
+  const mark = [...MARKS].find((character) => !text.includes(character));
+  const marked = mark === undefined ? null : named(heldAs(text, names, mark));
+  const commands = marked === null || marked.includes("$'") ? null : joinedRuns(marked).replace(CARETS, '');
+  for (const name of HELD_NAMES) {
+    if (name === ' ') continue;
+    const reading = commands === null ? caretsJoined(heldAs(text, names, name)) : commands.replaceAll(mark, name);
+    yield name === 'gh' ? reading.replace(GH_READ_ONLY, '$1x$2') : reading;
+  }
+}
 /**
  * `text` (cmd named through ComSpec as cmd) with its held names read as each of HELD_NAMES, and its blank variables.
  * Where no command name stands at a held name, its commands read as the line itself (read before).
@@ -921,14 +945,16 @@ function* heldReadings(text) {
   const cmdNamed = text.replace(COMSPEC, 'cmd');
   const names = heldNames(cmdNamed);
   if (names.some(([, , command]) => command)) {
-    const mark = [...MARKS].find((character) => !cmdNamed.includes(character));
-    const marked = mark === undefined ? null : named(heldAs(cmdNamed, names, mark));
-    const commands = marked === null || marked.includes("$'") ? null : joinedRuns(marked).replace(CARETS, '');
-    for (const name of HELD_NAMES) {
-      if (name === ' ') continue;
-      const reading = commands === null ? caretsJoined(heldAs(cmdNamed, names, name)) : commands.replaceAll(mark, name);
-      yield name === 'gh' ? reading.replace(GH_READ_ONLY, '$1x$2') : reading;
-    }
+    yield* heldCommands(cmdNamed, names);
+    // A name that holds names and stands where a command name stands ($( $g push ), `$g push`) is also left as written, so
+    // the names inside it are read where they stand (heldNames lists them after it, each where it starts).
+    let inner = false;
+    const opened = names.map((name, index) => {
+      if (!name[2] || index + 1 >= names.length || names[index + 1][0] >= name[1]) return name;
+      inner = true;
+      return [name[0], name[1], false];
+    });
+    if (inner && opened.some(([, , command]) => command)) yield* heldCommands(cmdNamed, opened);
   }
   if (names.length) yield caretsJoined(heldAs(cmdNamed, names, ' '));
   if (cmdNamed.search(BLANK_VARIABLE) >= 0) yield caretsJoined(emptied(cmdNamed.replace(BLANK_VARIABLE, ' ')));
