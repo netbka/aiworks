@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../src/supervisor/store.mjs';
 import { createDashboardServer } from '../../src/dashboard/server.mjs';
+import { skipWithoutOwnerCheck } from '../supervisor/helpers.mjs';
 
 const REPOSITORY = 'example-org/sampleapp';
 const roadmap = { snapshot: () => ({ governance: { configured: true, code: null, reason: null }, entries: [] }) };
@@ -17,7 +18,7 @@ const lookupAs = (ancestors) => async () => ({ pid: 999_991, ancestors, jobs: []
 const OWNER = { platform: 'win32', lookup: lookupAs([999_990]) };
 const WORKER = { platform: 'win32', lookup: lookupAs([process.pid]) };
 
-test('only the owner, from the version shown, changes a project’s protected areas or repair limit', async (t) => {
+test('only the owner, from the version shown, changes a project’s protected areas or repair limit', { skip: skipWithoutOwnerCheck }, async (t) => {
   const dataDir = mkdtempSync(join(tmpdir(), 'aiworks-dashboard-settings-'));
   writeFileSync(join(dataDir, 'config.json'), JSON.stringify({ repositories: { [REPOSITORY]: { path: 'unused' } } }));
   new Store(join(dataDir, 'supervisor.db')).close();

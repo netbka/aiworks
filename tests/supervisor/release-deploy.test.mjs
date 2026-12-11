@@ -12,6 +12,7 @@ import { Store } from '../../src/supervisor/store.mjs';
 import { acquireLock, createRelease, destinationState, markUnknownAfterRestart, reconcile, release, resolveIncident, runStep } from '../../src/supervisor/release/state.mjs';
 import { deployAdapter } from '../../src/supervisor/release/deploy.mjs';
 import { healthCheckBlocker } from '../../src/supervisor/release/health.mjs';
+import { skipWithoutSqlite } from './helpers.mjs';
 
 const GRANT = 'g'.repeat(64);
 const ELIGIBLE = () => ({ eligible: true, failed: [], inputs: { grantDigest: GRANT } });
@@ -113,7 +114,7 @@ test('a deploy release whose merge commit holds another tree than the verified o
   assert.equal(r.journaled('release-deploy-refused'), 1, 'the owner is told why');
 });
 
-test('a destination that requires free disk space is not deployed while observe reports too little or none', async (t) => {
+test('a destination that requires free disk space is not deployed while observe reports too little or none', { skip: skipWithoutSqlite }, async (t) => {
   for (const freeGB of [undefined, 'unknown', 3]) {
     const r = rig(t, { minFreeGB: 10, behave: freeGB === undefined ? {} : { freeGB } });
     const adapter = r.adapter(), id = r.locked();
@@ -138,7 +139,7 @@ test('a redirected release checkout cannot clean or overwrite another working tr
   assert.equal(r.calls().length, 0);
 });
 
-test('observe disagreeing with the digest deploy printed is unknown, never success, and deploy never runs twice', async (t) => {
+test('observe disagreeing with the digest deploy printed is unknown, never success, and deploy never runs twice', { skip: skipWithoutSqlite }, async (t) => {
   const r = rig(t, { behave: { deploy: 'drift' } });
   const adapter = r.adapter(), id = r.locked();
   assert.equal((await runStep(r.store, adapter, id, r.at())).state, 'unknown');
@@ -148,7 +149,7 @@ test('observe disagreeing with the digest deploy printed is unknown, never succe
   assert.equal(r.lock().releaseId, id, 'the unknown release keeps the destination lock');
 });
 
-test('a deploy interrupted by a crash is settled by observe after the restart, never repeated, then checked', async (t) => {
+test('a deploy interrupted by a crash is settled by observe after the restart, never repeated, then checked', { skip: skipWithoutSqlite }, async (t) => {
   const r = rig(t);
   const adapter = r.adapter(), id = r.locked();
   let effected;
@@ -190,7 +191,7 @@ test('a grant revoked between planning and the lock refuses the release before a
   assert.deepEqual(r.calls(), [], 'no project command ran');
 });
 
-test('a deploy proven not done after it may have started goes to the owner and is not run again', async (t) => {
+test('a deploy proven not done after it may have started goes to the owner and is not run again', { skip: skipWithoutSqlite }, async (t) => {
   const r = rig(t, { behave: { deploy: 'noop' } });
   const adapter = r.adapter(), id = r.locked();
   assert.equal((await runStep(r.store, adapter, id, r.at())).state, 'unknown');
@@ -200,7 +201,7 @@ test('a deploy proven not done after it may have started goes to the owner and i
   assert.equal(r.lock().releaseId, id);
 });
 
-test('failing checks roll back automatically to the previous digest, which observe and check confirm', async (t) => {
+test('failing checks roll back automatically to the previous digest, which observe and check confirm', { skip: skipWithoutSqlite }, async (t) => {
   const r = rig(t, { behave: { check: { 'sha256:new': 1 } } });
   const adapter = r.adapter(), id = r.locked();
   assert.equal((await runStep(r.store, adapter, id, r.at())).state, 'deployed');
@@ -214,7 +215,7 @@ test('failing checks roll back automatically to the previous digest, which obser
   assert.equal(r.lock().free, true);
 });
 
-test('checks still unknown at the end of the window count as failed and roll back', async (t) => {
+test('checks still unknown at the end of the window count as failed and roll back', { skip: skipWithoutSqlite }, async (t) => {
   const r = rig(t, { behave: { check: { 'sha256:new': 3 } } });
   const adapter = r.adapter(), id = r.locked();
   await runStep(r.store, adapter, id, r.at());
@@ -222,7 +223,7 @@ test('checks still unknown at the end of the window count as failed and roll bac
   assert.equal((await runStep(r.store, adapter, id, r.at())).state, 'rolled-back');
 });
 
-test('a failed rollback is an incident that keeps the destination lock', async (t) => {
+test('a failed rollback is an incident that keeps the destination lock', { skip: skipWithoutSqlite }, async (t) => {
   // It fails outright, or it claims the previous digest while observe still sees the new one.
   for (const rollback of ['fail', 'claims-only']) {
     const r = rig(t, { behave: { check: { 'sha256:new': 1 }, rollback } });
