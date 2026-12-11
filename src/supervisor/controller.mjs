@@ -753,6 +753,13 @@ export class Controller {
     // Merge gate (aiworks#138): verified PRs in repositories the owner opted in, one per repository per pass.
     try { await this.timed('merge pass', () => mergePass(this)); }
     catch (error) { this.log(`merge pass failed: ${error.stack || error}`); }
+    // One base read per checkout and base for the passes after the merge pass, as for the campaign steps (2026-12-11):
+    // each read runs inside a Windows job, about 10 s on this host, and the release, cleanup and close-finished passes read
+    // the same bases again one by one, so a tick took 6-15 min and admission, at most one launch per tick, started a waiting
+    // run only that often. Opened after the merge pass, the stretch sees every merge of it; these passes never move a base.
+    // A caller passing `fresh` (the release job's grant read) still fetches afresh; a failed read is not kept.
+    this.baseFetches = new Map();
+    try {
     // AW-018: a checked result of a project without GitHub is applied to its folder by AIWorks, with a backup, once.
     try {
       await this.timed('apply pass', () => autoApplyPass(this.store, { dataDir: this.dataDir, runtimeRoot: this.runtimeRoot ?? resolve(here, '..', '..'), git: this.cmd.git,
@@ -772,6 +779,7 @@ export class Controller {
     // a finished campaign declared `closeWhenDone`, and AIWorks's own pull requests that will never merge.
     try { await this.timed('close-finished pass', () => closeFinishedPass(this)); }
     catch (error) { this.log(`close-finished pass failed: ${error.stack || error}`); }
+    } finally { this.baseFetches = null; }
     // AW-022: a token-free sign-in check of each configured CLI, at most every 30 minutes. It runs beside the tick, never
     // holding it: a slow status command must not delay lease renewal.
     this.loginCheckRunning ??= loginCheckPass(this).catch((error) => this.log(`login check failed: ${error.stack || error}`))
