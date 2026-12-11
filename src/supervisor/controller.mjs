@@ -51,7 +51,7 @@ import { baseCheckStep, baseCompareSettings, baseRecord, claimBaseRed, projectBa
 import { CACHE_RULE, checkClaims, hasRunner, insertResults, offerCache, otherNodeMajor, resultsOf, testCacheSettings } from './test-cache.mjs';
 import { isLocalTarget, recordCandidate } from './local-candidates.mjs';
 import { checkLocalDispatch, LOCAL_ADMISSION_ON } from './local-admission.mjs';
-import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleMergedNotDone, settleSubject, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
+import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleDoneTwin, settleMergedNotDone, settleSubject, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
 import { OWNER_CLASSES, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
 import { alertDecision, configuredTransport, currentAlertRules, renderAlert } from './alerts.mjs';
 import { PUBLICATION_REFUSED, privateTerms, publicationFindings, relativeTo } from '../shared/public-text.mjs';
@@ -607,6 +607,8 @@ export class Controller {
     this.notDoneCheckedAt = new Map();
     // The base commit and items each campaign's not-done steps were last checked against: an unmoved base is not read again.
     this.notDoneCheckedBase = new Map();
+    // The head read from the branch of a step that ended before `step-not-done` recorded one (memory only).
+    this.notDoneHeads = new Map();
     const commands = config.commands ?? {};
     this.cmd = { codex: commands.codex, cursor: commands.cursor, agy: commands.agy, chrome: commands.chrome,
       claude: commands.claude ?? ['claude'], git: commands.git ?? ['git'], gh: commands.gh ?? ['gh'] };
@@ -1394,12 +1396,22 @@ export class Controller {
       }
     }
     for (const [row, why] of ended) {
-      const item = followUp(this.store, { campaignId: ctx.id, taskId: row.task_id, key: 'not-done', subject: subjectLabel(decl, row.task_id), now,
+      const subject = subjectLabel(decl, row.task_id);
+      const item = followUp(this.store, { campaignId: ctx.id, taskId: row.task_id, key: 'not-done', subject, now,
         title: `Finish ${row.task_id === task.task_id ? title : row.task_id}`.slice(0, 256),
         body: [`AIWorks ended this step as not done: ${why}. Nothing of it was merged. Plan it again to finish it.`,
           ...(row.task_id === task.task_id ? reviewLines(review).map((line) => redact(line)) : [])].join('\n'),
         fallback: 'AIWorks ended this step as not done; the reason is kept in the step\'s records. Nothing of it was merged. Plan it again to finish it.' });
-      this.store.journal(ctx.id, 'step-not-done', { task: row.task_id, reason: why, item: item.number }, now);
+      // The commit that would show the step was merged after all (settleMergedNotDoneSteps), read while its branch and
+      // worktree are as its last run left them.
+      const head = !isLocalTarget(decl) && specs.get(row.task_id)?.deliverable === 'commit' ? { head: this.stepHead(ctx, decl, row) } : {};
+      this.store.journal(ctx.id, 'step-not-done', { task: row.task_id, reason: why, item: item.number, ...head }, now);
+      // A twin of this work in another campaign that finished while this one ran settles the item now (#152): its own
+      // settling ran before the item existed. Bookkeeping: a refused comment never keeps the step from ending.
+      try {
+        const twin = settleDoneTwin(this.store, { number: item.number, subject, campaignId: ctx.id, now });
+        if (twin) this.store.journal(ctx.id, 'follow-up-settled', { task: row.task_id, item: item.number, by: twin }, now);
+      } catch (error) { if (!(error instanceof WorkListError)) throw error; this.store.journal(ctx.id, 'follow-up-settle-refused', { task: row.task_id, code: error.code }, now); }
     }
   }
 
@@ -2943,13 +2955,14 @@ export class Controller {
    * A step AIWorks ended as not done (settleStopped) whose head was merged outside AIWorks after all: the owner merged its
    * pull request, or someone published its branch and merged it. Its open not-done follow-up would otherwise say nothing
    * was merged and lead to the work being done twice. At most every integrationPollMs per campaign, and only while a
-   * cancelled commit step has such an item and a recorded head, the base is read once (fetchBase, before the fence,
+   * cancelled commit step has such an item and a proven head, the base is read once (fetchBase, before the fence,
    * aiworks#140) and each head checked against it. A head found in the base closes the item with one comment and is
    * journalled; the step itself stays cancelled.
    *
-   * The heads are the verified one (a published head, also the start of a repair round) and the last implemented one.
-   * A head the step was built on, or any earlier base commit (a worker can report a newer base commit as its head), is no
-   * work of it and never counts, unless it is the verified head.
+   * One head per step counts: the newest commit the step left (stepHead), recorded with `step-not-done` when it ended, so
+   * also one that only an unresolved result left behind (#153) and never an earlier part of the work. A base commit is no
+   * work of the step and never counts, unless it is the verified head. Only the exact commit counts, by ancestry; never a
+   * change of the same content. A step that ended before that record existed is read from its branch once per process.
    */
   async settleMergedNotDoneSteps(ctx) {
     if (!this.notDoneDue(ctx.id)) return;
@@ -2959,10 +2972,16 @@ export class Controller {
     if (isLocalTarget(decl)) return;
     const specs = specsOf(this.store, ctx.id, decl);
     const valid = (commit) => /^[0-9a-f]{40}$/.test(commit ?? '');
-    const heads = (task) => [...new Set([task.verified_sha, task.head_sha])]
-      .filter((sha) => valid(sha) && (sha !== task.base_sha || sha === task.verified_sha));
+    const headOf = (task) => {
+      const ended = this.store.get("SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'step-not-done' AND json_extract(detail, '$.task') = ? ORDER BY seq DESC LIMIT 1", ctx.id, task.task_id)?.detail;
+      if (ended && Object.hasOwn(ended, 'head')) return ended.head;
+      const key = `${ctx.id}:${task.task_id}`;
+      if (!this.notDoneHeads.has(key)) this.notDoneHeads.set(key, this.stepHead(ctx, decl, task));
+      return this.notDoneHeads.get(key);
+    };
     const steps = openNotDoneItems(this.store, ctx.id).map((row) => ({ number: row.number, task: this.store.task(ctx.id, row.task_id) }))
-      .filter(({ task }) => task?.state === 'cancelled' && specs.get(task.task_id)?.deliverable === 'commit' && heads(task).length);
+      .filter(({ task }) => task?.state === 'cancelled' && specs.get(task.task_id)?.deliverable === 'commit')
+      .map((step) => ({ ...step, sha: headOf(step.task) })).filter(({ sha }) => valid(sha));
     if (!steps.length) return;
     if (resolveCheckout(this.store, this.config, decl.target.repository)?.conflict) return;
     const repo = this.repo(decl), baseSha = (await this.fetchBase(repo.path, decl.target.baseBranch, decl.target.repository)).sha;
@@ -2981,17 +3000,41 @@ export class Controller {
     this.fenced(ctx, () => {
       if (!this.authorityHolds(ctx.id, c)) { this.notDoneCheckedAt.delete(ctx.id); return; }
       this.notDoneCheckedBase.set(ctx.id, checked);
-      for (const { number, task } of steps) {
+      for (const { number, task, sha } of steps) {
         const fresh = this.store.task(ctx.id, task.task_id);
-        if (fresh?.state !== 'cancelled') continue;
-        const sha = heads(fresh).find((head) => isAncestor(head, baseSha) && own(fresh, head));
-        if (!sha) continue;
+        if (fresh?.state !== 'cancelled' || !isAncestor(sha, baseSha) || !own(fresh, sha)) continue;
         const now = this.now();
         if (!settleMergedNotDone(this.store, { number, sha, baseBranch: decl.target.baseBranch, baseSha, now })) continue;
         this.store.journal(ctx.id, 'not-done-merged', { task: fresh.task_id, sha, base: baseSha, item: number }, now);
         this.log(`not-done step ${ctx.id}/${fresh.task_id} was merged outside AIWorks at ${sha}: follow-up #${number} closed`);
       }
     });
+  }
+
+  /**
+   * The newest commit a step left, when it is proven to be the step's own work, else null (its follow-up then stays open).
+   * Never a SHA a worker reported: it is the tip of the step's own branch, with nothing newer in its worktree
+   * (gitA.branchWork). It must be the verified head, or a commit the branch's reflog shows was made there, that is no
+   * verified, implemented or recorded head of another task of the repository nor reachable from one.
+   */
+  stepHead(ctx, decl, task) {
+    try {
+      const git = this.cmd.git, repoPath = this.repo(decl).path;
+      const path = this.store.get("SELECT workspace FROM operations WHERE campaign_id = ? AND task_id = ? AND kind = 'implement' ORDER BY seq DESC LIMIT 1", ctx.id, task.task_id)?.workspace ?? null;
+      const work = gitA.branchWork({ git, repoPath, branch: gitA.branchName(ctx.id, task.task_id), path });
+      if (!work) return null;
+      if (work.tip === task.verified_sha) return work.tip;
+      if (!work.own) return null;
+      const others = `campaign_id IN (SELECT id FROM campaigns WHERE lower(json_extract(declaration, '$.target.repository')) = ?) AND NOT (campaign_id = ? AND task_id = ?)`;
+      const scope = [String(decl.target.repository).toLowerCase(), ctx.id, task.task_id];
+      const heads = [...this.store.all(`SELECT verified_sha AS a, head_sha AS b, NULL AS c FROM tasks WHERE ${others}`, ...scope),
+        ...this.store.all(`SELECT base_sha AS a, target_sha AS b, json_extract(outcome, '$.value.headSha') AS c FROM operations WHERE ${others}`, ...scope)]
+        .flatMap((row) => [row.a, row.b, row.c]).filter((sha) => /^[0-9a-f]{40}$/.test(sha ?? ''));
+      return gitA.reachableFrom({ git, repoPath, sha: work.tip, heads: [...new Set(heads)] }) === false ? work.tip : null;
+    } catch (error) {
+      this.log(`the last commit of ${ctx.id}/${task.task_id} could not be read: ${error.message}`);
+      return null;
+    }
   }
 
   /** The open integration-conflict finding of a task in an integration repair round, or null. */

@@ -662,6 +662,40 @@ export function firstParentSince({ git, path, from, to }) {
   return result.ok ? result.stdout.split(/\s+/).filter(Boolean) : null;
 }
 
+// How Git's own reflog names a commit made on a branch. A fast-forward, reset, rebase or cherry-pick only moves the branch
+// to, or copies, a commit that may be someone else's, and is none of these.
+const MADE = /^commit(?: \((?:initial|amend)\))?: /;
+const MERGE_MADE = /^commit \(merge\): |^(?:merge|pull)\b.*: Merge made by /;
+
+/**
+ * The work a step left on its local branch: { tip, own }, or null when that is not certain. `own` is true only when the
+ * branch's reflog shows that the newest commit made on it is the tip itself, and that the tip is or contains an ordinary
+ * commit made there. So a tip that was only fast-forwarded or reset to someone else's commit is not own, and nor is one
+ * older than a commit made later. Null when the branch is unreadable, or its worktree at `path` (when it still exists) is
+ * at another commit or holds uncommitted work: something newer than the tip then exists. Local reads only.
+ */
+export function branchWork({ git, repoPath, branch, path }) {
+  const read = exec(git, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], { cwd: repoPath, timeoutMs: 30_000 });
+  if (!read.ok || !SHA.test(read.stdout)) return null;
+  const tip = read.stdout;
+  if (path && existsSync(path)) {
+    const status = exec(git, ['status', '--porcelain'], { cwd: path, timeoutMs: 60_000 });
+    if (currentHead({ git, path }) !== tip || !status.ok || status.stdout) return null;
+  }
+  const log = exec(git, ['reflog', 'show', '--format=%H %gs', `refs/heads/${branch}`, '--'], { cwd: repoPath, timeoutMs: 30_000 });
+  const entries = log.ok ? log.stdout.split('\n').map((line) => ({ sha: line.slice(0, 40), how: line.slice(41) })) : [];
+  const own = entries.find(({ how }) => MADE.test(how) || MERGE_MADE.test(how))?.sha === tip &&
+    entries.some(({ sha, how }) => MADE.test(how) && (sha === tip || isAncestor({ git, path: repoPath, ancestor: sha, descendant: tip })));
+  return { tip, own };
+}
+
+/** Whether `sha` is one of `heads` or reachable from one; heads Git does not have are ignored. Null when unreadable. */
+export function reachableFrom({ git, repoPath, sha, heads }) {
+  const out = exec(git, ['rev-list', '--ignore-missing', '--max-count=1', '--stdin'],
+    { cwd: repoPath, input: `${[sha, ...heads.map((head) => `^${head}`)].join('\n')}\n`, timeoutMs: 30_000 });
+  return out.ok ? out.stdout === '' : null;
+}
+
 /**
  * Heads of the remote branches matching `pattern` (for example `refs/heads/campaign/<id>/*`), or null when unreadable or
  * not read within `timeoutMs`. A network read, so asynchronous and bounded (execBounded): await it before the fence.

@@ -7,7 +7,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../src/supervisor/store.mjs';
-import { addComment, comments, createItem, followUp, item, items, settleSubject, subjectLabel } from '../../src/supervisor/work-list.mjs';
+import { addComment, comments, createItem, followUp, item, items, settleDoneTwin, settleSubject, subjectLabel } from '../../src/supervisor/work-list.mjs';
+import { campaignStart } from '../../src/supervisor/api.mjs';
+import { declaration } from './helpers.mjs';
 
 const NOW = 1_760_000_000_000;
 
@@ -71,4 +73,40 @@ test('a retry of the same work shares one not-done item, and only a clean finish
   assert.equal(item(store, defects.number).state, 'open', 'known defects are not shown fixed by a later pass');
   assert.equal(subjectLabel({ target: { repository: 'example/app' } }, 'ANALYZE'), null, 'no purpose, no subject');
   assert.notEqual(subjectLabel({ ...decl, tasks: [{ id: 'ANALYZE', title: 'Analyse', goal: 'Another goal.' }] }, 'ANALYZE'), subject, 'another goal under a reused purpose is other work');
+});
+
+test('a request resubmitted in another batch is one subject, and a twin settles a new not-done item only when it became done while that campaign ran', (t) => {
+  const { store } = rig(t);
+  const develop = (campaignId, batch, request) => declaration({ campaignId, tasks: [{ id: 'DEVELOP', issue: 91, title: `Develop: package ${batch}, request ${request}`,
+    deliverable: 'report', goal: 'Carry out the request in the constraints.', dependsOn: [], acceptance: ['report exists'], references: ['AGENTS.md'] }] });
+  const purpose = (decl, batch, request) => ({ ...decl, purpose: `Develop on stage: package ${batch}, request ${request}` });
+  const start = (campaignId, batch, request, at) => { const decl = purpose(develop(campaignId, batch, request), batch, request); campaignStart(store, decl, at); return decl; };
+  const done = (campaignId, at) => {
+    store.patch('tasks', { campaign_id: campaignId, task_id: 'DEVELOP' }, store.task(campaignId, 'DEVELOP').version, { state: 'done' }, at);
+    store.journal(campaignId, 'published', { task: 'DEVELOP' }, at);
+  };
+  const subjectOf = (batch, request) => subjectLabel(purpose(develop('x', batch, request), batch, request), 'DEVELOP');
+  assert.equal(subjectOf(24, 17), subjectOf(25, 17), 'the batch a request was sent in is not part of its subject');
+  assert.notEqual(subjectOf(24, 17), subjectOf(24, 18), 'another request is other work');
+  const transfer = (batch) => subjectLabel({ target: { repository: 'example/app' }, purpose: `Move package ${batch} to test`,
+    tasks: [{ id: 'MOVE', title: `Move package ${batch}`, goal: 'Move the package.' }] }, 'MOVE');
+  assert.notEqual(transfer(24), transfer(25), 'a batch named alone is the work itself');
+
+  // Done before the resubmission was registered: that is what the resubmission was registered to redo.
+  start('request-17-a', 24, 17, NOW); done('request-17-a', NOW + 10);
+  const decl = start('request-17-b', 25, 17, NOW + 20);
+  start('request-17-c', 26, 17, NOW + 30);
+  const subject = subjectLabel(decl, 'DEVELOP');
+  const notDone = followUp(store, { campaignId: 'request-17-b', taskId: 'DEVELOP', key: 'not-done', subject, now: NOW + 50,
+    title: 'Finish DEVELOP', body: 'Not done.', fallback: 'Not done.' });
+  assert.equal(settleDoneTwin(store, { number: notDone.number, subject, campaignId: 'request-17-b', now: NOW + 50 }), null, 'a step done before this campaign was registered never settles it');
+  assert.equal(item(store, notDone.number).state, 'open');
+  // A twin registered while it ran became done after it was registered.
+  done('request-17-c', NOW + 40);
+  const control = (value) => store.patch('campaigns', { id: 'request-17-c' }, store.campaign('request-17-c').version, { control: value }, NOW + 45);
+  control('cancelled');
+  assert.equal(settleDoneTwin(store, { number: notDone.number, subject, campaignId: 'request-17-b', now: NOW + 50 }), null, 'a cancelled campaign never merges its published result');
+  control('finished');
+  assert.deepEqual(settleDoneTwin(store, { number: notDone.number, subject, campaignId: 'request-17-b', now: NOW + 50 }), { campaignId: 'request-17-c', taskId: 'DEVELOP' });
+  assert.equal(item(store, notDone.number).state, 'closed', 'the twin that finished while it ran settles it');
 });
