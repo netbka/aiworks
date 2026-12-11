@@ -753,6 +753,13 @@ export class Controller {
     // Merge gate (aiworks#138): verified PRs in repositories the owner opted in, one per repository per pass.
     try { await this.timed('merge pass', () => mergePass(this)); }
     catch (error) { this.log(`merge pass failed: ${error.stack || error}`); }
+    // One base read per checkout and base for the passes after the merge pass, as for the campaign steps (2026-12-11):
+    // each read runs inside a Windows job, about 10 s on this host, and the release, cleanup and close-finished passes read
+    // the same bases again one by one, so a tick took 6-15 min and admission, at most one launch per tick, started a waiting
+    // run only that often. Opened after the merge pass, the stretch sees every merge of it; these passes never move a base.
+    // A caller passing `fresh` (the release job's grant read) still fetches afresh; a failed read is not kept.
+    this.baseFetches = new Map();
+    try {
     // AW-018: a checked result of a project without GitHub is applied to its folder by AIWorks, with a backup, once.
     try {
       await this.timed('apply pass', () => autoApplyPass(this.store, { dataDir: this.dataDir, runtimeRoot: this.runtimeRoot ?? resolve(here, '..', '..'), git: this.cmd.git,
@@ -772,6 +779,7 @@ export class Controller {
     // a finished campaign declared `closeWhenDone`, and AIWorks's own pull requests that will never merge.
     try { await this.timed('close-finished pass', () => closeFinishedPass(this)); }
     catch (error) { this.log(`close-finished pass failed: ${error.stack || error}`); }
+    } finally { this.baseFetches = null; }
     // AW-022: a token-free sign-in check of each configured CLI, at most every 30 minutes. It runs beside the tick, never
     // holding it: a slow status command must not delay lease renewal.
     this.loginCheckRunning ??= loginCheckPass(this).catch((error) => this.log(`login check failed: ${error.stack || error}`))
@@ -2438,8 +2446,9 @@ export class Controller {
     // One network fetch per checkout and base for all campaign steps of a pass: each campaign fetching for itself made one
     // pass take minutes (2026-10-31). Admission shares one too, opened after the merge pass so it sees every merge of the
     // pass: each candidate needing merged dependencies fetched for itself (aiworks#39, 2026-11-01). The merge pass, which
-    // moves the base, and the passes between it and admission fetch afresh, as does a caller passing `fresh` (the release
-    // job's grant read, which runs beside the pass). A failed fetch is not kept.
+    // moves the base, fetches afresh; the passes between it and admission share one stretch opened after it (2026-12-11), and
+    // a caller passing `fresh` (the release job's grant read, which runs beside the pass) fetches afresh. A failed fetch is
+    // not kept.
     const key = JSON.stringify([repoPath, base]);
     const stretch = this.baseFetches;
     const kept = fresh ? null : stretch?.get(key);
