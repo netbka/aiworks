@@ -314,7 +314,7 @@ const BASH_BREAKS = ' \t\n;&|()<>';
  * $( and ${ quotes and brackets open again), as a backtick does outside them. The & or | of a redirection (2>&1, <&0,
  * &>file, >|file) ends no command. A here-document (<<) is not read: null. `spans`, when given, receives the [start, end)
  * of each outermost substitution ($(...), ${...} or backticks, also inside double quotes, and PowerShell's @(...)), which
- * may expand to nothing.
+ * may expand to nothing, and whether it stands inside double quotes.
  */
 function bashEnds(text, spans = null) {
   const ends = new Uint8Array(text.length);
@@ -322,15 +322,17 @@ function bashEnds(text, spans = null) {
   const open = [];
   // Whether the previous character belongs to a word, so that a # is not a comment.
   let word = false;
-  // Where the outermost open substitution starts (-1: none), and how many regions lie outside it.
+  // Where the outermost open substitution starts (-1: none), how many regions lie outside it, and whether it stands
+  // inside double quotes.
   let from = -1;
   let outside = 0;
-  const enter = (at) => {
-    if (from < 0) [from, outside] = [at, open.length];
+  let double = false;
+  const enter = (at, quoted = false) => {
+    if (from < 0) [from, outside, double] = [at, open.length, quoted];
   };
   const leave = (at) => {
     if (from >= 0 && open.length === outside) {
-      spans?.push([from, at + 1]);
+      spans?.push([from, at + 1, double]);
       from = -1;
     }
   };
@@ -344,10 +346,10 @@ function bashEnds(text, spans = null) {
         leave(i);
       } else if (c === '\\') i = escaped(text, i);
       else if (region === '"' && c === '\x60') {
-        enter(i);
+        enter(i, true);
         open.push(c);
       } else if (region === '"' && c === '$' && (text[i + 1] === '(' || text[i + 1] === '{')) {
-        enter(i);
+        enter(i, true);
         open.push(text[++i]);
         word = text[i] === '{';
       }
@@ -918,15 +920,76 @@ const MARKS = '_QZJqzj';
 // inward, so a held name counts where it stands in a substitution that is itself read as a command name ($( $( $g ) push ),
 // $( $g$(true) push ), `$(which git) push`). Each text is read on its own (a stray quote or bracket in one, which a
 // backtick's text may hold, does not change how another is read), and the readings of one level are joined by line feeds
-// into one reading of each kind, so a level costs at most the line's length; past SUBSTITUTION_DEPTH levels the line is
-// denied (TOO_DEEP: fail closed), so the cost stays linear.
+// into one reading of each kind, so a level costs at most the line's length; past SUBSTITUTION_DEPTH levels, or where the
+// texts of one level grow past LEVEL_LIMIT, the line is denied (TOO_DEEP: fail closed), so the cost stays linear.
+// A text is read as bash runs it:
+// - a backtick's text without the \ before $, ` and \, and inside double quotes before " as well (`\$g push`,
+//   "`\"$g\" push`"; TICK_ESCAPE, TICK_ESCAPE_DOUBLE);
+// - with its line continuations (\ and a line feed) taken out ($( $g \<line feed> push )); the line itself is also read so
+//   ($g \<line feed> push);
+// - where bash's own reading of the line fails (a here-document, whose substitutions run where its delimiter is not quoted:
+//   cat <<EOF, a line feed, `\$g push`; or a bracket that does not match), its substitutions are found by their brackets
+//   alone, with quotes read as plain characters (looseSpans), and a backtick's text is read both with and without \
+//   before ".
 const SUBSTITUTION_DEPTH = 8;
-// bash takes the backslash out before $, ` and \ in a backtick's text before it runs that text (`\$g push`,
-// `\`which git\` push`).
+const LEVEL_LIMIT = 2 * COMMAND_LIMIT;
 const TICK_ESCAPE = /\\([$\x60\\])/g;
+const TICK_ESCAPE_DOUBLE = /\\([$\x60\\"])/g;
+const CONTINUATION = /\\\r?\n/g;
 const TOO_DEEP = '\0substitutions nested past the audit limit';
-/** heldLines of the one line `text`. */
-const heldReadings = (text) => heldLines([text], 0);
+/** heldLines of the one line `text`, and of the line with its line continuations taken out. */
+function* heldReadings(text) {
+  yield* heldLines([text], 0);
+  const joined = text.replace(CONTINUATION, '');
+  if (joined !== text) yield* heldLines([joined], 0);
+}
+/**
+ * The outermost substitutions of `text` found by their brackets alone ($(, ${ and @( up to the bracket that closes it,
+ * a backtick up to the next one, \ escaping the next character, quotes plain; one left open reaches the end): [start,
+ * end, null], where bash's own reading of `text` fails.
+ */
+function looseSpans(text) {
+  const spans = [];
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '\\') {
+      i++;
+      continue;
+    }
+    let at;
+    if (c === '\x60') {
+      for (at = i + 1; at < text.length && text[at] !== '\x60'; at += text[at] === '\\' ? 2 : 1);
+    } else if ((c === '$' && (text[i + 1] === '(' || text[i + 1] === '{')) || (c === '@' && text[i + 1] === '(')) {
+      const open = text[i + 1];
+      const shut = open === '(' ? ')' : '}';
+      let depth = 1;
+      for (at = i + 2; at < text.length; at++) {
+        if (text[at] === '\\') at++;
+        else if (text[at] === open) depth++;
+        else if (text[at] === shut && --depth === 0) break;
+      }
+    } else continue;
+    const end = Math.min(at, text.length) + 1;
+    spans.push([i, end, null]);
+    i = end - 1;
+  }
+  return spans;
+}
+/** The texts of the outermost substitutions of `line`, as bash runs them (see above). */
+function substitutionTexts(line) {
+  const read = bashRead(line);
+  const texts = [];
+  for (const [start, end, double] of read.ends === null ? looseSpans(line) : read.spans) {
+    const body = line.slice(start + (line[start] === '\x60' ? 1 : 2), end - 1);
+    if (line[start] !== '\x60') {
+      texts.push(body.replace(CONTINUATION, ''));
+      continue;
+    }
+    if (double !== true) texts.push(body.replace(TICK_ESCAPE, '$1').replace(CONTINUATION, ''));
+    if (double !== false) texts.push(body.replace(TICK_ESCAPE_DOUBLE, '$1').replace(CONTINUATION, ''));
+  }
+  return texts;
+}
 /**
  * `texts` (cmd named through ComSpec as cmd), each with its held names read as each of HELD_NAMES, and its blank
  * variables, joined by line feeds. Where no command name stands at a held name, its commands read as the line itself
@@ -952,10 +1015,9 @@ function* heldLines(texts, depth) {
   if (lines.some((line) => line.search(BLANK_VARIABLE) >= 0)) {
     yield lines.map((line) => caretsJoined(emptied(line.replace(BLANK_VARIABLE, ' ')))).join('\n');
   }
-  const inner = lines.flatMap((line) => bashRead(line).spans.map(([start, end]) => (line[start] === '\x60'
-    ? line.slice(start + 1, end - 1).replace(TICK_ESCAPE, '$1') : line.slice(start + 2, end - 1))));
+  const inner = [...new Set(lines.flatMap((line) => substitutionTexts(line)))];
   if (!inner.length) return;
-  if (depth >= SUBSTITUTION_DEPTH) {
+  if (depth >= SUBSTITUTION_DEPTH || inner.reduce((sum, text) => sum + text.length, 0) > LEVEL_LIMIT) {
     yield TOO_DEEP;
     return;
   }
