@@ -941,14 +941,15 @@ const CONTINUATION = /\\\r?\n/g;
 const TOO_DEEP = '\0substitutions nested past the audit limit';
 // Where bash's own reading of a line fails, nothing about its structure can be trusted: quotes, case patterns, ${x:-)}
 // and comments may each hide a bracket. So such a line that holds a held name or a substitution (HELD, LOOSE_HELD) is
-// also read word by word (looseWindows): from the first of them on, with quotes, \ and ^ taken out and the line split
-// at blanks, shell operators, brackets and backticks, each word starts a window of LOOSE_WINDOW words, read as the
+// also read word by word (looseWindows): from the first of them on, with quotes ($"push" too), \ and ^ taken out and
+// the line split at blanks, variables ($g$IFS'push'), shell operators, brackets and backticks, each word starts a window of LOOSE_WINDOW words, read as the
 // command of each of HELD_NAMES. A denied subcommand anywhere after a held name is then denied, wherever bash would
 // take that name to stand; such a line is rare (a here-document with substitutions, or a bracket that does not match),
 // and one that only reads like a denied command is denied too. A substitution's text found in such a line is not read
 // so again: the line's own windows hold its words.
 const LOOSE_HELD = /\$[({]|@\(|\x60/;
-const LOOSE_DROPPED = /["'\\^]/g;
+const LOOSE_VARIABLE = /\$(?:[A-Za-z_]\w*|[0-9*@#?$!-])/g;
+const LOOSE_DROPPED = /\$(?=["'])|["'\\^]/g;
 const LOOSE_BREAK = /[\s;&|()<>{}\x60]+/;
 const LOOSE_WINDOW = 12;
 /** The word windows of `line` where bash's own reading of it fails and it holds a held name or substitution, or []. */
@@ -956,8 +957,8 @@ function looseWindows(line) {
   if (bashRead(line).ends !== null) return [];
   const first = [line.search(HELD), line.search(LOOSE_HELD)].filter((at) => at >= 0);
   if (!first.length) return [];
-  const words = line.slice(Math.min(...first)).replace(CONTINUATION, '').replace(LOOSE_DROPPED, '').split(LOOSE_BREAK)
-    .filter(Boolean);
+  const words = line.slice(Math.min(...first)).replace(CONTINUATION, '').replace(BLANK_VARIABLE, ' ')
+    .replace(LOOSE_VARIABLE, ' ').replace(LOOSE_DROPPED, '').split(LOOSE_BREAK).filter(Boolean);
   return [...new Set(words.map((_, index) => words.slice(index, index + LOOSE_WINDOW).join(' ')))];
 }
 /** heldLines of the one line `text`, and of the line with its line continuations taken out. */
