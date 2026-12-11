@@ -187,9 +187,20 @@ export function followUp(store, { campaignId, taskId, key, title, body, fallback
 const NOT_DONE = 'not-done';
 const SUBJECT = 'subject';
 
+// A request sent again in a later batch is the same request (#152): "пакет 24, заявка 17" and "пакет 25, заявка 17"
+// differ only in the batch it was sent in. Only a batch number directly before a request number is dropped; a batch
+// named alone ("перенос пакета 24") is the work itself and stays.
+const BATCHED_REQUEST = /(?:пакет|package|волна|wave)\s+\d+\s*,\s*(?=(?:заявка|request)\s+(?:wiki\s+)?(?:w-)?\d)/giu;
+const unbatched = (text) => text.replace(BATCHED_REQUEST, '');
+
 /**
  * The subject of a campaign step: the same declared work (target, purpose, step) under whatever campaign id it is run.
  * A label, so a later run of the same work finds the earlier run's not-done follow-up. Null without a purpose.
+ *
+ * Only strong identity makes two steps one subject, since a shared subject closes open work: a commit step's declared
+ * `workKey` (by its definition the same logical repair, however worded) with the target and step id; otherwise the
+ * target, purpose, step id, title and goal, where the batch number of a resubmitted request is not part of the purpose or
+ * title. A text without that shape hashes exactly as before.
  */
 export function subjectLabel(declaration, taskId) {
   const target = declaration?.target?.repository ?? declaration?.target?.projectId ?? null;
@@ -198,14 +209,22 @@ export function subjectLabel(declaration, taskId) {
   // subject. A retry whose goal differs gets its own item: more items, never a wrong close.
   const task = (declaration.tasks ?? []).find((t) => t?.id === taskId);
   if (!task || typeof task.goal !== 'string' || !task.goal.trim()) return null;
-  const digest = createHash('sha256').update(JSON.stringify([target, declaration.purpose.trim(), taskId, task.title ?? null, task.goal.trim()]), 'utf8')
-    .digest('hex').slice(0, 24);
+  const parts = typeof task.workKey === 'string' && task.workKey ? [target, 'work-key', task.workKey, taskId]
+    : [target, unbatched(declaration.purpose.trim()), taskId, typeof task.title === 'string' ? unbatched(task.title) : task.title ?? null, task.goal.trim()];
+  const digest = createHash('sha256').update(JSON.stringify(parts), 'utf8').digest('hex').slice(0, 24);
   return `${SUBJECT}:${digest}`;
 }
 
 const openSubjectItem = (store, subject) => present(store) && store.get(`SELECT number FROM work_items WHERE kind = 'task' AND author_kind = 'supervisor'
   AND state = 'open' AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?) AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)
   ORDER BY number LIMIT 1`, subject, `${FOLLOW_UP}:${NOT_DONE}`);
+
+/** Close one not-done follow-up as settled by a step of another campaign that finished the same work. */
+function settleBy(store, { number, campaignId, taskId, now }) {
+  addComment(store, { number, idempotencyKey: `settled:${campaignId}:${taskId}`, authorKind: 'supervisor', now,
+    body: `Settled: the same work finished in campaign ${campaignId}, step ${taskId}.` });
+  setItemState(store, { number, state: 'closed', now });
+}
 
 /**
  * A step finished done: the open not-done follow-ups of the same subject from other campaigns are settled by it. Each is
@@ -217,12 +236,42 @@ export function settleSubject(store, { subject, campaignId, taskId, now }) {
   const rows = store.all(`SELECT number FROM work_items WHERE kind = 'task' AND author_kind = 'supervisor' AND state = 'open'
     AND (campaign_id IS NULL OR campaign_id <> ?) AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)
     AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)`, campaignId, subject, `${FOLLOW_UP}:${NOT_DONE}`);
-  for (const { number } of rows) {
-    addComment(store, { number, idempotencyKey: `settled:${campaignId}:${taskId}`, authorKind: 'supervisor', now,
-      body: `Settled: the same work finished in campaign ${campaignId}, step ${taskId}.` });
-    setItemState(store, { number, state: 'closed', now });
-  }
+  for (const { number } of rows) settleBy(store, { number, campaignId, taskId, now });
   return rows.map((row) => row.number);
+}
+
+// The journal entries that make a step done: a published result, a merge, a local candidate.
+const DONE_KINDS = ['published', 'merged', 'candidate-recorded'];
+
+/**
+ * A not-done follow-up just recorded (#152) whose work a step of another campaign already finished: settleSubject ran when
+ * that step finished, before this item existed, so it is settled here. The twin must be done without known defects, have
+ * the same subject, and have become done (its first `published`, `merged` or `candidate-recorded` entry) no earlier than
+ * the registration of this campaign and of the campaign the item belongs to. A step done before a campaign was registered
+ * is what that campaign was registered to do again, so it never settles it. Returns the twin { campaignId, taskId } that
+ * closed the item, or null.
+ */
+export function settleDoneTwin(store, { number, subject, campaignId, now }) {
+  if (!subject || !present(store)) return null;
+  const found = item(store, number);
+  if (found?.state !== 'open' || !found.labels.includes(subject) || !found.labels.includes(`${FOLLOW_UP}:${NOT_DONE}`)) return null;
+  const campaigns = [...new Set([campaignId, found.campaign_id].filter(Boolean))].map((id) => store.get('SELECT created_at, declaration FROM campaigns WHERE id = ?', id));
+  if (campaigns.some((c) => !Number.isSafeInteger(c?.created_at))) return null;
+  const since = Math.max(...campaigns.map((c) => c.created_at));
+  const target = campaigns[0].declaration?.target?.repository ?? campaigns[0].declaration?.target?.projectId ?? null;
+  if (!target) return null;
+  // Only steps of the same target that became done since then; their declarations are read only for those few.
+  const kinds = DONE_KINDS.map(() => '?').join(', ');
+  const doneSince = `FROM journal j WHERE j.campaign_id = t.campaign_id AND j.kind IN (${kinds}) AND json_extract(j.detail, '$.task') = t.task_id`;
+  const rows = store.all(`SELECT t.campaign_id, t.task_id, t.verification, c.declaration FROM tasks t JOIN campaigns c ON c.id = t.campaign_id
+    WHERE t.state = 'done' AND t.campaign_id NOT IN (?, ?)
+    AND coalesce(json_extract(c.declaration, '$.target.repository'), json_extract(c.declaration, '$.target.projectId')) = ?
+    AND EXISTS (SELECT 1 ${doneSince}) AND NOT EXISTS (SELECT 1 ${doneSince} AND j.at < ?)
+    ORDER BY c.created_at, t.campaign_id, t.ord`, campaignId, found.campaign_id ?? campaignId, target, ...DONE_KINDS, ...DONE_KINDS, since);
+  const twin = rows.find((row) => !row.verification?.knownDefects?.length && subjectLabel(row.declaration, row.task_id) === subject);
+  if (!twin) return null;
+  store.tx(() => settleBy(store, { number, campaignId: twin.campaign_id, taskId: twin.task_id, now }));
+  return { campaignId: twin.campaign_id, taskId: twin.task_id };
 }
 
 /**

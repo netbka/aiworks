@@ -51,7 +51,7 @@ import { baseCheckStep, baseCompareSettings, baseRecord, claimBaseRed, projectBa
 import { CACHE_RULE, checkClaims, hasRunner, insertResults, offerCache, otherNodeMajor, resultsOf, testCacheSettings } from './test-cache.mjs';
 import { isLocalTarget, recordCandidate } from './local-candidates.mjs';
 import { checkLocalDispatch, LOCAL_ADMISSION_ON } from './local-admission.mjs';
-import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleMergedNotDone, settleSubject, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
+import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleDoneTwin, settleMergedNotDone, settleSubject, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
 import { OWNER_CLASSES, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
 import { alertDecision, configuredTransport, currentAlertRules, renderAlert } from './alerts.mjs';
 import { PUBLICATION_REFUSED, privateTerms, publicationFindings, relativeTo } from '../shared/public-text.mjs';
@@ -1373,12 +1373,19 @@ export class Controller {
       }
     }
     for (const [row, why] of ended) {
-      const item = followUp(this.store, { campaignId: ctx.id, taskId: row.task_id, key: 'not-done', subject: subjectLabel(decl, row.task_id), now,
+      const subject = subjectLabel(decl, row.task_id);
+      const item = followUp(this.store, { campaignId: ctx.id, taskId: row.task_id, key: 'not-done', subject, now,
         title: `Finish ${row.task_id === task.task_id ? title : row.task_id}`.slice(0, 256),
         body: [`AIWorks ended this step as not done: ${why}. Nothing of it was merged. Plan it again to finish it.`,
           ...(row.task_id === task.task_id ? reviewLines(review).map((line) => redact(line)) : [])].join('\n'),
         fallback: 'AIWorks ended this step as not done; the reason is kept in the step\'s records. Nothing of it was merged. Plan it again to finish it.' });
       this.store.journal(ctx.id, 'step-not-done', { task: row.task_id, reason: why, item: item.number }, now);
+      // A twin of this work in another campaign that finished while this one ran settles the item now (#152): its own
+      // settling ran before the item existed. Bookkeeping: a refused comment never keeps the step from ending.
+      try {
+        const twin = settleDoneTwin(this.store, { number: item.number, subject, campaignId: ctx.id, now });
+        if (twin) this.store.journal(ctx.id, 'follow-up-settled', { task: row.task_id, item: item.number, by: twin }, now);
+      } catch (error) { if (!(error instanceof WorkListError)) throw error; this.store.journal(ctx.id, 'follow-up-settle-refused', { task: row.task_id, code: error.code }, now); }
     }
   }
 
@@ -2809,9 +2816,13 @@ export class Controller {
    * aiworks#140) and each head checked against it. A head found in the base closes the item with one comment and is
    * journalled; the step itself stays cancelled.
    *
-   * The heads are the verified one (a published head, also the start of a repair round) and the last implemented one.
-   * A head the step was built on, or any earlier base commit (a worker can report a newer base commit as its head), is no
-   * work of it and never counts, unless it is the verified head.
+   * The heads are the verified one (a published head, also the start of a repair round), the last implemented one, and
+   * the commits the step's runs recorded without making them its head (#153): the head an implement result reported
+   * that it did not resolve (evidence-unavailable), each implement run's workspace HEAD at dispatch (a later run starts
+   * from the commits an earlier one left), and each head a verifier judged, rejected ones too. A head the step was built
+   * on, any earlier base commit or a commit not built on the step's base (a worker can report a newer base commit or
+   * another branch as its head) is no work of it and never counts, unless it is the verified head. Only the exact commit
+   * counts, by ancestry; never a change of the same content.
    */
   async settleMergedNotDoneSteps(ctx) {
     if (!this.notDoneDue(ctx.id)) return;
@@ -2821,7 +2832,10 @@ export class Controller {
     if (isLocalTarget(decl)) return;
     const specs = specsOf(this.store, ctx.id, decl);
     const valid = (commit) => /^[0-9a-f]{40}$/.test(commit ?? '');
-    const heads = (task) => [...new Set([task.verified_sha, task.head_sha])]
+    const recorded = (task) => this.store.all("SELECT kind, base_sha, target_sha, outcome FROM operations WHERE campaign_id = ? AND task_id = ? AND kind IN ('implement', 'verify') ORDER BY seq",
+      ctx.id, task.task_id).flatMap((op) => op.kind === 'verify' ? [op.target_sha]
+      : [op.base_sha, op.outcome?.class === 'result' ? op.outcome.value?.headSha : null]);
+    const heads = (task) => [...new Set([task.verified_sha, task.head_sha, ...recorded(task)])]
       .filter((sha) => valid(sha) && (sha !== task.base_sha || sha === task.verified_sha));
     const steps = openNotDoneItems(this.store, ctx.id).map((row) => ({ number: row.number, task: this.store.task(ctx.id, row.task_id) }))
       .filter(({ task }) => task?.state === 'cancelled' && specs.get(task.task_id)?.deliverable === 'commit' && heads(task).length);
@@ -2836,7 +2850,7 @@ export class Controller {
     // fast-forward merge is then left open, which is safe.
     const own = (task, head) => {
       if (head === task.verified_sha) return true;
-      if (!valid(task.base_sha) || isAncestor(head, task.base_sha)) return false;
+      if (!valid(task.base_sha) || isAncestor(head, task.base_sha) || !isAncestor(task.base_sha, head)) return false;
       const line = gitA.firstParentSince({ git: this.cmd.git, path: repo.path, from: task.base_sha, to: baseSha });
       return line !== null && !line.includes(head);
     };
