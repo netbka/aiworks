@@ -22,6 +22,7 @@ import { connectFolderProject, connectLocalGitProject } from '../../src/supervis
 import { projects } from '../../src/supervisor/projects.mjs';
 import { APPLY_BACKUP_PREFIX } from '../../src/supervisor/release/local-apply.mjs';
 import { OWNER_CALLER, ownerApplies, ownerApply, OwnerApplyError, reconcileOwnerApplies, undoOwnerApply } from '../../src/supervisor/release/owner-apply.mjs';
+import { skipWithoutOwnerCheck } from './helpers.mjs';
 
 const GOVERNANCE = fileURLToPath(new URL('../fixtures/governance', import.meta.url));
 const MODULE = fileURLToPath(new URL('../../src/supervisor/release/owner-apply.mjs', import.meta.url));
@@ -188,7 +189,7 @@ function crash(r, hook) {
 const applyRows = (store) => store.all('SELECT * FROM local_applies ORDER BY attempt');
 const journal = (store, kind) => store.all('SELECT * FROM journal WHERE kind = ? ORDER BY seq', kind);
 
-test('Apply runs only on the owner route: a request from AIWorks, or one the check cannot place, writes nothing', async (t) => {
+test('Apply runs only on the owner route: a request from AIWorks, or one the check cannot place, writes nothing', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   const before = snapshot(r.root);
   for (const [caller, code] of [[FROM_AIWORKS, 'APPLY_FROM_AIWORKS'], [NO_LOOKUP, 'APPLY_UNCHECKED'], [OTHER_PLATFORM, 'APPLY_UNCHECKED'],
@@ -216,7 +217,7 @@ test('Apply runs only on the owner route: a request from AIWorks, or one the che
   assert.equal(OWNER_CALLER, ADMISSION_OWNER, 'Apply accepts exactly the answer an approval accepts');
 });
 
-test('one changed file the result touches refuses with nothing written; a change elsewhere does not', async (t) => {
+test('one changed file the result touches refuses with nothing written; a change elsewhere does not', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   writeFileSync(join(r.root, 'README.md'), '# Notes, edited by the owner\n');
   const before = snapshot(r.root);
@@ -241,7 +242,7 @@ test('one changed file the result touches refuses with nothing written; a change
   assert.equal(applyRows(r.store).length, 1, 'the refused presses took no backup, so the one attempt went on');
 });
 
-test('the backup is recorded before the first write, under the data directory', async (t) => {
+test('the backup is recorded before the first write, under the data directory', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   const before = snapshot(r.root);
   let seen = null;
@@ -259,7 +260,7 @@ test('the backup is recorded before the first write, under the data directory', 
   assert.ok(row.backup_dir.startsWith(join(r.dataDir, 'applies')), 'the backup lives under AIWorks\'s data directory');
 });
 
-test('Undo apply restores the folder byte for byte, and refuses over a file changed since', async (t) => {
+test('Undo apply restores the folder byte for byte, and refuses over a file changed since', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   const before = snapshot(r.root);
   const applied = await r.apply();
@@ -284,7 +285,7 @@ test('Undo apply restores the folder byte for byte, and refuses over a file chan
   assert.equal(existsSync(join(applyRows(r.store)[1].backup_dir, 'before')), true, 'the backup is kept');
 });
 
-test('a repeated request is answered, never acted on twice; a request id names one action', async (t) => {
+test('a repeated request is answered, never acted on twice; a request id names one action', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   const first = await r.apply({ requestId: 'press-1' });
   assert.equal(first.outcome, 'applied');
@@ -302,7 +303,7 @@ test('a repeated request is answered, never acted on twice; a request id names o
   await assert.rejects(r.undo(first.applyId, { requestId: 'press-1' }), (error) => error.code === 'APPLY_REQUEST_REUSED');
 });
 
-test('a crash after the first write is reconciled from the folder, never repeated', async (t) => {
+test('a crash after the first write is reconciled from the folder, never repeated', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   const before = snapshot(r.root);
   crash(r, 'afterWrite');
@@ -320,7 +321,7 @@ test('a crash after the first write is reconciled from the folder, never repeate
   assert.deepEqual(snapshot(r.root), before, 'the backup taken before the crash restores the folder');
 });
 
-test('a crash before the first write: reconcile proves it not done, and the next press applies it once', async (t) => {
+test('a crash before the first write: reconcile proves it not done, and the next press applies it once', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   const before = snapshot(r.root);
   crash(r, 'afterIntent');
@@ -337,7 +338,7 @@ test('a crash before the first write: reconcile proves it not done, and the next
   assert.deepEqual(reconcileOwnerApplies(r.store, { git: r.git, gitEnv: r.gitEnv }), [], 'nothing is left open');
 });
 
-test('a crash, then the owner edits a pending file: reconcile stops, writes nothing and keeps the backup', async (t) => {
+test('a crash, then the owner edits a pending file: reconcile stops, writes nothing and keeps the backup', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   crash(r, 'afterWrite');
   writeFileSync(join(r.root, 'old.txt'), 'the owner, after the crash\n');
@@ -350,7 +351,7 @@ test('a crash, then the owner edits a pending file: reconcile stops, writes noth
   assert.equal(existsSync(join(applyRows(r.store)[0].backup_dir, 'before')), true, 'the backup is kept');
 });
 
-test('links, junctions and paths outside the folder are refused with nothing written', async (t) => {
+test('links, junctions and paths outside the folder are refused with nothing written', { skip: skipWithoutOwnerCheck }, async (t) => {
   // A link in the result is never written.
   const linked = rig(t, { files: FOLDER_FILES, result: { files: { 'README.md': 'changed\n' }, links: { 'shortcut': 'README.md' } } });
   const before = snapshot(linked.root);
@@ -371,7 +372,7 @@ test('links, junctions and paths outside the folder are refused with nothing wri
   assert.equal(existsSync(outside.appliesDir), false, 'no backup was taken');
 });
 
-test('Local Git: fast-forward only on the owner route; a dirty tree refuses; Undo apply never resets the owner\'s work', async (t) => {
+test('Local Git: fast-forward only on the owner route; a dirty tree refuses; Undo apply never resets the owner\'s work', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { kind: 'local-git', files: { 'README.md': 'version 1\n' }, result: { files: { 'README.md': 'version 2\n', 'src/search.js': 'search\n' } } });
   const baseline = run(r.root, ['rev-parse', 'HEAD']);
   await assert.rejects(r.apply({ caller: FROM_AIWORKS }), (error) => error.code === 'APPLY_FROM_AIWORKS');
@@ -405,7 +406,7 @@ test('Local Git: fast-forward only on the owner route; a dirty tree refuses; Und
   assert.equal(run(r.root, ['rev-parse', 'HEAD']), ownerHead, 'the owner\'s commit stays');
 });
 
-test('Local Git: a crash after the fast-forward is reconciled from the branch head, never repeated', async (t) => {
+test('Local Git: a crash after the fast-forward is reconciled from the branch head, never repeated', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { kind: 'local-git', files: { 'README.md': 'version 1\n' }, result: { files: { 'README.md': 'version 2\n' } } });
   crash(r, 'afterApply');
   assert.equal(run(r.root, ['rev-parse', 'HEAD']), r.sha, 'the crash came after the fast-forward');
@@ -418,7 +419,7 @@ test('Local Git: a crash after the fast-forward is reconciled from the branch he
   assert.equal(applyRows(r.store).length, 1);
 });
 
-test('no release record, grant or GitHub call: Apply is an owner action under Review only', async (t) => {
+test('no release record, grant or GitHub call: Apply is an owner action under Review only', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   const applied = await r.apply();
   assert.equal(applied.outcome, 'applied');
@@ -443,7 +444,7 @@ test('no release record, grant or GitHub call: Apply is an owner action under Re
   for (const key of Object.keys(applied)) assert.doesNotMatch(key, /release|grant/i, `no ${key} in the result`);
 });
 
-test('only an independently verified commit result of a recorded baseline is applied', async (t) => {
+test('only an independently verified commit result of a recorded baseline is applied', { skip: skipWithoutOwnerCheck }, async (t) => {
   const r = rig(t, { files: FOLDER_FILES, result: FOLDER_RESULT });
   const before = snapshot(r.root);
   recordCandidate(r.store, {

@@ -26,8 +26,11 @@ process.on('exit', () => {
 let sqliteAvailable = true;
 try { await import('node:sqlite'); } catch { sqliteAvailable = false; }
 export const SQLITE = sqliteAvailable;
-export const skipWithoutSqlite = !sqliteAvailable ? 'node:sqlite requires Node >= 22.5; the supervisor refuses to run without it'
+const NO_SQLITE = 'node:sqlite requires Node >= 22.5; the supervisor refuses to run without it';
+export const skipWithoutSqlite = !sqliteAvailable ? NO_SQLITE
   : process.platform !== 'win32' ? 'worker execution requires Windows Job Object containment' : false;
+export const skipWithoutOwnerCheck = !sqliteAvailable ? NO_SQLITE
+  : process.platform !== 'win32' ? 'the owner caller check requires Windows' : false;
 
 const git = (cwd, ...args) => {
   const out = spawnSync('git', args, { cwd, encoding: 'utf8', windowsHide: true });

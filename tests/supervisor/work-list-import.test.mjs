@@ -11,6 +11,7 @@ import { Store } from '../../src/supervisor/store.mjs';
 import { comments, item, items, nextNumber } from '../../src/supervisor/work-list.mjs';
 import { closeCandidates, closeConfirmedIssues, importIssues } from '../../src/supervisor/work-list-import.mjs';
 import { checkCaller } from '../../src/supervisor/local-admission.mjs';
+import { skipWithoutOwnerCheck } from './helpers.mjs';
 
 const NOW = 1_760_000_000_000;
 const REPOSITORY = 'example-org/aiworks-sample';
@@ -134,7 +135,7 @@ function imported(t, count) {
   return { store, serve, calls, data, remote };
 }
 
-test('only the confirmed, unchanged imported issues are closed, and only for the owner', async (t) => {
+test('only the confirmed, unchanged imported issues are closed, and only for the owner', { skip: skipWithoutOwnerCheck }, async (t) => {
   const { store, serve, calls, data, remote } = imported(t, 9);
   const close = (selection, options = {}) => closeConfirmedIssues({ store, gh: GH, repository: REPOSITORY, selection,
     caller: ownerCaller, now: NOW, available: true, ...options });
@@ -175,7 +176,7 @@ test('only the confirmed, unchanged imported issues are closed, and only for the
     `POST repos/${REPOSITORY}/issues/4/comments`, `PATCH repos/${REPOSITORY}/issues/4`]);
 });
 
-test('a crash after the pointer or after the close neither comments twice nor writes again', async (t) => {
+test('a crash after the pointer or after the close neither comments twice nor writes again', { skip: skipWithoutOwnerCheck }, async (t) => {
   const { store, serve, calls, data, remote } = imported(t, 4);
   const close = (selection) => closeConfirmedIssues({ store, gh: GH, repository: REPOSITORY, selection, caller: ownerCaller,
     now: NOW, available: true });
