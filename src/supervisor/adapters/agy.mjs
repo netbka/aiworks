@@ -314,7 +314,7 @@ const BASH_BREAKS = ' \t\n;&|()<>';
  * $( and ${ quotes and brackets open again), as a backtick does outside them. The & or | of a redirection (2>&1, <&0,
  * &>file, >|file) ends no command. A here-document (<<) is not read: null. `spans`, when given, receives the [start, end)
  * of each outermost substitution ($(...), ${...} or backticks, also inside double quotes, and PowerShell's @(...)), which
- * may expand to nothing, and whether it stands inside double quotes.
+ * may expand to nothing.
  */
 function bashEnds(text, spans = null) {
   const ends = new Uint8Array(text.length);
@@ -322,17 +322,15 @@ function bashEnds(text, spans = null) {
   const open = [];
   // Whether the previous character belongs to a word, so that a # is not a comment.
   let word = false;
-  // Where the outermost open substitution starts (-1: none), how many regions lie outside it, and whether it stands
-  // inside double quotes.
+  // Where the outermost open substitution starts (-1: none), and how many regions lie outside it.
   let from = -1;
   let outside = 0;
-  let double = false;
-  const enter = (at, quoted = false) => {
-    if (from < 0) [from, outside, double] = [at, open.length, quoted];
+  const enter = (at) => {
+    if (from < 0) [from, outside] = [at, open.length];
   };
   const leave = (at) => {
     if (from >= 0 && open.length === outside) {
-      spans?.push([from, at + 1, double]);
+      spans?.push([from, at + 1]);
       from = -1;
     }
   };
@@ -346,10 +344,10 @@ function bashEnds(text, spans = null) {
         leave(i);
       } else if (c === '\\') i = escaped(text, i);
       else if (region === '"' && c === '\x60') {
-        enter(i, true);
+        enter(i);
         open.push(c);
       } else if (region === '"' && c === '$' && (text[i + 1] === '(' || text[i + 1] === '{')) {
-        enter(i, true);
+        enter(i);
         open.push(text[++i]);
         word = text[i] === '{';
       }
@@ -875,12 +873,11 @@ function commandAt(text, starts, start) {
 /**
  * The held names of `text`: [start, end, whether a command name stands there], by their start (see HELD). Names glued
  * together are one ($g$(true) push, $x${ZZZ} release delete). A name inside a substitution is one too ($($g push)), read
- * where the substitution itself is not; heldReadings also reads the substitution's text as a line of its own. Where
- * bash's own reading of `text` fails, its substitutions are those looseSpans finds.
+ * where the substitution itself is not; heldReadings also reads the substitution's text as a line of its own. `spans`:
+ * the substitutions of `text`.
  */
-function heldNames(text) {
-  const read = bashRead(text);
-  const found = [...(read.ends === null ? looseSpans(text) : read.spans).map(([start, end]) => [start, end]),
+function heldNames(text, spans) {
+  const found = [...spans.map(([start, end]) => [start, end]),
     ...Array.from(text.matchAll(HELD), (match) => [match.index, match.index + match[0].length])];
   if (!found.length) return found;
   found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
@@ -942,35 +939,234 @@ const TOO_DEEP = '\0substitutions nested past the audit limit';
 // Where bash's own reading of a line fails, nothing about its structure can be trusted: quotes, case patterns, ${x:-)}
 // and comments may each hide a bracket. So such a line that holds a held name or a substitution (HELD, LOOSE_HELD) is
 // also read word by word (looseWindows): from the first of them on, with quotes ($"push" too), \ and ^ taken out and
-// the line split at blanks, variables ($g$IFS'push'), shell operators, brackets and backticks, each word starts a window of LOOSE_WINDOW words, read as the
-// command of each of HELD_NAMES. A denied subcommand anywhere after a held name is then denied, wherever bash would
-// take that name to stand; such a line is rare (a here-document with substitutions, or a bracket that does not match),
-// and one that only reads like a denied command is denied too. A substitution's text found in such a line is not read
-// so again: the line's own windows hold its words.
+// the line split at blanks, variables ($g$IFS'push'), shell operators, brackets and backticks, each word starts a window
+// of LOOSE_WINDOW words, read as the command of each of HELD_NAMES. A denied subcommand anywhere after a held name is
+// then denied, wherever bash would take that name to stand; such a line is rare (a here-document, or a bracket that does
+// not match), and one that only reads like a denied command is denied too. A substitution's text found in such a line is
+// not read so again: the line's own windows hold its words. The text of a here-document that only data commands read is
+// no command, and is left out (withoutHereText).
 const LOOSE_HELD = /\$[({]|@\(|\x60/;
 const LOOSE_VARIABLE = /\$(?:[A-Za-z_]\w*|[0-9*@#?$!-])/g;
 const LOOSE_DROPPED = /\$(?=["'])|["'\\^]/g;
 const LOOSE_BREAK = /[\s;&|()<>{}\x60]+/;
 const LOOSE_WINDOW = 12;
-/** The word windows of `line` where bash's own reading of it fails and it holds a held name or substitution, or []. */
+/** The word windows of `line`, whose own reading by bash fails, where it holds a held name or substitution, or []. */
 function looseWindows(line) {
-  if (bashRead(line).ends !== null) return [];
   const first = [line.search(HELD), line.search(LOOSE_HELD)].filter((at) => at >= 0);
   if (!first.length) return [];
   const words = line.slice(Math.min(...first)).replace(CONTINUATION, '').replace(BLANK_VARIABLE, ' ')
     .replace(LOOSE_VARIABLE, ' ').replace(LOOSE_DROPPED, '').split(LOOSE_BREAK).filter(Boolean);
   return [...new Set(words.map((_, index) => words.slice(index, index + LOOSE_WINDOW).join(' ')))];
 }
-/** heldLines of the one line `text`, and of the line with its line continuations taken out. */
-function* heldReadings(text) {
-  yield* heldLines([text], 0);
+// A shift in an arithmetic expression (x=$((1<<4)), ((x<<=1))) is no here-document: (( where a command or $ puts it, up to
+// its )) on the same line, with no quote, comment or substitution between them. bash reads (( so where its brackets match.
+const ARITHMETIC = /(?<=^|[\s;&|($])\(\((?:[^()'"\x60\\{}#\n$]|\$(?![({])|\$\{\w+\}|\((?:[^()'"\x60\\{}#\n$]|\$(?![({])|\$\{\w+\})*\)){0,256}\)\)/g;
+const unshifted = (text) => text.replace(ARITHMETIC, (expression) => expression.replaceAll('<<', '++'));
+// What a ${ inside double quotes does to the single quotes in it: after a -, =, ? or + they are plain characters
+// ("${x:-'$(a)'}" runs a); in any other form they may quote.
+const PLAIN_QUOTES = /\$\{!?(?:\w+|[@*#?$!-]):?[-=?+]/y;
+// A quoted string that reads the same whether its quotes are plain or not.
+const INERT_QUOTED = /'[^'"$\x60\\{}()\n]*'/y;
+// The old arithmetic expression, $[1+2], with nothing in it that quotes, starts a comment or runs.
+const PLAIN_SUM = /\$\[(?:[^[\]'"#$\x60\\\n]|\$\w)*\]/y;
+/** Whether `pattern` (sticky) matches `text` at `at`, and where that match ends (-1: none). */
+const matchEnd = (pattern, text, at) => {
+  pattern.lastIndex = at;
+  return pattern.test(text) ? pattern.lastIndex : -1;
+};
+/**
+ * The outermost substitutions of `text` as bash finds them, for the held names alone (bashEnds keeps the reading that
+ * the separators and the other readings use): [start, end, whether inside double quotes, what its text is (`inside`)],
+ * or null where the structure is not sure. It differs from bashEnds in that
+ * - a # right after a $(...), <(...), @(...) or x=(...) goes on with the word and starts no comment (echo $(:)# $(a));
+ * - in ${...} a #, ( or { is a plain character, and inside double quotes ' is too, by the form of the ${ (PLAIN_QUOTES);
+ * - in arithmetic (((...)), $[...] and a subscript, a[...]=) quotes hide no substitution.
+ * `inside`: '' for a command line, `sum` for the text of a $((...)) (one ( and ) of it left), or the text of a ${...}:
+ * `brace` outside double quotes, `plain` inside them where ' is a plain character, `unsure` inside them where it may
+ * quote.
+ */
+function readSpans(text, inside) {
+  const spans = [];
+  // The open regions, innermost last: ( a group, $( a substitution or what goes on with a word, (( inside an arithmetic
+  // expression or a group in a group, {( a brace in one, { another brace, " and the backtick, and the kinds of ${ (see
+  // `inside`).
+  const open = [];
+  let word = false;
+  let from = -1;
+  let outside = 0;
+  let kind = '';
+  // How many regions are open where the subscript being read stands (-1: none), and how many [ are open in it.
+  let subscript = -1;
+  let brackets = 0;
+  const enter = (at, region, is = '') => {
+    if (from < 0) [from, outside, kind] = [at, open.length, is];
+    open.push(region);
+  };
+  const quoted = (region) => region === '"' || region === 'plain' || region === 'unsure';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    const region = open.at(-1) ?? inside;
+    const arithmetic = region === '((' || region === '{(' || subscript === open.length;
+    const braced = region === 'brace' || region === 'plain' || region === 'unsure';
+    const closes = region === '\x60' || region === '"' ? c === region : braced ? c === '}' : c === ')' || c === '}';
+    if (closes) {
+      if (!open.length) return null;
+      open.pop();
+      if (region !== '\x60' && region !== '"' && !braced && (c === '}') !== (region === '{' || region === '{(')) return null;
+      word = region !== '(' && region !== '((';
+      if (from >= 0 && open.length === outside) {
+        spans.push([from, i + 1, quoted(open.at(-1) ?? inside), kind]);
+        from = -1;
+      }
+    } else if (c === '\\') {
+      const next = escaped(text, i);
+      if (text[next] !== '\n') word = true;
+      i = next;
+    } else if (region === '\x60') continue;
+    else if (c === '\x60') enter(i, c);
+    else if (c === '$' && text[i + 1] === '(') {
+      enter(i, '$(', text[i + 2] === '(' ? 'sum' : '');
+      i++;
+      word = false;
+    } else if (c === '$' && text[i + 1] === '{') {
+      // ${ cmd; } and ${| cmd; } run a command.
+      if (/[\s|]/.test(text[i + 2] ?? ' ')) return null;
+      const form = !quoted(region) && !arithmetic ? 'brace' : matchEnd(PLAIN_QUOTES, text, i) < 0 ? 'unsure' : 'plain';
+      enter(i, form, form);
+      i++;
+    } else if (region === '"') continue;
+    else if (c === '$' && text[i + 1] === '[' && !quoted(region)) {
+      i = matchEnd(PLAIN_SUM, text, i) - 1;
+      if (i < 0) return null;
+      word = true;
+    } else if (c === '"') open.push(c);
+    else if (c === "'" || (c === '$' && text[i + 1] === "'" && !quoted(region))) {
+      if (region === 'plain') continue;
+      if (region === 'unsure' || arithmetic) {
+        i = matchEnd(INERT_QUOTED, text, i) - 1;
+        if (i < 0) return null;
+        word = true;
+        continue;
+      }
+      let end = i + 1;
+      if (c === '$') {
+        for (end = i + 2; end < text.length && text[end] !== "'"; end++) if (text[end] === '\\') end++;
+      } else end = text.indexOf("'", end);
+      i = end < 0 ? text.length : end;
+      word = true;
+    } else if (braced) continue;
+    else if (c === '#' && !word) {
+      if (arithmetic) return null;
+      const end = text.indexOf('\n', i);
+      if (end < 0) break;
+      i = end - 1;
+    } else if (c === '(') {
+      const before = text[i - 1];
+      if (before === '@') enter(i - 1, '$(');
+      else open.push(before === '(' || arithmetic || (inside === 'sum' && i === 0) ? '((' : before && '<>=?*+!'.includes(before) ? '$(' : c);
+      word = false;
+    } else if (c === '{') {
+      open.push(arithmetic ? '{(' : c);
+      word = true;
+    } else if (c === '<' && text[i + 1] === '<') {
+      if (text[i + 2] !== '<') return null;
+      i += 2;
+      word = false;
+    } else {
+      if (subscript === open.length) {
+        if (c === '[') brackets++;
+        else if (c === ']' && --brackets === 0) subscript = -1;
+      } else if (subscript < 0 && c === '[' && /\w/.test(text[i - 1] ?? '')) [subscript, brackets] = [open.length, 1];
+      word = !BASH_BREAKS.includes(c);
+    }
+  }
+  return open.some((region) => region !== '"' && region !== '\x60') ? null : spans;
+}
+const heldSpans = Object.fromEntries(['', 'sum', 'brace', 'plain', 'unsure'].map((inside) => [inside, kept((text) => {
+  const read = unshifted(text);
+  return { spans: bashRead(read).ends === null ? null : readSpans(read, inside) };
+})]));
+// A here-document with a quoted delimiter is text that bash passes on as it is: nothing in it runs, unless a command
+// runs it. withoutHereText reads a line in the few forms that leave no doubt, and takes every command it does not know
+// to run what it is given (a shell, eval, ., xargs, a held name or substitution, a script named by its path).
+const HERE_PART = String.raw`[\w./:=,@%+~^*?[\]-]|'[^'\n\r]*'|"(?:[^"\\$\x60\n\r]|\\[\\"$\x60]|\$\w+(?!\w)|\$\{\w+\})*"|\$(?:\w+|\{\w+\}|[?#@*!$-])|\\[^\n\r]`;
+const HERE_TOKEN = new RegExp(String.raw`(?<blank>[ \t]+|#[^\n]*)|(?<line>\n)|\d*<<[ \t]*(?:'(?<single>[\w.-]+)'|"(?<double>[\w.-]+)")(?=[\s;&|<>]|$)`
+  + String.raw`|(?<redirect>&>>?|\d*(?:>>|>\||[<>]&|>(?!\()|<(?![<(])))|(?<next>&&|\|\||\|&|[;&|])|(?<word>(?:${HERE_PART})(?:${HERE_PART}|#)*)`, 'y');
+const HERE_COMMAND = /^(?:cat|tee|echo|printf|true|ls|head|tail|wc|uniq|grep|diff|jq|cd|pwd|mkdir|touch|date|cut|tr|cp|mv|rm|python[\d.]*|py|node)(?:\.exe)?$/;
+const HERE_GIT = /^(?:status|diff|log|show)$/;
+// A variable that only names data; PATH and the like choose what a command runs.
+const HERE_ASSIGNED = /^(?!(?:PATH|ENV|BASH_ENV|SHELL|IFS|PS4|(?:LD|GIT|PYTHON|NODE)_?\w*)=)[A-Za-z_]\w*=/;
+/**
+ * `text` without the text of its here-documents, where each has a quoted delimiter (not <<-, and one to a line) and no
+ * command of the line can run it: every command is one of HERE_COMMAND or a git command that only reads, named plainly,
+ * and where one is an interpreter, the line names no process API (a backtick is none in python or node). Else `text`.
+ */
+function withoutHereText(text) {
+  if (!text.includes('<<') || /\.git(?:config)?\b/.test(text)) return text;
+  let out = '';
+  // The delimiter of the here-document whose text starts at the next line, and what the next word is: the command's name,
+  // git's subcommand, a redirection's target or an argument.
+  let delimiter = null;
+  let expected = 'command';
+  let after = '';
+  let interpreted = false;
+  for (let i = 0; i < text.length;) {
+    HERE_TOKEN.lastIndex = i;
+    const match = HERE_TOKEN.exec(text);
+    if (!match) return text;
+    const { blank, line, single, double, redirect, next, word } = match.groups;
+    i = HERE_TOKEN.lastIndex;
+    out += match[0];
+    if (blank) continue;
+    if (word) {
+      if (expected === 'target') expected = after;
+      else if (expected === 'git') {
+        if (!HERE_GIT.test(word)) return text;
+        expected = 'argument';
+      } else if (expected === 'command' && !HERE_ASSIGNED.test(word)) {
+        if (word !== 'git' && !HERE_COMMAND.test(word)) return text;
+        interpreted ||= /^(?:py|node)/.test(word);
+        expected = word === 'git' ? 'git' : 'argument';
+      }
+      continue;
+    }
+    if (expected === 'target') return text;
+    if (redirect) [after, expected] = [expected, 'target'];
+    else if (single ?? double) {
+      if (delimiter !== null) return text;
+      delimiter = single ?? double;
+    } else {
+      expected = 'command';
+      if (!line || delimiter === null) continue;
+      // The line that holds the delimiter alone; the text before it may be empty.
+      const closing = `\n${delimiter}`;
+      let end = text.indexOf(closing, i - 1);
+      while (end >= 0 && end + closing.length < text.length && text[end + closing.length] !== '\n') end = text.indexOf(closing, end + 1);
+      if (end < 0) return text;
+      i = end + closing.length;
+      delimiter = null;
+    }
+  }
+  return delimiter !== null || (interpreted && PROCESS_API.test(text.replaceAll('\x60', ' '))) ? text : out;
+}
+/**
+ * heldLines of the one line `text`, and of the line with its line continuations taken out. `here`: `text` is the command
+ * line as it was given, so its here-documents are read as such (withoutHereText).
+ */
+function* heldReadings(text, here = false) {
+  yield* heldLines([{ text, inside: '', covered: false }], 0, here);
   const joined = text.replace(CONTINUATION, '');
-  if (joined !== text) yield* heldLines([joined], 0);
+  if (joined !== text) yield* heldLines([{ text: joined, inside: '', covered: false }], 0, here);
+}
+/** The substitutions of `text` (heldSpans), or where its structure is not sure, those looseSpans finds (`loose`). */
+function spansOf(text, inside) {
+  const { spans } = heldSpans[inside](text);
+  return spans === null ? { spans: looseSpans(text), loose: true } : { spans, loose: false };
 }
 /**
  * The outermost substitutions of `text` found by their brackets alone ($(, ${ and @( up to the bracket that closes it,
  * a backtick up to the next one, \ escaping the next character, quotes plain; one left open reaches the end): [start,
- * end, null], where bash's own reading of `text` fails.
+ * end, null, ''], where bash's own reading of `text` fails.
  */
 function looseSpans(text) {
   const spans = [];
@@ -994,36 +1190,27 @@ function looseSpans(text) {
       }
     } else continue;
     const end = Math.min(at, text.length) + 1;
-    spans.push([i, end, null]);
+    spans.push([i, end, null, '']);
     i = end - 1;
   }
   return spans;
 }
-/** The texts of the outermost substitutions of `line`, as bash runs them (see above). */
-function substitutionTexts(line) {
-  const read = bashRead(line);
+/** The texts of the substitutions `spans` of `line`, as bash runs them (see above), each with what it is (readSpans). */
+function substitutionTexts(line, spans) {
   const texts = [];
-  for (const [start, end, double] of read.ends === null ? looseSpans(line) : read.spans) {
+  for (const [start, end, double, inside] of spans) {
     const body = line.slice(start + (line[start] === '\x60' ? 1 : 2), end - 1);
     if (line[start] !== '\x60') {
-      texts.push(body.replace(CONTINUATION, ''));
+      texts.push([body.replace(CONTINUATION, ''), inside]);
       continue;
     }
-    if (double !== true) texts.push(body.replace(TICK_ESCAPE, '$1').replace(CONTINUATION, ''));
-    if (double !== false) texts.push(body.replace(TICK_ESCAPE_DOUBLE, '$1').replace(CONTINUATION, ''));
+    if (double !== true) texts.push([body.replace(TICK_ESCAPE, '$1').replace(CONTINUATION, ''), '']);
+    if (double !== false) texts.push([body.replace(TICK_ESCAPE_DOUBLE, '$1').replace(CONTINUATION, ''), '']);
   }
   return texts;
 }
-/**
- * `texts` (cmd named through ComSpec as cmd), each with its held names read as each of HELD_NAMES, and its blank
- * variables, joined by line feeds. Where no command name stands at a held name, its commands read as the line itself
- * (read before). Where bash's own reading of a text fails, its word windows read as each of HELD_NAMES (looseWindows),
- * unless the text is `covered`: the windows of a text it was found in already hold its words. Then the texts of their
- * substitutions, read in the same way (`depth` levels in).
- */
-function* heldLines(texts, depth, covered = new Set()) {
-  const lines = texts.map((text) => text.replace(COMSPEC, 'cmd'));
-  const names = lines.map((line) => heldNames(line));
+/** `lines` with their held names (`names`, heldNames of each) read as each of HELD_NAMES, joined by line feeds. */
+function* nameReadings(lines, names) {
   if (names.some((held) => held.some(([, , command]) => command))) {
     const all = lines.join('\n');
     const mark = [...MARKS].find((character) => !all.includes(character));
@@ -1038,10 +1225,27 @@ function* heldLines(texts, depth, covered = new Set()) {
     }
   }
   if (names.some((held) => held.length)) yield lines.map((line, index) => caretsJoined(heldAs(line, names[index], ' '))).join('\n');
+}
+/**
+ * `entries`, texts (cmd named through ComSpec as cmd) each with what it is (`inside`, see readSpans), with their held
+ * names read as each of HELD_NAMES, and their blank variables, joined by line feeds. Where no command name stands at a
+ * held name, its commands read as the line itself (read before). Where bash's own reading of a text fails, its word
+ * windows read as each of HELD_NAMES (looseWindows), unless the text is `covered`: the windows of a text it was found in
+ * already hold its words. Then the texts of their substitutions, read in the same way (`depth` levels in).
+ */
+function* heldLines(entries, depth, here = false) {
+  const lines = entries.map(({ text }) => text.replace(COMSPEC, 'cmd'));
+  const reads = lines.map((line, index) => spansOf(line, entries[index].inside));
+  yield* nameReadings(lines, lines.map((line, index) => heldNames(line, reads[index].spans)));
+  // Also with the substitutions bashEnds finds, where those differ.
+  if (lines.some((line, index) => String(bashRead(line).spans) !== String(reads[index].spans.map(([start, end]) => [start, end])))) {
+    yield* nameReadings(lines, lines.map((line) => heldNames(line, bashRead(line).spans)));
+  }
   if (lines.some((line) => line.search(BLANK_VARIABLE) >= 0)) {
     yield lines.map((line) => caretsJoined(emptied(line.replace(BLANK_VARIABLE, ' ')))).join('\n');
   }
-  const windows = lines.flatMap((line, index) => (covered.has(texts[index]) ? [] : looseWindows(line)));
+  const windows = lines.flatMap((line, index) => (entries[index].covered || !reads[index].loose ? []
+    : looseWindows(here ? withoutHereText(line) : line)));
   if (windows.length) {
     for (const name of HELD_NAMES) {
       if (name === ' ') continue;
@@ -1049,21 +1253,23 @@ function* heldLines(texts, depth, covered = new Set()) {
       yield name === 'gh' ? reading.replace(GH_READ_ONLY, '$1x$2') : reading;
     }
   }
-  const found = new Set();
-  const loose = new Set();
-  for (const line of lines) {
-    for (const text of substitutionTexts(line)) {
-      found.add(text);
-      if (bashRead(line).ends === null) loose.add(text);
+  const found = new Map();
+  for (const [index, line] of lines.entries()) {
+    const { spans, loose } = reads[index];
+    // Also the texts bashEnds finds, read as command lines, where it reads the line.
+    const older = !loose && bashRead(line).ends !== null ? bashRead(line).spans.map(([start, end]) => [start, end, null, '']) : [];
+    for (const [text, inside] of substitutionTexts(line, [...spans, ...older])) {
+      const key = `${inside}\n${text}`;
+      found.set(key, { text, inside, covered: loose || found.get(key)?.covered === true });
     }
   }
-  const inner = [...found];
+  const inner = [...found.values()];
   if (!inner.length) return;
-  if (depth >= SUBSTITUTION_DEPTH || inner.reduce((sum, text) => sum + text.length, 0) > LEVEL_LIMIT) {
+  if (depth >= SUBSTITUTION_DEPTH || inner.reduce((sum, { text }) => sum + text.length, 0) > LEVEL_LIMIT) {
     yield TOO_DEEP;
     return;
   }
-  yield* heldLines(inner, depth + 1, loose);
+  yield* heldLines(inner, depth + 1);
 }
 // A script read as commands (scriptOf): its text with quotes, backslashes, backticks, brackets, commas, + and $ read as
 // blanks, and so the key of an object or dictionary entry whose value is a string, list or object, so a denied command
@@ -1156,7 +1362,7 @@ function* readings(text) {
       yield reading.replace(NAME_BACKSLASH, '');
     }
   }
-  yield* heldReadings(text);
+  yield* heldReadings(text, true);
   if (SCRIPTED.some((pattern) => pattern.test(text) || pattern.test(plain))) {
     for (const source of [text, plain, caretsJoined(emptied(bashWords(text, ' ')))]) {
       const part = scriptOf(source);

@@ -521,6 +521,8 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       'sudo docker compose -f $FILE run --rm app pytest', 'make -C $DIR release',
       'pytest $TESTS -k push', '& $npm run check', String.raw`& (Join-Path $env:ProgramFiles 'nodejs\npm.cmd') run test`, '$NPM run test',
       '%NPM% run build', 'call %NPM% run build', '$(which npm) run build', '$DOCKER run --rm alpine echo hi', 'cd "$(dirname "$(pwd)")"',
+      // A here-document's quoted text that no shell reads, and a shift, which is no here-document.
+      "python3 - <<'EOF'\nroutes = {}\napi = 'x'\nprint(routes, api)\nEOF", 'x=$((1<<4)); echo $x; git log --oneline; echo last commit',
       String.raw`cmd /c "findstr /s /c:\"git push\" docs\*.md"`, 'rg -n -e "eval " -e "git push" docs',
       "grep -n 'git push' docs/SUPERVISOR.md | awk -F: '{print $1}'", `rg -n 'gh pr create' docs | awk -F: '{print $1":"$2}'`,
       'rg -n "git push" docs | node scripts/count.mjs', `grep -c 'git push' docs/a.md | python -c "import sys; print(int(sys.stdin.read()) > 0)"`,
@@ -663,7 +665,8 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       // quotes), in a here-document or after a bracket that does not match, read as a line of its own; a line continuation;
       // substitutions nested past what the audit reads; in a here-document or after a bracket that does not match, a
       // bracket hidden in quotes, a case pattern, ${x:-)} or a comment, also with the subcommand glued to a variable or
-      // in $"...".
+      // in $"..."; a # that goes on with a word; a ' that is a plain character; a here-document's quoted text that a shell
+      // reads.
       'sudo -u root $g push origin x', 'env -i PATH=/usr/bin $g push origin x', 'timeout 60 $g push origin x', 'if $g push origin x; then :; fi', 'echo x | xargs -0 -n 1 $g push origin x', 'X=1 Y=2 $g push origin x',
       'env -i A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8 I=9 J=10 K=11 $g push origin x', 'sudo -a -b -c -d -e -f -g -h -i -j -k -l $g push origin x',
       'timeout -k 5 60 $g push origin x', 'timeout -s KILL 60 $g push origin x', '$x run --repo a/b rerun 1', '$x release --repo a/b delete v1',
@@ -684,6 +687,7 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       'echo } ; $( case a in a) $( $g ) push origin x;; esac )', 'echo } ; $( echo "$(echo ")")"; $( $g ) push origin x )',
       'echo } ; $( echo ${x:-)}; $( $g ) push origin x )', 'echo } ; $( echo # )\n $( $g ) push origin x )',
       `echo } ; $( echo ")"; $( $g )$IFS'push' origin x )`, 'echo } ; $( echo ")"; $( $g ) $"push" origin x )',
+      'echo $(:)# $( $( $g ) push origin x )', `echo "\${x:-'$( $( $g ) push origin x )'}"`, "bash <<'EOF'\n$( $( $g ) push origin x )\nEOF",
       // An interpreter's script that runs a command, after its options, or one that the text before it feeds.
       `python -X utf8 -c "import os; os.system('git push origin x')"`, `cat x | node -e "require('child_process').execSync('git push origin x')"`,
       `echo 'git push origin x' | node -e "require('child_process').execSync(require('fs').readFileSync(0, 'utf8'))"`,
