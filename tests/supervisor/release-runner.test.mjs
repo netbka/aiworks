@@ -14,6 +14,7 @@ import { workerEnv } from '../../src/supervisor/proc.mjs';
 import { acquireLock, createRelease, release, releaseGate, runStep } from '../../src/supervisor/release/state.mjs';
 import { commandCredentialStore } from '../../src/supervisor/release/credential.mjs';
 import { releaseEnv, releaseLoginEnv, runReleaseCommand } from '../../src/supervisor/release/runner.mjs';
+import { skipWithoutSqlite } from './helpers.mjs';
 
 const SHA = 'c'.repeat(40);
 const REF = 'aiworks-release/sampleapp';
@@ -66,7 +67,7 @@ test('only a Windows release using existing logins inherits the OpenSSH system d
   assert.deepEqual(releaseEnv(inherited), {});
 });
 
-test('worker environments never contain the release credential', async (t) => {
+test('worker environments never contain the release credential', { skip: skipWithoutSqlite }, async (t) => {
   const r = rig(t);
   const before = JSON.stringify(process.env);
   const result = await runReleaseCommand({ config: r.config, dataDir: r.dataDir, stepKey: 'sampleapp.prod.x.1.merge.1', command: r.gh, cwd: r.work, credential: { ref: REF } });
@@ -79,7 +80,7 @@ test('worker environments never contain the release credential', async (t) => {
   assert.ok(!JSON.stringify(result).includes(r.secret), 'what the supervisor gets back never holds the value');
 });
 
-test('the credential never appears in the journal, row, log or packet', async (t) => {
+test('the credential never appears in the journal, row, log or packet', { skip: skipWithoutSqlite }, async (t) => {
   const r = rig(t);
   const store = new Store(join(r.dataDir, 'supervisor.db'));
   let open = true;

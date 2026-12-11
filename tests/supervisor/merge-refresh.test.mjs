@@ -4,6 +4,7 @@
 import { test } from 'node:test';
 import { repositorySettings } from '../../src/supervisor/merge.mjs';
 import { spawnSync, A, B, C, BATCH, GATE, ON, REPOSITORY, assert, branchName, campaignStart, Controller, declaration, existsSync, git, groupRows, join, mergePass, mergeSettings, mkdirSync, passedGate, passedTree, published, readFileSync, refreshSettings, refreshStep, rmSync, sleep, Store, task, writeFileSync } from './merge-refresh-harness.mjs';
+import { skipWithoutSqlite } from './helpers.mjs';
 
 test('refresh settings: absent is off, a command list turns it on, anything else keeps merging off', () => {
   assert.equal(refreshSettings(undefined), null);
@@ -35,7 +36,7 @@ test('per-repository refresh: a listed repository gets its own command, others t
   }
 });
 
-test('a repository with its own refresh entry gates the merge result with that command, not merges.refresh', async (t) => {
+test('a repository with its own refresh entry gates the merge result with that command, not merges.refresh', { skip: skipWithoutSqlite }, async (t) => {
   const { r, heads } = await published(t, { [A]: 'a.txt', [B]: 'b.txt' });
   const global = [`"${process.execPath}"`, '-e', '"process.exit(1)"'];
   r.start({ merges: { ...ON({ command: global }).merges, refreshByRepository: { 'Example-Org/SampleApp': { command: GATE } } } });
@@ -54,7 +55,7 @@ test('a repository with its own refresh entry gates the merge result with that c
   assert.equal(r.journal(B, 'merge-refresh-failed').length, 0);
 });
 
-test('a moved base that shares no file with the pull request is gated on the exact merge result and merged without an AI round', async (t) => {
+test('a moved base that shares no file with the pull request is gated on the exact merge result and merged without an AI round', { skip: skipWithoutSqlite }, async (t) => {
   const { r, heads } = await published(t, { [A]: 'a.txt', [B]: 'b.txt', [C]: 'c.txt' });
   r.start(ON());
   await r.controller.tick();
@@ -117,7 +118,7 @@ test('a moved base that changed a file the pull request changed goes to the inte
   assert.ok(r.open(B, 'implement').packet.constraints.some((line) => line.includes("The supervisor's refresh did not merge it: the base changed 1 file(s)")));
 });
 
-test('a refresh whose gate fails goes to the integration repair and names the failure', async (t) => {
+test('a refresh whose gate fails goes to the integration repair and names the failure', { skip: skipWithoutSqlite }, async (t) => {
   const { r, heads } = await published(t, { [A]: 'a.txt', [B]: 'b.txt' });
   r.mode('fail');
   r.start(ON());
@@ -137,7 +138,7 @@ test('a refresh whose gate fails goes to the integration repair and names the fa
   assert.equal(r.runs().length, 1);
 });
 
-test('a restart while the gate runs keeps the same refresh; a gate that ended without an exit code starts once more', async (t) => {
+test('a restart while the gate runs keeps the same refresh; a gate that ended without an exit code starts once more', { skip: skipWithoutSqlite }, async (t) => {
   const { r, heads } = await published(t, { [A]: 'a.txt', [B]: 'b.txt' });
   r.mode('hold');
   r.start(ON());
@@ -165,7 +166,7 @@ test('a restart while the gate runs keeps the same refresh; a gate that ended wi
   assert.equal(r.journal(B, 'merged').length, 1);
 });
 
-test('a gate that runs past its time bound fails the refresh and the integration repair runs', async (t) => {
+test('a gate that runs past its time bound fails the refresh and the integration repair runs', { skip: skipWithoutSqlite }, async (t) => {
   const { r } = await published(t, { [A]: 'a.txt', [B]: 'b.txt' });
   r.mode('hold');
   r.start(ON({ command: GATE, timeoutMinutes: 1 }));
