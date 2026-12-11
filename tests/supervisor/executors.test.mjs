@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import childProcess, { spawn } from 'node:child_process';
 import { syncBuiltinESMExports } from 'node:module';
 import { campaignPause, campaignRecheck, campaignStart, campaignStatus } from '../../src/supervisor/api.mjs';
-import { classify, includedOnlyProblem, prepare, refusedBeforeWork, unavailableReason, roleUnavailableReason } from '../../src/supervisor/adapters/executors.mjs';
+import { classify, includedOnlyProblem, prepare, refusedBeforeWork, runNotCounted, unavailableReason, roleUnavailableReason } from '../../src/supervisor/adapters/executors.mjs';
 import { CaamError, caamProfileEnv, ensureShallowProfile, shallowHomeOf } from '../../src/supervisor/adapters/caam.mjs';
 import { scopeDigest, validateDeclaration } from '../../src/supervisor/campaign.mjs';
 import { route } from '../../src/supervisor/router.mjs';
@@ -91,6 +91,20 @@ test('quota and authentication may trigger fallback; denied actions may not', ()
   }
   assert.equal(classifyRun('cursor-cli', '', { run: { exitCode: 1 }, stderrText:
     'Error: Sandbox mode is enabled but not available on this system. Sandbox requires macOS or Linux.' }).class, 'unavailable');
+});
+
+test('only an account refusal proven to have done no work is left out of the run count', () => {
+  const refused = { type: 'result', subtype: 'success', is_error: true, api_error_status: 403, num_turns: 1, permission_denials: [],
+    usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    result: "API Error: This organization can't receive replies from Claude right now. An Admin of this organization can find the next step in the Anthropic Verification Portal: https://portal.example.invalid/verify" };
+  const verdict = classifyRun('claude-cli', JSON.stringify(refused), { run: { exitCode: 1 } });
+  assert.deepEqual([verdict.class, runNotCounted({ ...verdict, executorKind: 'claude-cli' })], ['auth', true]);
+  const login = classifyRun('claude-cli', JSON.stringify({ ...refused, api_error_status: 401, result: 'Invalid API key - Please run /login' }), { run: { exitCode: 1 } });
+  assert.deepEqual([login.class, runNotCounted(login)], ['auth', false], 'a failed login still counts');
+  for (const receipt of [{ numTurns: 3 }, { usage: { ...verdict.receipt.usage, output: 40, total: 40 } }, { permissionDenials: 1 }, { measured: false }]) {
+    assert.equal(runNotCounted({ ...verdict, receipt: { ...verdict.receipt, ...receipt } }), false, `work recorded: ${JSON.stringify(receipt)}`);
+  }
+  assert.equal(runNotCounted({ ...verdict, executorKind: 'codex-cli' }), false, 'other workers report no turn count');
 });
 
 test('executor declarations reject duplicate, sparse and bypass choices', () => {

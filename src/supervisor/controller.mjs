@@ -1983,7 +1983,8 @@ export class Controller {
         const c = this.store.campaign(ctx.id);
         this.store.patch('campaigns', { id: ctx.id }, c.version, { runs_used: Math.max(0, c.runs_used - 1) }, now);
         this.store.journal(ctx.id, 'run-refunded', { op: op.id, reason: verdict.class === 'unavailable'
-          ? 'executor was unavailable; no task attempt took place' : 'provider usage limit refused the run before any work' }, now);
+          ? 'executor was unavailable; no task attempt took place' : verdict.class === 'auth'
+          ? 'provider refused the account before any work' : 'provider usage limit refused the run before any work' }, now);
       }
       const task = this.store.task(ctx.id, op.task_id);
       const change = this.transition(ctx, task, op, verdict, campaign.declaration, now);
@@ -2070,7 +2071,8 @@ export class Controller {
         const c = this.store.campaign(ctx.id);
         this.store.patch('campaigns', { id: ctx.id }, c.version, { runs_used: Math.max(0, c.runs_used - 1) }, now);
         this.store.journal(ctx.id, 'run-refunded', { op: op.id, reason: verdict.class === 'unavailable'
-          ? 'executor was unavailable; no task attempt took place' : 'provider usage limit refused the run before any work' }, now);
+          ? 'executor was unavailable; no task attempt took place' : verdict.class === 'auth'
+          ? 'provider refused the account before any work' : 'provider usage limit refused the run before any work' }, now);
       }
       if (verdict.class !== 'result') {
         if (row) this.store.patch('tasks', { campaign_id: ctx.id, task_id: PLAN_TASK }, row.version,

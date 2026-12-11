@@ -409,9 +409,24 @@ export function quotaRetryAt(text, now) {
   return now + 30 * 60_000;
 }
 
-/** A quota refusal consumes no worker run only when the recorded counters prove zero work. */
+/**
+ * A refusal consumes no worker run only when the recorded counters prove zero work: a quota refusal, or an account the
+ * provider refused before any work (classify marks only that `auth` verdict, after accountRefused below proved it).
+ */
 export function refusedBeforeWork(verdict) {
-  return verdict?.class === 'quota' && noWorkReceipt(verdict.receipt);
+  if (!noWorkReceipt(verdict?.receipt)) return false;
+  return verdict.class === 'quota'
+    || (verdict.class === 'auth' && verdict.accountRefused === true && verdict.receipt.permissionDenials === 0);
+}
+
+/**
+ * The provider refused the whole account before any model turn: HTTP 403 with its account-refusal text, one turn, every
+ * token counter zero and no sign of a permission denial. `out` is the Claude CLI's JSON result. Any other 403 is not this.
+ */
+export function accountRefused(out, errorText) {
+  if (out?.api_error_status !== 403 || !Array.isArray(out.permission_denials) || out.permission_denials.length !== 0) return false;
+  if (!noWorkReceipt({ ...providerTokens(out, 'claude-cli'), numTurns: out.num_turns ?? null, measured: true })) return false;
+  return !PERMISSION_DENIAL.test(errorText) && ACCOUNT_REFUSED.test(String(out.result ?? ''));
 }
 
 /** The recorded counters prove the provider answered before any model turn: one turn, every counter zero. */
@@ -484,9 +499,8 @@ export function classify({ role, run, stdoutText, stderrText, expect, now }) {
   // An account refused by the provider is the owner's sign-in matter, not the task's: it waits on the account like a
   // failed login instead of spending the task's attempts. Only a refusal before any work qualifies: one turn, no
   // tokens, no sign of a permission denial. Any other 403 stays a permission denial below.
-  if (failed && out?.api_error_status === 403 && receipt.permissionDenials === 0 && noWorkReceipt(receipt)
-    && !PERMISSION_DENIAL.test(errorText) && ACCOUNT_REFUSED.test(String(out.result ?? ''))) {
-    return { ...base, class: 'auth', detail: 'Claude account refused by the provider (organization verification or access); no work ran' };
+  if (failed && accountRefused(out, errorText)) {
+    return { ...base, class: 'auth', accountRefused: true, detail: 'Claude account refused by the provider (organization verification or access); no work ran' };
   }
   if (failed && (out?.api_error_status === 403 || receipt.permissionDenials > 0 || PERMISSION_DENIAL.test(errorText))) {
     return { ...base, class: 'error', detail: 'executor permission or sandbox denial' };
