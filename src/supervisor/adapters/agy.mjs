@@ -875,10 +875,12 @@ function commandAt(text, starts, start) {
 /**
  * The held names of `text`: [start, end, whether a command name stands there], by their start (see HELD). Names glued
  * together are one ($g$(true) push, $x${ZZZ} release delete). A name inside a substitution is one too ($($g push)), read
- * where the substitution itself is not; heldReadings also reads the substitution's text as a line of its own.
+ * where the substitution itself is not; heldReadings also reads the substitution's text as a line of its own. Where
+ * bash's own reading of `text` fails, its substitutions are those looseSpans finds.
  */
 function heldNames(text) {
-  const found = [...bashRead(text).spans.map(([start, end]) => [start, end]),
+  const read = bashRead(text);
+  const found = [...(read.ends === null ? looseSpans(text) : read.spans).map(([start, end]) => [start, end]),
     ...Array.from(text.matchAll(HELD), (match) => [match.index, match.index + match[0].length])];
   if (!found.length) return found;
   found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
@@ -937,6 +939,27 @@ const TICK_ESCAPE = /\\([$\x60\\])/g;
 const TICK_ESCAPE_DOUBLE = /\\([$\x60\\"])/g;
 const CONTINUATION = /\\\r?\n/g;
 const TOO_DEEP = '\0substitutions nested past the audit limit';
+// Where bash's own reading of a line fails, nothing about its structure can be trusted: quotes, case patterns, ${x:-)}
+// and comments may each hide a bracket. So such a line that holds a held name or a substitution (HELD, LOOSE_HELD) is
+// also read word by word (looseWindows): from the first of them on, with quotes, \ and ^ taken out and the line split
+// at blanks, shell operators, brackets and backticks, each word starts a window of LOOSE_WINDOW words, read as the
+// command of each of HELD_NAMES. A denied subcommand anywhere after a held name is then denied, wherever bash would
+// take that name to stand; such a line is rare (a here-document with substitutions, or a bracket that does not match),
+// and one that only reads like a denied command is denied too. A substitution's text found in such a line is not read
+// so again: the line's own windows hold its words.
+const LOOSE_HELD = /\$[({]|@\(|\x60/;
+const LOOSE_DROPPED = /["'\\^]/g;
+const LOOSE_BREAK = /[\s;&|()<>{}\x60]+/;
+const LOOSE_WINDOW = 12;
+/** The word windows of `line` where bash's own reading of it fails and it holds a held name or substitution, or []. */
+function looseWindows(line) {
+  if (bashRead(line).ends !== null) return [];
+  const first = [line.search(HELD), line.search(LOOSE_HELD)].filter((at) => at >= 0);
+  if (!first.length) return [];
+  const words = line.slice(Math.min(...first)).replace(CONTINUATION, '').replace(LOOSE_DROPPED, '').split(LOOSE_BREAK)
+    .filter(Boolean);
+  return [...new Set(words.map((_, index) => words.slice(index, index + LOOSE_WINDOW).join(' ')))];
+}
 /** heldLines of the one line `text`, and of the line with its line continuations taken out. */
 function* heldReadings(text) {
   yield* heldLines([text], 0);
@@ -993,9 +1016,11 @@ function substitutionTexts(line) {
 /**
  * `texts` (cmd named through ComSpec as cmd), each with its held names read as each of HELD_NAMES, and its blank
  * variables, joined by line feeds. Where no command name stands at a held name, its commands read as the line itself
- * (read before). Then the texts of their substitutions, read in the same way (`depth` levels in).
+ * (read before). Where bash's own reading of a text fails, its word windows read as each of HELD_NAMES (looseWindows),
+ * unless the text is `covered`: the windows of a text it was found in already hold its words. Then the texts of their
+ * substitutions, read in the same way (`depth` levels in).
  */
-function* heldLines(texts, depth) {
+function* heldLines(texts, depth, covered = new Set()) {
   const lines = texts.map((text) => text.replace(COMSPEC, 'cmd'));
   const names = lines.map((line) => heldNames(line));
   if (names.some((held) => held.some(([, , command]) => command))) {
@@ -1015,13 +1040,29 @@ function* heldLines(texts, depth) {
   if (lines.some((line) => line.search(BLANK_VARIABLE) >= 0)) {
     yield lines.map((line) => caretsJoined(emptied(line.replace(BLANK_VARIABLE, ' ')))).join('\n');
   }
-  const inner = [...new Set(lines.flatMap((line) => substitutionTexts(line)))];
+  const windows = lines.flatMap((line, index) => (covered.has(texts[index]) ? [] : looseWindows(line)));
+  if (windows.length) {
+    for (const name of HELD_NAMES) {
+      if (name === ' ') continue;
+      const reading = windows.map((window) => `${name} ${window}`).join(' ;\n');
+      yield name === 'gh' ? reading.replace(GH_READ_ONLY, '$1x$2') : reading;
+    }
+  }
+  const found = new Set();
+  const loose = new Set();
+  for (const line of lines) {
+    for (const text of substitutionTexts(line)) {
+      found.add(text);
+      if (bashRead(line).ends === null) loose.add(text);
+    }
+  }
+  const inner = [...found];
   if (!inner.length) return;
   if (depth >= SUBSTITUTION_DEPTH || inner.reduce((sum, text) => sum + text.length, 0) > LEVEL_LIMIT) {
     yield TOO_DEEP;
     return;
   }
-  yield* heldLines(inner, depth + 1);
+  yield* heldLines(inner, depth + 1, loose);
 }
 // A script read as commands (scriptOf): its text with quotes, backslashes, backticks, brackets, commas, + and $ read as
 // blanks, and so the key of an object or dictionary entry whose value is a string, list or object, so a denied command
