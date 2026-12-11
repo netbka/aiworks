@@ -18,7 +18,7 @@ import { backupStatus } from './github-backup.mjs';
 import { effectiveLimits, projectOf, protectedWriteConflicts } from './project-settings.mjs';
 import { operationGateWait } from './gate-slot.mjs';
 import { checkServiceView } from './check-service-caller.mjs';
-import { hostWaitOf } from './host-wait.mjs';
+import { answerWords, HOST_WAIT_LIMIT_MS, hostWaitOf } from './host-wait.mjs';
 
 export class CampaignError extends Error {
   constructor(code, message) { super(message); this.name = 'CampaignError'; this.code = code; }
@@ -429,8 +429,8 @@ export function waitReason(task, { store, campaign: c, tasks, open, held = new M
   }
   const hostWait = hostWaitOf(task);
   if (hostWait) {
-    return reason('host-wait', `Waiting for the test host ${hostWait.service} to answer`,
-      'Asked again every 5 minutes; no worker run starts until it answers', task.retry_at);
+    return reason('host-wait', `Waiting for the check service ${hostWait.service}, which ${answerWords(hostWait.answer)}`,
+      `Asked again every 5 minutes without a worker run; ends as not done after ${iso(hostWait.since + HOST_WAIT_LIMIT_MS)}`, task.retry_at);
   }
   if (task.retry_at > now) {
     return /^(quota:|waiting for executor availability)/.test(error)

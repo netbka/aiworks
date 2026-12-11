@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Controller, NO_PROGRESS_LIMIT } from '../../src/supervisor/controller.mjs';
-import { HOST_RECHECK_MS, hostWaitOf, probeHost, requiredHosts, unreachableClaim } from '../../src/supervisor/host-wait.mjs';
+import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS, hostWaitOf, probeHost, requiredHosts, unreachableClaims } from '../../src/supervisor/host-wait.mjs';
 import { declaration } from './helpers.mjs';
 
 const decl = declaration({ tasks: [declaration().tasks[0]], limits: { maxWorkerRuns: null, maxRetriesPerTask: null, maxRepairRounds: null } });
@@ -17,23 +17,25 @@ const settle = () => new Promise((done) => setImmediate(done));
 
 function controller(answer) {
   const tasks = new Map();
-  const store = { get: () => null, all: () => [], openOperations: () => [], journal: () => {}, campaign: () => ({ id: 'c', declaration: decl, runs_used: 0 }), tasks: () => [...tasks.values()],
+  const events = [];
+  const store = { get: () => null, all: (sql) => (sql.includes('FROM events') ? events.splice(0) : []), run: () => ({ changes: 1 }), openOperations: () => [], journal: () => {}, campaign: () => ({ id: 'c', declaration: decl, runs_used: 0 }), tasks: () => [...tasks.values()],
     task: (_c, id) => tasks.get(id), patch: (_t, key, _v, change) => tasks.set(key.task_id, { ...tasks.get(key.task_id), ...change }) };
   let clock = 1_000_000;
   const ctl = Object.assign(Object.create(Controller.prototype), { config, store, dataDir: 'C:/example', log: () => {}, now: () => clock,
-    hostHolds: new Map(), hostProbes: new Map(), probeHost: (service) => probeHost(service, { client: answer.client }),
+    hostHolds: new Map(), hostAsks: new Map(), hostProbes: new Map(), probeHost: (service) => probeHost(service, { client: answer.client }),
     brokeredAttempts: () => [], fenced: (_ctx, fn) => fn(), sched: true, repairUnread: new Map(), accountHoldUntil: () => 0 });
   // The tasks the dispatch pass would start a paid run for now.
   const dispatched = async () => { ctl.candidates = []; await ctl.schedule({ id: 'c' }); return ctl.candidates.map((item) => item.taskId); };
-  return { ctl, tasks, dispatched, advance: (ms) => { clock += ms; } };
+  const recheck = (payload) => { events.push({ seq: 1, kind: 'recheck', payload }); ctl.processEvents({ id: 'c' }); };
+  return { ctl, tasks, dispatched, recheck, advance: (ms) => { clock += ms; } };
 }
 
 test('a proven unreachable required test host waits without paid runs, and runs that end on it stay bounded', async () => {
   const services = requiredHosts(config, decl.target.repository);
   // Only a network error naming a configured host qualifies; any other evidence-unavailable keeps its no-progress count.
-  assert.equal(unreachableClaim('The tests need the check service, which I could not use.', services), null);
-  assert.equal(unreachableClaim('connect ETIMEDOUT 192.0.2.7:8443', services), null, 'a host no service of this repository names');
-  assert.equal(await probeHost(services[0], { client: () => ({ health: async () => { throw Object.assign(new Error('HTTP 503'), { status: 503 }); } }) }), 'unknown',
+  assert.deepEqual(unreachableClaims('The tests need the check service, which I could not use.', services), []);
+  assert.deepEqual(unreachableClaims('connect ETIMEDOUT 192.0.2.7:8443', services), [], 'a host no service of this repository names');
+  assert.equal(await probeHost(services[0], { client: () => ({ health: async () => { throw Object.assign(new Error('HTTP 503'), { status: 503 }); } }) }), 'not-ok',
     'a host that answers, even with an error, is reachable');
 
   // The supervisor's own probe decides: a host that answers leaves the result an ordinary evidence-unavailable attempt.
@@ -43,7 +45,7 @@ test('a proven unreachable required test host waits without paid runs, and runs 
   await settle();
   assert.equal(up.ctl.hostProof({ id: 'c' }, op, down), null, 'the host answered: no proof');
 
-  const { ctl, tasks, dispatched, advance } = controller({ client: failing('ETIMEDOUT') });
+  const { ctl, tasks, dispatched, recheck, advance } = controller({ client: failing('ETIMEDOUT') });
   assert.equal(ctl.hostProof({ id: 'c' }, op, down), undefined);
   await settle();
   const proof = ctl.hostProof({ id: 'c' }, op, down);
@@ -74,6 +76,28 @@ test('a proven unreachable required test host waits without paid runs, and runs 
   ctl.recheckHostWaits({ id: 'c' });
   assert.equal(hostWaitOf(tasks.get('T1')), null, 'the host answers');
   assert.deepEqual(await dispatched(), ['T1'], 'one run becomes due');
+
+  // The owner's recheck, of the step or of the campaign, ends a wait: one run, and the count of such runs stays.
+  for (const payload of [{ task: 'T1' }, {}]) {
+    tasks.set('T1', task);
+    recheck(payload);
+    assert.deepEqual(await dispatched(), ['T1'], 'a recheck makes one run due');
+    assert.equal(tasks.get('T1').failures['host-unreachable'], 1, 'a recheck does not reset the bound on paid runs');
+  }
+
+  // A wait never holds the step, its campaign and its files for ever: after a day the host is asked once more, however old
+  // the last answer is, and a step whose host is still not ok stops for AW-017 to end, without a run.
+  tasks.set('T1', { ...task, failures: { ...task.failures, hostWait: { ...task.failures.hostWait, since: ctl.now() } } });
+  let asked = 0;
+  ctl.probeHost = async () => { asked++; return 'refused'; };
+  advance(HOST_WAIT_LIMIT_MS);
+  ctl.recheckHostWaits({ id: 'c' });
+  assert.equal(tasks.get('T1').blocked, undefined, 'not ended before the host was asked again');
+  await settle();
+  ctl.recheckHostWaits({ id: 'c' });
+  assert.equal(asked, 1);
+  assert.equal(tasks.get('T1').blocked?.class, 'stalled', 'the wait ended');
+  assert.deepEqual(await dispatched(), [], 'and bought no run');
 
   // A host that keeps going away cannot buy unbounded paid runs: the step stops at the no-progress limit.
   let again = { task_id: 'T1', state: 'pending', failures: {} };

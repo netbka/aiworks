@@ -103,11 +103,14 @@ export function sameFailedInput(key, previous) {
 // A verifier that could only read, and acceptance that needs an upload, a submit or a write to observe it.
 const READ_ONLY = /\bread[- ]only\b|\bonly (?:read|sent read-only)\b|\bforbids? (?:submitting|writing|uploads?)\b/i;
 const NEEDS_WRITE = /\b(?:upload\w*|submit\w*|file picker|file field|creates? files?|save\w* (?:each|every|the) files?|writ(?:e|ing) to)\b/i;
-// A worker that answered "not done" because the request itself does not fit (cause `request`).
-const CAUSE_REQUEST = /\bcause\W{0,3}request\b/i;
+// The implementer's own verdict "not done" with cause `request`, the two side by side: a verifier only ever judges a
+// result the implementer returned as `resolved`, so the words are the one sign, and "root cause: request ..." is none.
+const NOT_DONE_REQUEST = /\b(?:not[- ]done|ne-sdelano)\b\W{0,5}cause\W{0,3}request\b/i;
 // A host the step needs did not answer, or a check service ended without judging the code.
 const HOST_DOWN = /\b(?:ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|environment_failure)\b|\bhost (?:is )?unreachable\b/i;
 const verdictOf = (o) => (o.class === 'result' ? o.value?.verdict ?? null : null);
+// Evidence the worker or the verifier could not get. A rejection that mentions the same words describes the product.
+const lackedEvidence = (o) => o.class === 'evidence-unavailable' || o.class === 'result' && (o.value?.verdict ?? o.value?.result) === 'evidence-unavailable';
 
 const CATALOG = [
   { code: 'admission-budget', test: (o) => o.class === 'admission-blocked',
@@ -121,11 +124,13 @@ const CATALOG = [
   { code: 'self-broken-gate', test: (o) => o.class === 'result' && o.value?.verdict === 'rejected'
       && (o.value?.findings ?? []).some((f) => /full (?:local )?check is red|gate .*(?:red|fail)/i.test(`${f.id} ${f.description}`)),
     prevention: 'The change turned a green base gate red. Its snapshot must include the callers of every exported function it changes and the failing test, so a repair can see the break.' },
-  { code: 'host-unreachable', test: (o) => noProgress(o) && HOST_DOWN.test(`${o.detail ?? ''}\n${resultText(o.value)}`),
-    prevention: 'A host the step needs did not answer (a network error or environment_failure, not the code). AIWorks waits for a configured check service without paid runs; for any other host, make it reachable or correct its address in config.json before planning the step again.' },
-  { code: 'read-only-verifier', test: (o) => ['evidence-unavailable', 'rejected'].includes(verdictOf(o)) && READ_ONLY.test(resultText(o.value)) && NEEDS_WRITE.test(resultText(o.value)),
+  { code: 'host-unreachable', test: (o) => lackedEvidence(o) && HOST_DOWN.test(`${o.detail ?? ''}\n${resultText(o.value)}`),
+    prevention: 'A host the step needs did not answer (a network error or environment_failure, not the code). AIWorks waits up to 24 hours for a configured check service without paid runs. Make the host reachable, or correct its address in config.json and restart the supervisor, before planning the step again.',
+    // The worker's own words can hold the host's address, and the follow-up item can be published.
+    evidence: (o) => `the result names ${HOST_DOWN.exec(`${o.detail ?? ''}\n${resultText(o.value)}`)[0]}` },
+  { code: 'read-only-verifier', test: (o) => verdictOf(o) === 'evidence-unavailable' && READ_ONLY.test(resultText(o.value)) && NEEDS_WRITE.test(resultText(o.value)),
     prevention: 'The read-only verifier could not observe acceptance that needs an upload, a submit or a write. Make each criterion observable read-only, have the implementer record what the verifier can check (ids, counts, screenshots), or grant the verifier scoped test writes, before planning the step again.' },
-  { code: 'not-done-request-rejected', test: (o, a) => verdictOf(o) === 'rejected' && CAUSE_REQUEST.test(resultText(a.implemented?.outcome?.value)),
+  { code: 'not-done-request-rejected', test: (o, a) => verdictOf(o) === 'rejected' && NOT_DONE_REQUEST.test(resultText(a.implemented?.outcome?.value)),
     prevention: 'The worker answered "not done" because the request does not fit (cause request), and the verifier rejected it on side facts. A repair round cannot fix the request: route such an answer to the analyst instead of a repair round.' },
 ];
 
@@ -149,7 +154,7 @@ export function reviewStoppedStep(attempts) {
     // The implementer's result the verifier judged: the latest implement attempt before it.
     const implemented = attempts.slice(0, index).findLast((a) => a.kind === 'implement' && a.outcome?.class === 'result');
     const matched = CATALOG.filter((c) => c.test(o, { missing, implemented }));
-    for (const c of matched) cause(c.code, c.prevention, attempt.id, c.code === 'context-gap' ? `absent from the snapshot: ${missing.join(', ')}` : o.detail ?? o.value?.summary);
+    for (const c of matched) cause(c.code, c.prevention, attempt.id, c.code === 'context-gap' ? `absent from the snapshot: ${missing.join(', ')}` : c.evidence?.(o) ?? o.detail ?? o.value?.summary);
     const earlier = attempts.slice(0, index).find((a) => a.kind === attempt.kind && a.inputKey && a.inputKey === attempt.inputKey && deterministicNoProgress(a.outcome));
     if (earlier && deterministicNoProgress(o)) cause('same-input-repeat', 'An attempt repeated the complete input of an attempt that had already failed, so its result was predictable. Change the input (sources, executor or task) before trying again.', attempt.id, `same input as ${earlier.id}`);
     else if (!matched.length && noProgress(o)) unexplained.push(attempt.id);
