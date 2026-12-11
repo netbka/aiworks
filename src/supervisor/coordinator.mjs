@@ -9,7 +9,7 @@ import { existsSync, lstatSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Ajv from 'ajv';
-import { ALWAYS_DENIED, AUTH, CREDIT_LIMIT, ISOLATION_ARGS, ISOLATION_ENV, QUOTA, VERIFIER_DENIED, quotaRetryAt } from './adapters/claude.mjs';
+import { ALWAYS_DENIED, AUTH, CREDIT_LIMIT, ISOLATION_ARGS, ISOLATION_ENV, QUOTA, VERIFIER_DENIED, accountRefused, quotaRetryAt } from './adapters/claude.mjs';
 import { BUNDLE_STEPS_RULE, MARK_SECTIONS_RULE, UNBOUNDED_MODEL, classify as classifyExecutor, prepare as prepareExecutor } from './adapters/executors.mjs';
 import { DEVELOPMENT_RESOURCE_RULE } from './development-policy.mjs';
 import { assertManagedWorktree, exec as gitExec } from './adapters/git.mjs';
@@ -426,7 +426,7 @@ function buildCursorPrompt({ messages, repositories, revision, context, history 
   ].join('\n');
 }
 
-function classify({ run, stdoutText, stderrText, sessionId, check = validate, now = Date.now() }) {
+export function classify({ run, stdoutText, stderrText, sessionId, check = validate, now = Date.now() }) {
   let out = null;
   try { out = stdoutText.trim() ? JSON.parse(stdoutText) : null; } catch { out = null; }
   const receipt = providerTokens(out, 'claude-cli');
@@ -434,7 +434,8 @@ function classify({ run, stdoutText, stderrText, sessionId, check = validate, no
   if (run.timedOut) return { class: 'timeout', receipt };
   const errorText = `${out?.is_error ? String(out.result ?? '') : ''}\n${stderrText.slice(-4000)}`;
   if (!out || out.is_error || run.exitCode !== 0) {
-    const cls = out?.api_error_status === 401 || AUTH.test(errorText) ? 'auth'
+    // An account the provider refused before any work waits like a failed login, not two tries and out.
+    const cls = out?.api_error_status === 401 || AUTH.test(errorText) || accountRefused(out, errorText) ? 'auth'
       : out?.api_error_status === 429 || QUOTA.test(errorText) || CREDIT_LIMIT.test(errorText) ? 'quota' : 'error';
     // A usage limit keeps the reset time the provider stated, so the coordinator waits until then, not a fixed half hour.
     return { class: cls, receipt, ...(cls === 'quota' ? { retryAt: quotaRetryAt(errorText, now) } : {}) };

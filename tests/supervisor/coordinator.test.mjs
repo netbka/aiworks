@@ -174,6 +174,16 @@ test('a read that ends without an answer retries once with a fresh session, then
   assert.equal(env.comments().length, 0, 'nothing is posted without an answer');
 });
 
+test('an account the provider refused before any work waits like a failed login instead of failing the message', { skip: !SQLITE }, () => {
+  // auth retries every 30 minutes without limit; error fails the owner's message after two tries.
+  const refused = { type: 'result', subtype: 'success', is_error: true, api_error_status: 403, num_turns: 1, permission_denials: [],
+    usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    result: "API Error: This organization can't receive replies from Claude right now. An Admin of this organization can find the next step in the Anthropic Verification Portal: https://portal.example.invalid/verify" };
+  const cls = (out) => coordinator.classify({ run: { exitCode: 1 }, stdoutText: JSON.stringify(out), stderrText: '', sessionId: 's' }).class;
+  assert.equal(cls(refused), 'auth');
+  assert.equal(cls({ ...refused, num_turns: 6, usage: { input_tokens: 900, output_tokens: 40 } }), 'error', 'the same 403 after work ran is not an account refusal');
+});
+
 test('without coordinator configuration messages stay received and nothing is dispatched', { skip: skipWithoutSqlite }, async (t) => {
   const env = environment();
   const store = new Store(join(env.dataDir, 'supervisor.db'));
