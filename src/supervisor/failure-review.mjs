@@ -5,7 +5,10 @@
 // signature the change altered), and sameFailedInput refuses to pay for a run whose complete input equals one that already
 // ended without progress. When a step stops, reviewStoppedStep sorts its attempts against a catalog of predictable causes,
 // so the follow-up item says what to change before the step is planned again instead of "plan it again" (aiworks#57, #67).
+// Verifier outcomes count as well as the implementer's (aiworks#150): a verifier's evidence-unavailable or rejected verdict
+// is sorted too, and listed as unexplained when no cause covers it.
 import { createHash } from 'node:crypto';
+import { resultText } from './host-wait.mjs';
 
 const MAX_EXTRA = 24;
 const MAX_SYMBOLS = 8;
@@ -68,10 +71,13 @@ export function inputKey({ executor, model = null, prompt }) {
 const BROKER_PROTOCOL = /edit broker refused|before text must be|duplicate edit path/i;
 const BROKER_REFUSED = /edit broker refused|before text must be|duplicate edit path|no longer has active authority/i;
 
-/** An attempt that ended without a usable step forward: the worker lacked evidence, or the run ended in an error. */
+/**
+ * An attempt that ended without a usable step forward: the implementer or the verifier lacked evidence, the verifier
+ * rejected the head, or the run ended in an error.
+ */
 export function noProgress(outcome) {
   if (!outcome) return false;
-  if (outcome.class === 'result') return outcome.value?.result === 'evidence-unavailable';
+  if (outcome.class === 'result') return outcome.value?.result === 'evidence-unavailable' || ['evidence-unavailable', 'rejected'].includes(outcome.value?.verdict);
   return ['error', 'invalid-result', 'exit-without-result', 'evidence-unavailable'].includes(outcome.class);
 }
 
@@ -94,6 +100,15 @@ export function sameFailedInput(key, previous) {
   return previous.find((attempt) => attempt.inputKey === key && deterministicNoProgress(attempt.outcome)) ?? null;
 }
 
+// A verifier that could only read, and acceptance that needs an upload, a submit or a write to observe it.
+const READ_ONLY = /\bread[- ]only\b|\bonly (?:read|sent read-only)\b|\bforbids? (?:submitting|writing|uploads?)\b/i;
+const NEEDS_WRITE = /\b(?:upload\w*|submit\w*|file picker|file field|creates? files?|save\w* (?:each|every|the) files?|writ(?:e|ing) to)\b/i;
+// A worker that answered "not done" because the request itself does not fit (cause `request`).
+const CAUSE_REQUEST = /\bcause\W{0,3}request\b/i;
+// A host the step needs did not answer, or a check service ended without judging the code.
+const HOST_DOWN = /\b(?:ETIMEDOUT|EHOSTUNREACH|ENETUNREACH|ECONNREFUSED|environment_failure)\b|\bhost (?:is )?unreachable\b/i;
+const verdictOf = (o) => (o.class === 'result' ? o.value?.verdict ?? null : null);
+
 const CATALOG = [
   { code: 'admission-budget', test: (o) => o.class === 'admission-blocked',
     prevention: 'The packet did not fit the executor before it started. Choose an executor whose context fits, or split the task, before registering it again.' },
@@ -106,6 +121,12 @@ const CATALOG = [
   { code: 'self-broken-gate', test: (o) => o.class === 'result' && o.value?.verdict === 'rejected'
       && (o.value?.findings ?? []).some((f) => /full (?:local )?check is red|gate .*(?:red|fail)/i.test(`${f.id} ${f.description}`)),
     prevention: 'The change turned a green base gate red. Its snapshot must include the callers of every exported function it changes and the failing test, so a repair can see the break.' },
+  { code: 'host-unreachable', test: (o) => noProgress(o) && HOST_DOWN.test(`${o.detail ?? ''}\n${resultText(o.value)}`),
+    prevention: 'A host the step needs did not answer (a network error or environment_failure, not the code). AIWorks waits for a configured check service without paid runs; for any other host, make it reachable or correct its address in config.json before planning the step again.' },
+  { code: 'read-only-verifier', test: (o) => ['evidence-unavailable', 'rejected'].includes(verdictOf(o)) && READ_ONLY.test(resultText(o.value)) && NEEDS_WRITE.test(resultText(o.value)),
+    prevention: 'The read-only verifier could not observe acceptance that needs an upload, a submit or a write. Make each criterion observable read-only, have the implementer record what the verifier can check (ids, counts, screenshots), or grant the verifier scoped test writes, before planning the step again.' },
+  { code: 'not-done-request-rejected', test: (o, a) => verdictOf(o) === 'rejected' && CAUSE_REQUEST.test(resultText(a.implemented?.outcome?.value)),
+    prevention: 'The worker answered "not done" because the request does not fit (cause request), and the verifier rejected it on side facts. A repair round cannot fix the request: route such an answer to the analyst instead of a repair round.' },
 ];
 
 /**
@@ -125,7 +146,9 @@ export function reviewStoppedStep(attempts) {
     const o = attempt.outcome ?? {};
     const files = new Set((attempt.snapshot?.files ?? []).filter((f) => !f.missing).map((f) => f.path));
     const missing = attempt.snapshot ? namedTreePaths(`${o.value?.summary ?? ''} ${o.value?.tried ?? ''}`, attempt.snapshot.tree ?? []).filter((p) => !files.has(p)) : [];
-    const matched = CATALOG.filter((c) => c.test(o, { missing }));
+    // The implementer's result the verifier judged: the latest implement attempt before it.
+    const implemented = attempts.slice(0, index).findLast((a) => a.kind === 'implement' && a.outcome?.class === 'result');
+    const matched = CATALOG.filter((c) => c.test(o, { missing, implemented }));
     for (const c of matched) cause(c.code, c.prevention, attempt.id, c.code === 'context-gap' ? `absent from the snapshot: ${missing.join(', ')}` : o.detail ?? o.value?.summary);
     const earlier = attempts.slice(0, index).find((a) => a.kind === attempt.kind && a.inputKey && a.inputKey === attempt.inputKey && deterministicNoProgress(a.outcome));
     if (earlier && deterministicNoProgress(o)) cause('same-input-repeat', 'An attempt repeated the complete input of an attempt that had already failed, so its result was predictable. Change the input (sources, executor or task) before trying again.', attempt.id, `same input as ${earlier.id}`);
