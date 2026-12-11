@@ -15,6 +15,7 @@ import { comments, createItem, item } from '../../src/supervisor/work-list.mjs';
 import { workListView } from '../../src/dashboard/work-list.mjs';
 import { importIssues } from '../../src/supervisor/work-list-import.mjs';
 import { createDashboardServer } from '../../src/dashboard/server.mjs';
+import { skipWithoutOwnerCheck } from '../supervisor/helpers.mjs';
 
 const REPOSITORY = 'example-org/aiworks-sample';
 const GH = [process.execPath, fileURLToPath(new URL('../supervisor/fixtures/fake-gh-issues.mjs', import.meta.url))];
@@ -58,7 +59,7 @@ function rig(t) {
   return { serve, read, writes, remote: () => JSON.parse(readFileSync(join(ghState, 'issues.json'), 'utf8')) };
 }
 
-test('a worker, another origin, a missing token, an oversized or stale request changes no local work and closes nothing', async (t) => {
+test('a worker, another origin, a missing token, an oversized or stale request changes no local work and closes nothing', { skip: skipWithoutOwnerCheck }, async (t) => {
   const { serve, read, writes } = rig(t);
   const owner = await serve(OWNER, { available: true }), worker = await serve(WORKER, { available: true });
   const { version } = await owner.read(2);
@@ -91,7 +92,7 @@ test('a worker, another origin, a missing token, an oversized or stale request c
   assert.equal(read((store) => comments(store, 2).length), before[1] + 1);
 });
 
-test('a confirmation closes exactly the version-bound list it showed, once, and stays off unless switched on', async (t) => {
+test('a confirmation closes exactly the version-bound list it showed, once, and stays off unless switched on', { skip: skipWithoutOwnerCheck }, async (t) => {
   const { serve, writes, remote } = rig(t);
   const off = await serve(OWNER), owner = await serve(OWNER, { available: true });
   const shown = (await owner.state()).imported.candidates;
