@@ -137,6 +137,9 @@ export function repositorySettings(settings, repository) {
   return refresh === settings.refresh && batch === settings.batch ? settings : { ...settings, refresh, batch };
 }
 
+/** The journal kind of a verified head found already in its base, merged outside AIWorks (recordOutside). */
+export const MERGED_OUTSIDE = 'merged-outside';
+
 /** Journal entries of one kind for a campaign, as `<task>:<sha>` keys. */
 const journaled = (store, campaignId, kind) => new Set(store.all('SELECT detail FROM journal WHERE campaign_id = ? AND kind = ?', campaignId, kind)
   .map((row) => `${row.detail?.task}:${row.detail?.sha}`));
@@ -161,10 +164,11 @@ function candidates(controller, repositories) {
     const campaign = store.campaign(id), decl = campaign.declaration, repository = decl.target.repository;
     if (!repositories.has(String(repository).toLowerCase())) continue;
     const local = controller.selfHosted(repository);
-    const specs = specsOf(store, id, decl), merged = journaled(store, id, 'merged');
+    const specs = specsOf(store, id, decl), merged = journaled(store, id, 'merged'), outside = journaled(store, id, MERGED_OUTSIDE);
     for (const task of store.tasks(id)) {
       if (task.state !== 'done' || task.blocked || !SHA.test(task.verified_sha ?? '') || specs.get(task.task_id)?.deliverable !== 'commit') continue;
-      if (merged.has(`${task.task_id}:${task.verified_sha}`)) continue;
+      // Merged here, or found in the base without a merge requested here (inspect): nothing is left to merge.
+      if (merged.has(`${task.task_id}:${task.verified_sha}`) || outside.has(`${task.task_id}:${task.verified_sha}`)) continue;
       // The owner asked for changes to this head (OWNER_UI_V2 WP4): it is never merged while the request waits.
       if (pendingChanges(store, id, task.task_id, task.verified_sha)) continue;
       // A head whose full check failed, or that neither passed its check nor is a delivery with known defects (AW-017), never merges.
@@ -491,8 +495,13 @@ export function inspect(controller, item, settings, repoPath, baseSha) {
   if (settings.held.has(url.toLowerCase())) return not(wait(controller, item, 'held by the owner (merges.held)'));
   const requested = journaled(store, campaignId, 'merge-requested').has(`${task.task_id}:${sha}`);
   const inBase = gitA.isAncestor({ git, path: repoPath, ancestor: sha, descendant: baseSha });
-  // Already in the base and never requested here: merged by someone else; nothing to do or read.
-  if (inBase && !requested) return not();
+  // Already in the base and never requested here: merged by someone else; nothing to do or read. It is recorded once
+  // (#154), so the head leaves the merge pass instead of being checked on every pass for ever.
+  if (inBase && !requested) {
+    const ctx = lease(controller, campaignId);
+    if (ctx) controller.fenced(ctx, () => recordOutside(controller, item, baseSha));
+    return not();
+  }
 
   // A pull request GitHub reports missing cannot merge; reading it every pass spends the account's shared REST quota.
   const key = `${campaignId}:${task.task_id}:${sha}`;
@@ -742,6 +751,21 @@ export function mergeNow(controller, item, baseSha, repoPath = null, tree = null
     controller.log(`merge of ${campaignId}/${task.task_id} refused or unknown: ${error.message}`);
   }
   return true;
+}
+
+/**
+ * A verified head found in its fetched base, by exact ancestry, with no merge requested here: someone merged it outside
+ * AIWorks (#154). Journaled once as `merged-outside` (task, head, pull request, the base commit it was found in), so
+ * candidates() no longer lists it. It is not a `merged` entry: no merge commit of it is known, and nothing is read from
+ * GitHub for it. Rechecked inside the fence: a task moved on, or a merge requested meanwhile, records nothing.
+ */
+function recordOutside(controller, { campaignId, decl, task }, baseSha) {
+  const { store } = controller, key = `${task.task_id}:${task.verified_sha}`, fresh = store.task(campaignId, task.task_id);
+  if (fresh?.state !== 'done' || fresh.verified_sha !== task.verified_sha || !SHA.test(baseSha ?? '')) return;
+  if (journaled(store, campaignId, 'merge-requested').has(key) || journaled(store, campaignId, 'merged').has(key) || journaled(store, campaignId, MERGED_OUTSIDE).has(key)) return;
+  store.journal(campaignId, MERGED_OUTSIDE, { task: task.task_id, sha: task.verified_sha, url: task.pr_url, base: baseSha }, controller.now());
+  controller.mergeWaits.delete(`${campaignId}:${task.task_id}:${task.verified_sha}`);
+  controller.log(`${campaignId}/${task.task_id}: verified ${task.verified_sha} is already in ${decl.target.baseBranch} at ${baseSha}, merged outside AIWorks; the merge pass checks it no more`);
 }
 
 /** Journal the merge and tell the tracking issue. Inside fenced(). */
