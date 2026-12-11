@@ -189,7 +189,9 @@ const SUBJECT = 'subject';
 
 // A request sent again in a later batch is the same request (#152): "пакет 24, заявка 17" and "пакет 25, заявка 17"
 // differ only in the batch it was sent in. Only a batch number directly before a request number is dropped; a batch
-// named alone ("перенос пакета 24") is the work itself and stays.
+// named alone ("перенос пакета 24") is the work itself and stays. So a project that numbers requests inside batches must
+// never reuse a request number in another batch: nothing else in a declaration tells such requests apart for certain
+// (the request text itself is edited between resubmissions).
 const BATCHED_REQUEST = /(?:пакет|package|волна|wave)\s+\d+\s*,\s*(?=(?:заявка|request)\s+(?:wiki\s+)?(?:w-)?\d)/giu;
 const unbatched = (text) => text.replace(BATCHED_REQUEST, '');
 
@@ -248,8 +250,10 @@ const DONE_KINDS = ['published', 'merged', 'candidate-recorded'];
  * that step finished, before this item existed, so it is settled here. The twin must be done without known defects, have
  * the same subject, and have become done (its first `published`, `merged` or `candidate-recorded` entry) no earlier than
  * the registration of this campaign and of the campaign the item belongs to. A step done before a campaign was registered
- * is what that campaign was registered to do again, so it never settles it. Returns the twin { campaignId, taskId } that
- * closed the item, or null.
+ * is what that campaign was registered to do again, so it never settles it. A commit step is done once published, and
+ * AIWorks never merges a cancelled campaign's pull request, so a twin in a cancelled campaign (or one being cancelled)
+ * counts only when its verified head is recorded as merged. Returns the twin { campaignId, taskId } that closed the item,
+ * or null.
  */
 export function settleDoneTwin(store, { number, subject, campaignId, now }) {
   if (!subject || !present(store)) return null;
@@ -265,6 +269,8 @@ export function settleDoneTwin(store, { number, subject, campaignId, now }) {
   const doneSince = `FROM journal j WHERE j.campaign_id = t.campaign_id AND j.kind IN (${kinds}) AND json_extract(j.detail, '$.task') = t.task_id`;
   const rows = store.all(`SELECT t.campaign_id, t.task_id, t.verification, c.declaration FROM tasks t JOIN campaigns c ON c.id = t.campaign_id
     WHERE t.state = 'done' AND t.campaign_id NOT IN (?, ?)
+    AND (c.control NOT IN ('cancelled', 'cancel-requested') OR EXISTS (SELECT 1 FROM journal m WHERE m.campaign_id = t.campaign_id
+      AND m.kind IN ('merged', 'merged-outside') AND json_extract(m.detail, '$.task') = t.task_id AND json_extract(m.detail, '$.sha') = t.verified_sha))
     AND coalesce(json_extract(c.declaration, '$.target.repository'), json_extract(c.declaration, '$.target.projectId')) = ?
     AND EXISTS (SELECT 1 ${doneSince}) AND NOT EXISTS (SELECT 1 ${doneSince} AND j.at < ?)
     ORDER BY c.created_at, t.campaign_id, t.ord`, campaignId, found.campaign_id ?? campaignId, target, ...DONE_KINDS, ...DONE_KINDS, since);

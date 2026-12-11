@@ -103,6 +103,10 @@ test('a request resubmitted in another batch is one subject, and a twin settles 
   assert.equal(item(store, notDone.number).state, 'open');
   // A twin registered while it ran became done after it was registered.
   done('request-17-c', NOW + 40);
+  const control = (value) => store.patch('campaigns', { id: 'request-17-c' }, store.campaign('request-17-c').version, { control: value }, NOW + 45);
+  control('cancelled');
+  assert.equal(settleDoneTwin(store, { number: notDone.number, subject, campaignId: 'request-17-b', now: NOW + 50 }), null, 'a cancelled campaign never merges its published result');
+  control('finished');
   assert.deepEqual(settleDoneTwin(store, { number: notDone.number, subject, campaignId: 'request-17-b', now: NOW + 50 }), { campaignId: 'request-17-c', taskId: 'DEVELOP' });
   assert.equal(item(store, notDone.number).state, 'closed', 'the twin that finished while it ran settles it');
 });
