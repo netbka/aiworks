@@ -921,6 +921,9 @@ const MARKS = '_QZJqzj';
 // into one reading of each kind, so a level costs at most the line's length; past SUBSTITUTION_DEPTH levels the line is
 // denied (TOO_DEEP: fail closed), so the cost stays linear.
 const SUBSTITUTION_DEPTH = 8;
+// bash takes the backslash out before $, ` and \ in a backtick's text before it runs that text (`\$g push`,
+// `\`which git\` push`).
+const TICK_ESCAPE = /\\([$\x60\\])/g;
 const TOO_DEEP = '\0substitutions nested past the audit limit';
 /** heldLines of the one line `text`. */
 const heldReadings = (text) => heldLines([text], 0);
@@ -949,7 +952,8 @@ function* heldLines(texts, depth) {
   if (lines.some((line) => line.search(BLANK_VARIABLE) >= 0)) {
     yield lines.map((line) => caretsJoined(emptied(line.replace(BLANK_VARIABLE, ' ')))).join('\n');
   }
-  const inner = lines.flatMap((line) => bashRead(line).spans.map(([start, end]) => line.slice(start + (line[start] === '\x60' ? 1 : 2), end - 1)));
+  const inner = lines.flatMap((line) => bashRead(line).spans.map(([start, end]) => (line[start] === '\x60'
+    ? line.slice(start + 1, end - 1).replace(TICK_ESCAPE, '$1') : line.slice(start + 2, end - 1))));
   if (!inner.length) return;
   if (depth >= SUBSTITUTION_DEPTH) {
     yield TOO_DEEP;
