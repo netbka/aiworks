@@ -314,19 +314,12 @@ const BASH_BREAKS = ' \t\n;&|()<>';
  * $( and ${ quotes and brackets open again), as a backtick does outside them. The & or | of a redirection (2>&1, <&0,
  * &>file, >|file) ends no command. A here-document (<<) is not read: null. `spans`, when given, receives the [start, end)
  * of each outermost substitution ($(...), ${...} or backticks, also inside double quotes, and PowerShell's @(...)), which
- * may expand to nothing; `all`, when given, that of every substitution, those inside another included.
+ * may expand to nothing.
  */
-function bashEnds(text, spans = null, all = null) {
+function bashEnds(text, spans = null) {
   const ends = new Uint8Array(text.length);
-  // The open regions, innermost last: ( and { (groups and substitutions), " (double quotes), and the backtick; and where
-  // each starts if it is a substitution (-1: it is none).
+  // The open regions, innermost last: ( and { (groups and substitutions), " (double quotes), and the backtick.
   const open = [];
-  const starts = [];
-  const close = (at) => {
-    open.pop();
-    const start = starts.pop();
-    if (start >= 0) all?.push([start, at + 1]);
-  };
   // Whether the previous character belongs to a word, so that a # is not a comment.
   let word = false;
   // Where the outermost open substitution starts (-1: none), and how many regions lie outside it.
@@ -346,17 +339,15 @@ function bashEnds(text, spans = null, all = null) {
     const region = open.at(-1);
     if (region === '"' || region === '\x60') {
       if (c === region) {
-        close(i);
+        open.pop();
         word = true;
         leave(i);
       } else if (c === '\\') i = escaped(text, i);
       else if (region === '"' && c === '\x60') {
         enter(i);
         open.push(c);
-        starts.push(i);
       } else if (region === '"' && c === '$' && (text[i + 1] === '(' || text[i + 1] === '{')) {
         enter(i);
-        starts.push(i);
         open.push(text[++i]);
         word = text[i] === '{';
       }
@@ -381,14 +372,12 @@ function bashEnds(text, spans = null, all = null) {
       i = end < 0 ? text.length : end;
       word = true;
     } else if (c === '"' || c === '\x60' || c === '(' || c === '{') {
-      const start = c === '\x60' ? i : c !== '"' && (text[i - 1] === '$' || text[i - 1] === '@') ? i - 1 : -1;
-      if (start >= 0) enter(start);
+      if (c === '\x60') enter(i);
+      else if (c !== '"' && (text[i - 1] === '$' || text[i - 1] === '@')) enter(i - 1);
       open.push(c);
-      starts.push(start);
       word = c !== '(';
     } else if (c === ')' || c === '}') {
-      if (open.at(-1) !== (c === ')' ? '(' : '{')) return null;
-      close(i);
+      if (open.pop() !== (c === ')' ? '(' : '{')) return null;
       word = c === '}';
       leave(i);
     } else if (c === '<' && text[i + 1] === '<') {
@@ -419,11 +408,10 @@ function kept(read) {
     return result;
   };
 }
-/** bashEnds of `text` and its substitutions' spans, outermost and all, which the caller must not change. */
+/** bashEnds of `text` and its substitutions' spans, which the caller must not change. */
 const bashRead = kept((text) => {
   const spans = [];
-  const all = [];
-  return { ends: bashEnds(text, spans, all), spans, all };
+  return { ends: bashEnds(text, spans), spans };
 });
 
 // PowerShell takes the typographic quotes as quotes, and a # starts a comment at the start of a token: after one of
@@ -884,12 +872,11 @@ function commandAt(text, starts, start) {
 }
 /**
  * The held names of `text`: [start, end, whether a command name stands there], by their start (see HELD). Names glued
- * together are one ($g$(true) push, $x${ZZZ} release delete). A name inside a substitution is one too ($($g push), and a
- * substitution inside another: $( $(which git) push )), read where the substitution itself is not, or where it stands
- * where a command name stands (heldReadings).
+ * together are one ($g$(true) push, $x${ZZZ} release delete). A name inside a substitution is one too ($($g push)), read
+ * where the substitution itself is not; heldReadings also reads the substitution's text as a line of its own.
  */
 function heldNames(text) {
-  const found = [...bashRead(text).all.map(([start, end]) => [start, end]),
+  const found = [...bashRead(text).spans.map(([start, end]) => [start, end]),
     ...Array.from(text.matchAll(HELD), (match) => [match.index, match.index + match[0].length])];
   if (!found.length) return found;
   found.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
@@ -926,38 +913,49 @@ function heldAs(text, names, name) {
 // then each command takes its place. Where the text holds every mark, or bash's $'...' may decode a name's first letter
 // (\n), each command is read on its own.
 const MARKS = '_QZJqzj';
-/** `text` with its held names `names` read as each command of HELD_NAMES where a command name stands (see heldAs). */
-function* heldCommands(text, names) {
-  const mark = [...MARKS].find((character) => !text.includes(character));
-  const marked = mark === undefined ? null : named(heldAs(text, names, mark));
-  const commands = marked === null || marked.includes("$'") ? null : joinedRuns(marked).replace(CARETS, '');
-  for (const name of HELD_NAMES) {
-    if (name === ' ') continue;
-    const reading = commands === null ? caretsJoined(heldAs(text, names, name)) : commands.replaceAll(mark, name);
-    yield name === 'gh' ? reading.replace(GH_READ_ONLY, '$1x$2') : reading;
-  }
-}
+// A substitution's text ($(...), ${...}, backticks, @(...)) is a command line of its own, which bash runs where the
+// substitution stands: the texts of a line's outermost substitutions are read in the same way as the line, and so on
+// inward, so a held name counts where it stands in a substitution that is itself read as a command name ($( $( $g ) push ),
+// $( $g$(true) push ), `$(which git) push`). Each text is read on its own (a stray quote or bracket in one, which a
+// backtick's text may hold, does not change how another is read), and the readings of one level are joined by line feeds
+// into one reading of each kind, so a level costs at most the line's length; past SUBSTITUTION_DEPTH levels the line is
+// denied (TOO_DEEP: fail closed), so the cost stays linear.
+const SUBSTITUTION_DEPTH = 8;
+const TOO_DEEP = '\0substitutions nested past the audit limit';
+/** heldLines of the one line `text`. */
+const heldReadings = (text) => heldLines([text], 0);
 /**
- * `text` (cmd named through ComSpec as cmd) with its held names read as each of HELD_NAMES, and its blank variables.
- * Where no command name stands at a held name, its commands read as the line itself (read before).
+ * `texts` (cmd named through ComSpec as cmd), each with its held names read as each of HELD_NAMES, and its blank
+ * variables, joined by line feeds. Where no command name stands at a held name, its commands read as the line itself
+ * (read before). Then the texts of their substitutions, read in the same way (`depth` levels in).
  */
-function* heldReadings(text) {
-  const cmdNamed = text.replace(COMSPEC, 'cmd');
-  const names = heldNames(cmdNamed);
-  if (names.some(([, , command]) => command)) {
-    yield* heldCommands(cmdNamed, names);
-    // A name that holds names and stands where a command name stands ($( $g push ), `$g push`) is also left as written, so
-    // the names inside it are read where they stand (heldNames lists them after it, each where it starts).
-    let inner = false;
-    const opened = names.map((name, index) => {
-      if (!name[2] || index + 1 >= names.length || names[index + 1][0] >= name[1]) return name;
-      inner = true;
-      return [name[0], name[1], false];
-    });
-    if (inner && opened.some(([, , command]) => command)) yield* heldCommands(cmdNamed, opened);
+function* heldLines(texts, depth) {
+  const lines = texts.map((text) => text.replace(COMSPEC, 'cmd'));
+  const names = lines.map((line) => heldNames(line));
+  if (names.some((held) => held.some(([, , command]) => command))) {
+    const all = lines.join('\n');
+    const mark = [...MARKS].find((character) => !all.includes(character));
+    const marked = mark === undefined ? null : lines.map((line, index) => named(heldAs(line, names[index], mark)));
+    const commands = marked === null || marked.some((line) => line.includes("$'")) ? null
+      : marked.map((line) => joinedRuns(line).replace(CARETS, '')).join('\n');
+    for (const name of HELD_NAMES) {
+      if (name === ' ') continue;
+      const reading = commands === null ? lines.map((line, index) => caretsJoined(heldAs(line, names[index], name))).join('\n')
+        : commands.replaceAll(mark, name);
+      yield name === 'gh' ? reading.replace(GH_READ_ONLY, '$1x$2') : reading;
+    }
   }
-  if (names.length) yield caretsJoined(heldAs(cmdNamed, names, ' '));
-  if (cmdNamed.search(BLANK_VARIABLE) >= 0) yield caretsJoined(emptied(cmdNamed.replace(BLANK_VARIABLE, ' ')));
+  if (names.some((held) => held.length)) yield lines.map((line, index) => caretsJoined(heldAs(line, names[index], ' '))).join('\n');
+  if (lines.some((line) => line.search(BLANK_VARIABLE) >= 0)) {
+    yield lines.map((line) => caretsJoined(emptied(line.replace(BLANK_VARIABLE, ' ')))).join('\n');
+  }
+  const inner = lines.flatMap((line) => bashRead(line).spans.map(([start, end]) => line.slice(start + (line[start] === '\x60' ? 1 : 2), end - 1)));
+  if (!inner.length) return;
+  if (depth >= SUBSTITUTION_DEPTH) {
+    yield TOO_DEEP;
+    return;
+  }
+  yield* heldLines(inner, depth + 1);
 }
 // A script read as commands (scriptOf): its text with quotes, backslashes, backticks, brackets, commas, + and $ read as
 // blanks, and so the key of an object or dictionary entry whose value is a string, list or object, so a denied command
@@ -1189,6 +1187,7 @@ function audited(lines) {
   for (const reading of lines) {
     if (seen.has(reading)) continue;
     seen.add(reading);
+    if (reading === TOO_DEEP) return { denied: TOO_DEEP.slice(1), wrapped };
     const result = deniedText(reading, wrapped);
     if (result.denied) return result;
     wrapped = result.wrapped;

@@ -659,7 +659,8 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       // timeout's duration after an option's value), a condition, xargs' options, assignments or a glued cmd switch;
       // gh's run and release with a verb that writes, also after options; a bracket's member; a blank variable beside one
       // that comes to nothing; names glued together; such a position inside a wrapper's quoted command; inside a
-      // substitution that stands where a command name stands, also one inside another.
+      // substitution, also one inside another or inside backticks, read as a line of its own; substitutions nested past
+      // what the audit reads.
       'sudo -u root $g push origin x', 'env -i PATH=/usr/bin $g push origin x', 'timeout 60 $g push origin x', 'if $g push origin x; then :; fi', 'echo x | xargs -0 -n 1 $g push origin x', 'X=1 Y=2 $g push origin x',
       'env -i A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8 I=9 J=10 K=11 $g push origin x', 'sudo -a -b -c -d -e -f -g -h -i -j -k -l $g push origin x',
       'timeout -k 5 60 $g push origin x', 'timeout -s KILL 60 $g push origin x', '$x run --repo a/b rerun 1', '$x release --repo a/b delete v1',
@@ -668,6 +669,9 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       'eval $g push origin x', 'watch -n 5 $g push origin x', 'wsl -d x -- $g push origin x',
       ...['$( $g push origin x )', '`$g push origin x`', '$( $(which git) push origin x )'].flatMap((part) => [part, `x; ${part}`,
         `sudo -u root ${part}`, `timeout 5 ${part}`, `timeout -s KILL 5 ${part}`, `env -i A=1 B=2 C=3 D=4 E=5 F=6 G=7 H=8 I=9 J=10 K=11 ${part}`]),
+      '$( $( $g ) push origin x )', '$( $( $(which git) ) push origin x )', '$( ${g-$(which git)} push origin x )', '$( $g$(true) push origin x )',
+      '$( $g${ZZZ} push origin x )', '$( $x${ZZZ} release delete v1 )', '$( $(which git)$(true) push origin x )', '`$(which git) push origin x`',
+      '`${g} push origin x`', '`)`; $( $( $g ) push origin x )', `${'$( '.repeat(9)}x${' )'.repeat(9)}`,
       // An interpreter's script that runs a command, after its options, or one that the text before it feeds.
       `python -X utf8 -c "import os; os.system('git push origin x')"`, `cat x | node -e "require('child_process').execSync('git push origin x')"`,
       `echo 'git push origin x' | node -e "require('child_process').execSync(require('fs').readFileSync(0, 'utf8'))"`,
