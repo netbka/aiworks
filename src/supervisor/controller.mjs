@@ -2446,8 +2446,9 @@ export class Controller {
     // One network fetch per checkout and base for all campaign steps of a pass: each campaign fetching for itself made one
     // pass take minutes (2026-10-31). Admission shares one too, opened after the merge pass so it sees every merge of the
     // pass: each candidate needing merged dependencies fetched for itself (aiworks#39, 2026-11-01). The merge pass, which
-    // moves the base, and the passes between it and admission fetch afresh, as does a caller passing `fresh` (the release
-    // job's grant read, which runs beside the pass). A failed fetch is not kept.
+    // moves the base, fetches afresh; the passes between it and admission share one stretch opened after it (2026-12-11), and
+    // a caller passing `fresh` (the release job's grant read, which runs beside the pass) fetches afresh. A failed fetch is
+    // not kept.
     const key = JSON.stringify([repoPath, base]);
     const stretch = this.baseFetches;
     const kept = fresh ? null : stretch?.get(key);
