@@ -34,13 +34,20 @@ const WORDS = 80;
 const FOREIGN = /%[^%\s:]+(?::[^%\n]*)?%|![^!\s:]+(?::[^!\n]*)?!|%%?(?:~[a-z$:]*)?[a-z0-9*](?![\w%])|@(?:file|fname|ext|path|relpath)\b|\{\}/iy;
 const PLAIN = /[\w.\/:,+-]+/y;
 const VARIABLE = /\$(?:[A-Za-z_]\w*(?::[A-Za-z_]\w*)?|[0-9@*_-])/y;
-const BLANK_VARIABLE = /\$(?:IFS\b|\{IFS(?::\d+(?::\d+)?|%%?\?*)?\})/y;
+// A blank, unless the line names IFS itself (IFS=, unset IFS) and may empty it.
+const BLANK_VARIABLE = /\$(?:IFS\b|\{IFS\})/y;
+const IFS_NAMED = /(?<![${\w])IFS\b/;
 // $?, $#, $$, $! and ${#x} are numbers, which name nothing.
 const NUMBER = /\$(?:[?#$!]|\{#\w*(?:\[[@*]\])?\})/y;
 const BRACES = /\{(?:[^\s{}]|\{[^\s{}]*\})*?(?:,|\.\.)/y;
-const BRACKET_GLOB = /\[(?:"[^"$\x60\\]*"|'[^']*'|[^\]\s;&|<>(){}\x60"'])*\]/y;
+// A brace list of plain words ({git,}), which is read as one part.
+const PLAIN_BRACES = /\{(?=[^\s{}"'$\x60\\]*?(?:,|\.\.))[^\s{}"'$\x60\\]*\}/y;
+// [...], which a ] right after its [ or [! and one in a class ([:alpha:], [=a=], [.a.]) do not end. A longer one counts as any text.
+const BRACKET_GLOB = /\[[!^]?\]?(?:\[:\w*:\]|\[=[^\]\s]=\]|\[\.[^\]\s]\.\]|\\\S|"[^"$\x60\\]*"|'[^']*'|[^\]\\\s;&|<>(){}\x60"']){0,64}\]/y;
 const ASSIGNED = /^[A-Za-z_]\w*(?:\[.*)?\+?$/s;
 const PLAIN_QUOTES = /\$\{!?(?:\w+|[@*#?$!-]):?[-=?+]/y;
+// A variable at the end of a piece of a word, with the quote after it.
+const LAST_VARIABLE = /(?<!\\)(?:\\\\)*\$([A-Za-z_]\w*)"?$/;
 // PowerShell's "`n" as a whole word ($lines -join "`n"), which is no backtick of bash's.
 const LINE_FEEDS = /"(?:\x60[nrt0])+"(?=[\s;,)}]|$)/y;
 const MEMBERS = /(?:\.[A-Za-z_]\w*)+/y;
@@ -49,10 +56,9 @@ const MEMBERS = /(?:\.[A-Za-z_]\w*)+/y;
 // reads them), each with its options that take no value; after any other one the next word may be its value or the
 // command, and is read as both.
 const STARTERS = new Set(['do', 'then', 'else', 'elif', 'if', 'while', 'until', '!', 'coproc', 'call', '.']);
-const SCRIPT_OPTIONS = '-[a-bd-z]+';
 const RUNNERS = new Map(Object.entries({ sudo: '-[AbEHiKknSs]', doas: '-[ns]', nohup: '', time: '-p', env: '-[0iv]', command: '-p', builtin: '',
   exec: '-[cl]', eval: '', watch: '-[bcdegtx]', wsl: '', nice: '', ionice: '-t', stdbuf: '', setsid: '-[cfw]', timeout: '-v', start: '',
-  xargs: '-[0oprtx]', bash: SCRIPT_OPTIONS, sh: SCRIPT_OPTIONS, dash: SCRIPT_OPTIONS, zsh: SCRIPT_OPTIONS, ksh: SCRIPT_OPTIONS })
+  xargs: '-[0oprtx]' })
   .map(([name, options]) => [name, new RegExp(`^(?:--|--[a-z-]+=.*|-[A-Za-z]?\\d+[a-z]?${options && `|${options}`})$`, 's')]));
 const RUNNER_NAMES = ['', ...RUNNERS.keys()];
 const FIND_RUNS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
@@ -61,6 +67,11 @@ const FIND_RUNS = new Set(['-exec', '-execdir', '-ok', '-okdir']);
 // (QUIET); and others as the command's own program, some only with an option for it. So does a held command with an option
 // ending in c ($sh -c '...').
 const SHELL = /^(?:powershell|pwsh|bash|sh|zsh|dash|ksh|wsl|cmd)$/i;
+// The shells whose first word is a command only after an option with a c, and a script's path otherwise (bash "$f" "$a").
+const SCRIPT_SHELL = /^(?:bash|sh|zsh|dash|ksh)$/i;
+const COMMAND_OPTION = /^-[a-z]*c[a-z]*$/i;
+// Their options that take a value.
+const SHELL_VALUES = /^(?:[-+][a-z]*o|--rcfile|--init-file)$/i;
 const SHELL_WORD = /^(?:eval|source|\.)$/;
 const STRING_RUNNER = /^(?:eval|watch|su|runas|tmux|parallel|schtasks|wmic|forfiles|trap|iex|invoke-\w+|start-(?:process|job)|new-scheduledtaskaction)$/i;
 const STRING_OPTION = /^(?:script|env|npx|npm)$/i;
@@ -295,7 +306,7 @@ function scan(text, depth, state, double = false) {
     if (open) i++;
   };
   /**
-   * The word at `i`, or null where an operator or a blank stands there: { parts, quoted, assigned, raw, passed }, `raw` its
+   * The word at `i`, or null where an operator or a blank stands there: { parts, quoted, assigned, listed, raw, passed }, `raw` its
    * text as written and `passed` that text after quote removal, with its expansions as written.
    */
   const readWord = () => {
@@ -305,6 +316,10 @@ function scan(text, depth, state, double = false) {
     let assigned = false;
     let read = true;
     let passed = '';
+    // The variable that the text so far ends in: what is glued to it after a quote is no part of its name ("$b"p).
+    let last = '';
+    // Whether a brace list holds more than plain words ({"$g",}).
+    let listed = false;
     while (i < n && read) {
       const c = text[i];
       const at = i;
@@ -339,7 +354,7 @@ function scan(text, depth, state, double = false) {
         given = ansi();
         parts.push(given);
         quoted = true;
-      } else if (c === '$' && !assigned && sticky(BLANK_VARIABLE) >= 0) {
+      } else if (c === '$' && !assigned && !state.blank && sticky(BLANK_VARIABLE) >= 0) {
         // $IFS is a blank: it ends the word.
         if (i === start) i = sticky(BLANK_VARIABLE);
         read = false;
@@ -366,11 +381,13 @@ function scan(text, depth, state, double = false) {
         parts.push(SPLIT);
       } else if (c === '{' && sticky(BRACES) >= 0) {
         parts.push(SPLIT);
-        i++;
+        const list = sticky(PLAIN_BRACES);
+        listed ||= list < 0;
+        i = Math.max(list, i + 1);
       } else if (c === '*' || c === '?') {
         parts.push(c === '?' ? ONE : WHOLE);
         i++;
-      } else if (c === '[' && i < lastBracket && (i > start || !/[\s[]/.test(text[i + 1]))) {
+      } else if (c === '[' && i < lastBracket && (i > start || !/^(?:\s|\[(?![:=.]))/.test(text.slice(i + 1, i + 3)))) {
         const end = sticky(BRACKET_GLOB);
         parts.push(end >= 0 ? ONE : SPLIT);
         i = end >= 0 ? end : i + 1;
@@ -379,17 +396,22 @@ function scan(text, depth, state, double = false) {
         parts.push(c);
         i++;
       }
-      passed += given ?? text.slice(at, i);
+      const piece = given ?? text.slice(at, i);
+      if (last) passed += /^\w/.test(piece) ? `\${${last}}` : `$${last}`;
+      last = c === '"' || c === '$' ? LAST_VARIABLE.exec(text.slice(at, i))?.[1] ?? '' : '';
+      if (!piece.endsWith(`$${last}`)) last = '';
+      passed += last ? piece.slice(0, -last.length - 1) : piece;
     }
+    if (last) passed += `$${last}`;
     if (i === start) return null;
     if (quoted && /[$\x60%!]/.test(passed)) state.strings.push([assigned ? passed.slice(passed.indexOf('=') + 1) : passed, depth]);
     i = Math.min(i, n);
-    return { parts: merged(parts), quoted, assigned, raw: text.slice(start, i), passed };
+    return { parts: merged(parts), quoted, assigned, listed, raw: text.slice(start, i), passed };
   };
   /** The words of an array assignment, x=(a b), which run nothing but their substitutions. */
   const list = () => {
     i++;
-    while (i < n && text[i] !== ')') if (!readWord()) i++;
+    for (blanks(true); i < n && text[i] !== ')'; blanks(true)) if (!readWord()) i++;
     i++;
   };
   /** A case pattern, up to the ) that ends it; none where the case ends (esac). */
@@ -477,7 +499,9 @@ function scan(text, depth, state, double = false) {
     let words = [];
     // How many of them are keywords and assignments with nothing before them.
     let keywords = 0;
+    // Whether a here-string or <(...) feeds the command, and whether a here-document does instead of a pipe.
     let fed = false;
+    let own = false;
     const end = (next = '') => {
       // After a closed group only a keyword goes on with a command (PowerShell: Foo ($x) $y).
       if (words.length && (opener !== ')' || starter(words[0]))) {
@@ -485,8 +509,10 @@ function scan(text, depth, state, double = false) {
         evaluate(words, opener === ';' && groups.length ? '(' : opener, state);
         const held = state.held.length > before;
         pipe.push({ words, held });
-        if (takesCommands(words, fed || pipe.length > 1)) state.fed = true;
-        fed = false;
+        const takes = takesCommands(words, fed);
+        state.fed ||= takes === true;
+        state.reads ||= takes === 'stdin' && !own;
+        fed = own = false;
         if (/^(?:echo|printf)$/i.test(toolOf(words[0]))) state.strings.push([words.slice(1).map((word) => word.passed).join(' '), depth]);
         const runs = stringRunners(words);
         if (runs.length || (held && words.some((word) => /^-[a-z]*c$/i.test(word.raw)))) {
@@ -527,6 +553,7 @@ function scan(text, depth, state, double = false) {
         i += both ? 2 : 1;
       } else if (c === '|') {
         end('|');
+        state.piped ||= text[i + 1] !== '|';
         i += text[i + 1] === '|' || text[i + 1] === '&' ? 2 : 1;
       } else if (c === '(') {
         if (words.length && text[i + 1] === ')') {
@@ -569,7 +596,10 @@ function scan(text, depth, state, double = false) {
         end('{');
         i++;
       } else if (((c === '<' || c === '>') && text[i + 1] !== '(') || c === '&') {
-        fed ||= text.startsWith('<<<', i);
+        own ||= /^<<[^<]/.test(text.slice(i, i + 3)) && !/\d/.test(text[i - 1]);
+        fed ||= sticky(/<<<|<[ \t]*<\(/y) >= 0;
+        // After a group or a loop it feeds each command in there, as a pipe does.
+        if ((own || fed) && (!words.length || /^(?:done|fi)$/.test(words[0].raw))) state.piped = true;
         redirect(pipe);
       } else {
         const word = readWord();
@@ -596,10 +626,12 @@ function scan(text, depth, state, double = false) {
         } else if (first && word.raw === '[[') {
           end();
           for (let item = null; i < n && item?.raw !== ']]'; ) {
+            blanks(true);
             item = readWord();
             if (!item) i++;
           }
-        } else if (first && word.raw === 'function') {
+        } else if (first && (word.raw === 'function' || word.raw === 'for' || word.raw === 'select')) {
+          // A name follows, and then a command or a word that starts one (for i do).
           end();
           blanks();
           readWord();
@@ -626,6 +658,7 @@ function scan(text, depth, state, double = false) {
 
 /** Whether `word` as a command's name may be one the rules know. `called`: PowerShell's & runs it (& $g.Source push). */
 function mayName(word, called = false) {
+  if (word.listed) return true;
   const base = lower(baseOf(word));
   // PowerShell's types ([string] $x) are no names.
   if (!base.some((part) => part > ONE) && !(base.includes(ONE) && base.some((part) => typeof part === 'string'))) return false;
@@ -676,16 +709,28 @@ function stringRunners(words) {
 }
 /**
  * Whether a shell among `words` may be given any string of the line as its commands (echo '...' | bash, x='...'; eval
- * "$x"): it reads them from a pipe (`piped`) or <(...), or a word that cannot be read holds them. A plain command's output
- * (eval "$(ssh-agent -s)") holds none of the line's.
+ * "$x"): true where a here-string (`fed`), <(...) or a word that cannot be read holds them, 'stdin' where it reads them from
+ * its input, which a pipe anywhere in the line may feed. A plain command's output (eval "$(ssh-agent -s)") holds none of
+ * the line's.
  */
-function takesCommands(words, piped) {
-  const shell = shellAt(words);
-  if (shell < 0) return false;
-  const given = words.slice(shell + 1).find((word) => !word.raw.startsWith('-'));
-  if (!given || /^(?:<\(|\/dev\/)/.test(given.raw)) return piped || given !== undefined;
-  if (given.parts.every((part) => typeof part !== 'string')) return !/^"?\$\((?!\s*(?:cat|echo|printf)\b)[\w ./=-]+\)"?$/.test(given.raw);
-  return piped && words.slice(shell + 1, words.indexOf(given)).some((word) => /^-[a-z]*s/.test(word.raw));
+function takesCommands(words, fed) {
+  let takes = false;
+  for (let at = shellAt(words); at >= 0 && at < words.length; at++) {
+    // command -v names a shell and runs none.
+    if ((!SHELL.test(toolOf(words[at])) && !SHELL_WORD.test(words[at].raw)) || /^-p?[vV]$/.test(words[at - 1]?.raw)) continue;
+    let next = at + 1;
+    while (/^[-+]/.test(words[next]?.raw)) next += SHELL_VALUES.test(words[next].raw) ? 2 : 1;
+    const options = words.slice(at + 1, next);
+    const given = words[next];
+    if (options.some((word) => /^--(?:version|help)$/.test(word.raw))) continue;
+    if (given && /^(?:<\(|\/dev\/)/.test(given.raw)) return true;
+    if (!given || options.some((word) => /^-[a-z]*s/.test(word.raw))) takes = 'stdin';
+    else if (given.parts.every((part) => typeof part !== 'string') && !/^"?\$\((?!\s*(?:cat|echo|printf)\b)[\w ./=-]+\)"?$/.test(given.raw)
+      && (!SCRIPT_SHELL.test(toolOf(words[at])) || options.some((word) => COMMAND_OPTION.test(word.raw)))) return true;
+    // A script's arguments name no shell.
+    if (SCRIPT_SHELL.test(toolOf(words[at]))) break;
+  }
+  return takes === 'stdin' && fed ? true : takes;
 }
 /** Gives `state` the words after each held name of the command `words`, after the runners and options before it. */
 function evaluate(words, opener, state) {
@@ -757,6 +802,9 @@ function evaluate(words, opener, state) {
       visit(at + 1, name === 'timeout' ? OPTIONS | DURATION : OPTIONS, name);
       // cmd's start takes a quoted title first.
       if (name === 'start' && words[at + 1]?.quoted) visit(at + 2, OPTIONS, name);
+    } else if (SCRIPT_SHELL.test(name)) {
+      const option = words.findIndex((item, index) => index > at && COMMAND_OPTION.test(item.raw));
+      if (option >= 0) visit(option + 1, OPTIONS, 'eval');
     } else if (name === 'cmd' && !switched) {
       switched = true;
       for (let index = at + 1; index < words.length; index++) {
@@ -777,11 +825,12 @@ function evaluate(words, opener, state) {
 export function heldCommands(text) {
   if (!HOLDS.test(text)) return [];
   // `strings`: the quoted words and the words of each echo or printf, each with its depth, read as commands where `fed`
-  // finds a shell that may be given them. `scanned`: the texts inside the line read so far, each read once.
-  const state = { held: [], deep: false, fed: false, strings: [], scanned: new Set() };
+  // finds a shell that may be given them, or `reads` one that reads its input and `piped` a pipe. `blank`: whether $IFS may
+  // be empty. `scanned`: the texts inside the line read so far, each read once.
+  const state = { held: [], deep: false, fed: false, piped: false, reads: false, blank: IFS_NAMED.test(text), strings: [], scanned: new Set() };
   scan(text, 0, state);
   const seen = new Set();
-  for (let index = 0; state.fed && !state.deep && index < state.strings.length; index++) {
+  for (let index = 0; (state.fed || (state.piped && state.reads)) && !state.deep && index < state.strings.length; index++) {
     const [string, depth] = state.strings[index];
     if (seen.has(string)) continue;
     seen.add(string);
@@ -835,6 +884,10 @@ export function heldWords([first, words], { name, values, denied }) {
         key = (text === null && (may(denied['']) ?? may(Object.keys(denied).filter(Boolean)))) || plain.toLowerCase();
         line.push(key);
         if (!denied[key]) break;
+        // Its second word may start inside it (pr$x'create').
+        const second = startsIn(word, []).next().value;
+        const verb = text === null && second && denied[key].find((candidate) => matches(firstWord(second[0]), candidate.toLowerCase()));
+        if (verb) lines.push(`${name} ${key} ${verb}`);
       } else {
         line.push((text === null && (key === 'config' ? alias && 'alias.x' : may(denied[key]))) || plain);
         if (key !== 'config') break;

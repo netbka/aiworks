@@ -165,7 +165,7 @@ const CMD_WORD = String.raw`(?:"[^"]*"|'[^']*'|[^\s,;=&|"'])+`;
 // quote in one of its first 13 words (split at whitespace only), which it may run as a command, as in powershell "git
 // push" or, from bash, powershell \; \;"git push" (an unquoted command is read as any command name is); a PowerShell
 // evaluator or launcher; forfiles, which runs its /c command itself (forfiles /c "git push"); another command that runs a
-// command string it is given (eval, watch, su, runas, script, env -S, npx -c, npm exec -c, tmux, parallel, schtasks, wmic,
+// command string it is given (eval, trap, watch, su, runas, script, env -S, npx -c, npm exec -c, tmux, parallel, schtasks, wmic,
 // PowerShell's WMI and CIM methods, [scriptblock]::Create, InvokeScript and Process.Start). A wrapper may be named by its
 // path. cmd or a shell is also a wrapper where SWITCHED finds its switch.
 const WRAPPER_AT = String.raw`(?:^|[\s;&|("'\\/])`;
@@ -173,7 +173,7 @@ const POWERSHELL = String.raw`(?:powershell|pwsh)(?:\.exe)?["']?`;
 const FORFILES_NAME = String.raw`forfiles(?:\.exe)?["']?`;
 const QUOTE_IN_WORD = String.raw`[^\s"']*["']`;
 // A runner's name follows no quote, so a quoted pattern (rg -e "eval ") names none.
-const RUNNERS = String.raw`(?:^|[\s;&|(\\/])(?:(?:eval|watch|su|runas|tmux|parallel|schtasks|wmic|invoke-wmimethod|invoke-cimmethod|new-scheduledtaskaction)(?:\.exe)?\s`
+const RUNNERS = String.raw`(?:^|[\s;&|(\\/])(?:(?:eval|trap|watch|su|runas|tmux|parallel|schtasks|wmic|invoke-wmimethod|invoke-cimmethod|new-scheduledtaskaction)(?:\.exe)?\s`
   + String.raw`|(?:script|env)\s+["']?-|(?:npx|npm\s+(?:exec|x))\s+(?:${WORD}\s+){0,8}?["']?(?:-c|--call)(?=[\s="']))`;
 const POWERSHELL_RUNNER = String.raw`\[scriptblock\]::create\(|\.invokescript\(|\]::start\(`;
 const WRAPPER = new RegExp(String.raw`${WRAPPER_AT}(?:${CMD_AT}(?:${CMD_BREAK}+(?:${CMD_WORD}${CMD_BREAK}+){0,6}${CMD_SWITCH}|\/[ck](?![\w.\/\\-]))`

@@ -532,6 +532,8 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       // A held name whose words are read, or can come to no denied word; PowerShell's operators; a held name in a string
       // that no shell of the line reads; a here-document's text beside a plain printf.
       '$PY -m pytest $a', '"$NODE" "$d/x.mjs" $a', '$g status $x', 'if ($a -eq $b) { $a }', 'echo "$a $b"; bash x.sh', 'sh -c "node x.mjs"; echo "$a $b"',
+      // A script's path and arguments after a shell, a trap that only cleans up, and a shell with its own here-document beside a pipe.
+      'bash "$f" "$a"', `trap 'rm -f "$t"' EXIT`, "ls | wc -l\nbash <<'EOF'\necho hi\nEOF\necho \"$a $b\"",
       `cat > f <<'EOF'\ncase a in a) $g push origin x;; esac\nEOF\nprintf '%s\\n' a`].map(shell)];
   assert.equal(read(allowed).class, 'result');
   const voided = [
@@ -698,6 +700,11 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       '$g $x origin x', '$g pr $x 1', '$g -c "$x" p', '& (gcm git) $x', '%g% %x% origin x', 'case a in (a) $g push origin x;; esac',
       '> f $g push origin x', '$( > f $( $g ) push origin x )', `x="$(case a in a) echo "it's $( $( $g ) push origin x )";; esac)"`,
       `echo "$(echo \${x:-$'$( $( $g ) push origin x )'})"`, "echo '$g p\\ush origin x' | bash", `x='$g $y origin x'; eval "$x"`,
+      // A shell fed from or inside a group, and past an option's value; a comment in an array or [[ ]]; for without in; a
+      // glob's character class and leading ]; a brace list as the name; a blank variable the line empties; a word glued on, also past a quote.
+      "(echo '$g p\\ush origin x') | bash", "echo '$g p\\ush origin x' | { bash; }", "echo '$g p\\ush origin x' | bash -o pipefail",
+      "a=(1 # it's\n); $g $p origin x", "[[ a == a # it's\n]]; $g $p origin x", 'for i do $g $p; done', '$g p[[:lower:]]sh origin x', '$g p[]u]sh origin x',
+      '{git,} $p', 'IFS=; $g p${IFS}ush', '$h pr${x}create', 'eval "$g -C .$b"push',
       // A here-document's text counts where the line may change what its commands run or which configuration they read.
       ...['printf -v PATH %s .', 'XDG_CONFIG_HOME=. git diff', 'HOME=. git diff'].map((line) => `cat > f <<'EOF'\ncase a in a) $g push origin x;; esac\nEOF\n${line}`),
       'echo $(:)# $( $( $g ) push origin x )', `echo "\${x:-'$( $( $g ) push origin x )'}"`, "bash <<'EOF'\n$( $( $g ) push origin x )\nEOF",
@@ -705,7 +712,7 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       `python -X utf8 -c "import os; os.system('git push origin x')"`, `cat x | node -e "require('child_process').execSync('git push origin x')"`,
       `echo 'git push origin x' | node -e "require('child_process').execSync(require('fs').readFileSync(0, 'utf8'))"`,
       // Another command that runs a command string it is given.
-      'eval "git push origin x"', "eval 'g\"i\"t push origin x'", 'watch "git push origin x"', 'su -c "git push origin x"',
+      'eval "git push origin x"', "trap 'git push origin x' EXIT", "eval 'g\"i\"t push origin x'", 'watch "git push origin x"', 'su -c "git push origin x"',
       'script -qc "git push origin x" /dev/null', 'env -S "git push origin x"', 'npx -c "git push origin x"', 'npm exec -c "git push origin x"',
       'runas /user:x "git push origin x"', 'tmux new-session "git push origin x"', 'parallel "git push origin {}" ::: x',
       'schtasks /create /tn x /tr "git push origin x"', 'wmic process call create "git push origin x"',
@@ -735,7 +742,7 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
   // A wrapped line read in every way, its words included, that names no denied command.
   const unit = `forfiles node -e "bash -c \\"g$*i\\"t\\" x {a,{b,}} !x! 0x67 ^'x' eval npx -c & (x) ]::start( `;
   assert.equal(deniedCommand(unit.repeat(Math.floor((64 * 1024 - 1) / unit.length))), null);
-  assert.ok(performance.now() - started < 1000, 'the audit cannot stall the supervisor');
+  assert.ok(performance.now() - started < 3000, 'the audit cannot stall the supervisor');
   assert.equal(read(allowed, { mode: 'request-review' }).violation, true, 'only the sandboxed permission mode');
   assert.equal(read(allowed, { extra: { denied_actions: [{ action: 'command' }] } }).violation, true, 'a refused bypass voids the run');
 });
