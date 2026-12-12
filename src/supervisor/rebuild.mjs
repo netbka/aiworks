@@ -83,8 +83,17 @@ export function snapshot(store) {
 }
 
 /**
+ * The tasks of a cancelled campaign after the supervisor settled its cancel (controller.mjs endCancelled, #155): each step
+ * that was not done ended as `cancelled` without a retry time, everything else as it was. A version that settles starts
+ * before the comparison, so a campaign an earlier version had only marked cancelled may read either way.
+ */
+const cancelSettled = (tasks) => Object.fromEntries(Object.entries(tasks).map(([id, task]) =>
+  [id, ['done', 'cancelled'].includes(task.state) ? task : { ...task, state: 'cancelled', retryAt: null }]));
+
+/**
  * Differences between the drained snapshot and the store now that would mean lost or altered data. A campaign still
- * paused or cancelled must be exactly as it was; any campaign keeps its authority, its recorded runs and its history,
+ * paused or cancelled must be exactly as it was, except that a cancel may have been settled meanwhile; any campaign
+ * keeps its authority, its recorded runs and its history,
  * and never spends less than before.
  */
 export function preservationProblems(drained, store) {
@@ -100,7 +109,9 @@ export function preservationProblems(drained, store) {
     if (kept !== before.journal.count) problems.push(`${id}: journal history changed`);
     if (after.control === before.control && ['paused', 'cancelled'].includes(before.control)) {
       if (after.runsUsed !== before.runsUsed) problems.push(`${id}: run count changed while ${before.control}`);
-      if (canonicalJson(after.tasks) !== canonicalJson(before.tasks)) problems.push(`${id}: tasks, outcomes or retry timers changed while ${before.control}`);
+      const same = canonicalJson(after.tasks) === canonicalJson(before.tasks)
+        || before.control === 'cancelled' && canonicalJson(after.tasks) === canonicalJson(cancelSettled(before.tasks));
+      if (!same) problems.push(`${id}: tasks, outcomes or retry timers changed while ${before.control}`);
     }
   }
   return problems;

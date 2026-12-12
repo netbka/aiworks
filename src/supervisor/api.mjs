@@ -187,7 +187,8 @@ export function campaignStatus(store, id, now = Date.now(), { releaseStop = fals
   if (c.control === 'finished' && projectRelease.expected?.length && !projectRelease.complete) readiness = 'RELEASE_PENDING';
   const operations = store.openOperations(id);
   const lastEvent = store.get('SELECT seq, kind, at FROM journal WHERE campaign_id = ? ORDER BY seq DESC LIMIT 1', id);
-  const progress = store.get("SELECT MAX(at) AS at FROM journal WHERE campaign_id = ? AND kind != 'lease-acquired'", id);
+  // Settling a cancel is bookkeeping, also long after it (#155): it makes no old work recent.
+  const progress = store.get("SELECT MAX(at) AS at FROM journal WHERE campaign_id = ? AND kind NOT IN ('lease-acquired', 'cancel-settled')", id);
   const legacyWaitUntil = Math.max(0, ...tasks
     .filter((t) => !t.blocked && String(t.last_error ?? '').startsWith('quota:') && t.retry_at > now)
     .map((t) => t.retry_at));
@@ -232,7 +233,7 @@ export function campaignStatus(store, id, now = Date.now(), { releaseStop = fals
     },
     control: c.control,
     // Cancelled work is reported as cancelled: the status stored before the cancel (active, blocked on the owner) is no
-    // longer what the campaign does. The stored row and its history are left as they were.
+    // longer what the campaign does. The supervisor settles the stored row too (controller.mjs endCancelled).
     status: c.control === 'cancelled' ? 'cancelled' : live || ['finished', 'paused', 'cancel-requested'].includes(c.control) ? c.status : 'controller-offline',
     recordedStatus: c.control === 'cancelled' ? 'cancelled' : c.status,
     nextAction: c.next_action,

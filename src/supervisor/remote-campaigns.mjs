@@ -119,7 +119,8 @@ export function campaignReports(store, id, { scope = null } = {}) {
   for (const row of store.tasks(id)) {
     const spec = specs.get(row.task_id);
     if (spec?.deliverable !== 'report') continue;
-    const verified = ['verified', 'done'].includes(row.state) && typeof row.result?.report === 'string' && passedCheck(row, spec.acceptance);
+    // A verified report not yet published when the campaign was cancelled ended with it, and stays readable (#155).
+    const verified = (['verified', 'done'].includes(row.state) || row.state === 'cancelled' && campaign.control === 'cancelled') && typeof row.result?.report === 'string' && passedCheck(row, spec.acceptance);
     const report = verified ? row.result.report : null;
     tasks.push({ taskId: row.task_id, state: row.state, verifiedSha: verified ? row.verified_sha : null, report,
       reportSha256: report === null ? null : createHash('sha256').update(report, 'utf8').digest('hex') });

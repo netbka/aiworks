@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../src/supervisor/store.mjs';
-import { addComment, comments, createItem, followUp, item, items, settleDoneTwin, settleSubject, subjectLabel } from '../../src/supervisor/work-list.mjs';
+import { addComment, comments, createItem, followUp, item, items, doneTwins, settleByTwin, subjectLabel } from '../../src/supervisor/work-list.mjs';
 import { campaignStart } from '../../src/supervisor/api.mjs';
 import { declaration } from './helpers.mjs';
 
@@ -54,7 +54,7 @@ test('secret-like text is refused and nothing is stored', (t) => {
   assert.deepEqual(comments(store, number), []);
 });
 
-test('a retry of the same work shares one not-done item, and only a clean finish of that work closes it', (t) => {
+test('a retry of the same work shares one not-done item', (t) => {
   const { store } = rig(t);
   const decl = { purpose: 'Analyse request 7', target: { repository: 'example/app' }, tasks: [{ id: 'ANALYZE', title: 'Analyse', goal: 'Analyse request 7.' }] };
   const subject = subjectLabel(decl, 'ANALYZE');
@@ -66,25 +66,27 @@ test('a retry of the same work shares one not-done item, and only a clean finish
   assert.equal(comments(store, first.number).length, 1, 'a repeated retry report records nothing twice');
   const other = followUp(store, { campaignId: 'analyse-8-a', taskId: 'ANALYZE', key: 'not-done', subject: subjectLabel({ ...decl, purpose: 'Analyse request 8' }, 'ANALYZE'),
     now: NOW, title: 'Finish ANALYZE', body: 'Not done.', fallback: 'Not done.' });
-  const defects = followUp(store, { campaignId: 'analyse-7-a', taskId: 'ANALYZE', key: 'abc123', subject, now: NOW, title: 'Fix the known defects', body: 'Defects.', fallback: 'Defects.' });
-  assert.deepEqual(settleSubject(store, { subject, campaignId: 'analyse-7-c', taskId: 'ANALYZE', now: NOW }), [first.number]);
-  assert.equal(item(store, first.number).state, 'closed');
-  assert.equal(item(store, other.number).state, 'open', 'other work stays open');
-  assert.equal(item(store, defects.number).state, 'open', 'known defects are not shown fixed by a later pass');
+  assert.notEqual(other.number, first.number, 'other work gets its own item');
   assert.equal(subjectLabel({ target: { repository: 'example/app' } }, 'ANALYZE'), null, 'no purpose, no subject');
   assert.notEqual(subjectLabel({ ...decl, tasks: [{ id: 'ANALYZE', title: 'Analyse', goal: 'Another goal.' }] }, 'ANALYZE'), subject, 'another goal under a reused purpose is other work');
 });
 
-test('a request resubmitted in another batch is one subject, and a twin settles a new not-done item only when it became done while that campaign ran', (t) => {
+test('a request resubmitted in another batch is one subject, and a twin settles a not-done item only when it was done cleanly after that work was registered and its result landed', (t) => {
   const { store } = rig(t);
+  let deliverable = 'report';
   const develop = (campaignId, batch, request) => declaration({ campaignId, tasks: [{ id: 'DEVELOP', issue: 91, title: `Develop: package ${batch}, request ${request}`,
-    deliverable: 'report', goal: 'Carry out the request in the constraints.', dependsOn: [], acceptance: ['report exists'], references: ['AGENTS.md'] }] });
+    deliverable, goal: 'Carry out the request in the constraints.', dependsOn: [], acceptance: ['report exists'], references: ['AGENTS.md'] }] });
   const purpose = (decl, batch, request) => ({ ...decl, purpose: `Develop on stage: package ${batch}, request ${request}` });
   const start = (campaignId, batch, request, at) => { const decl = purpose(develop(campaignId, batch, request), batch, request); campaignStart(store, decl, at); return decl; };
-  const done = (campaignId, at) => {
-    store.patch('tasks', { campaign_id: campaignId, task_id: 'DEVELOP' }, store.task(campaignId, 'DEVELOP').version, { state: 'done' }, at);
-    store.journal(campaignId, 'published', { task: 'DEVELOP' }, at);
+  const head = 'a'.repeat(40);
+  const done = (campaignId, at, verification = {}) => {
+    store.patch('tasks', { campaign_id: campaignId, task_id: 'DEVELOP' }, store.task(campaignId, 'DEVELOP').version, { state: 'done', verified_sha: head, verification }, at);
+    store.journal(campaignId, 'published', { task: 'DEVELOP', sha: head }, at);
   };
+  const control = (campaignId, value) => store.patch('campaigns', { id: campaignId }, store.campaign(campaignId).version, { control: value }, NOW + 45);
+  const notDoneOf = (campaignId, decl) => followUp(store, { campaignId, taskId: 'DEVELOP', key: 'not-done', subject: subjectLabel(decl, 'DEVELOP'), now: NOW + 50,
+    title: 'Finish DEVELOP', body: 'Not done.', fallback: 'Not done.' }).number;
+  const twins = (number) => doneTwins(store, number).map((twin) => [twin.campaignId, Boolean(twin.landed)]);
   const subjectOf = (batch, request) => subjectLabel(purpose(develop('x', batch, request), batch, request), 'DEVELOP');
   assert.equal(subjectOf(24, 17), subjectOf(25, 17), 'the batch a request was sent in is not part of its subject');
   assert.notEqual(subjectOf(24, 17), subjectOf(24, 18), 'another request is other work');
@@ -96,17 +98,30 @@ test('a request resubmitted in another batch is one subject, and a twin settles 
   start('request-17-a', 24, 17, NOW); done('request-17-a', NOW + 10);
   const decl = start('request-17-b', 25, 17, NOW + 20);
   start('request-17-c', 26, 17, NOW + 30);
-  const subject = subjectLabel(decl, 'DEVELOP');
-  const notDone = followUp(store, { campaignId: 'request-17-b', taskId: 'DEVELOP', key: 'not-done', subject, now: NOW + 50,
-    title: 'Finish DEVELOP', body: 'Not done.', fallback: 'Not done.' });
-  assert.equal(settleDoneTwin(store, { number: notDone.number, subject, campaignId: 'request-17-b', now: NOW + 50 }), null, 'a step done before this campaign was registered never settles it');
-  assert.equal(item(store, notDone.number).state, 'open');
+  const number = notDoneOf('request-17-b', decl);
+  assert.deepEqual(twins(number), [], 'a step done before this campaign was registered never settles it');
   // A twin registered while it ran became done after it was registered.
   done('request-17-c', NOW + 40);
-  const control = (value) => store.patch('campaigns', { id: 'request-17-c' }, store.campaign('request-17-c').version, { control: value }, NOW + 45);
-  control('cancelled');
-  assert.equal(settleDoneTwin(store, { number: notDone.number, subject, campaignId: 'request-17-b', now: NOW + 50 }), null, 'a cancelled campaign never merges its published result');
-  control('finished');
-  assert.deepEqual(settleDoneTwin(store, { number: notDone.number, subject, campaignId: 'request-17-b', now: NOW + 50 }), { campaignId: 'request-17-c', taskId: 'DEVELOP' });
-  assert.equal(item(store, notDone.number).state, 'closed', 'the twin that finished while it ran settles it');
+  control('request-17-c', 'cancelled');
+  assert.deepEqual(twins(number), [], 'a report of a cancelled campaign settles nothing');
+  control('request-17-c', 'finished');
+  const [twin] = doneTwins(store, number);
+  assert.equal(settleByTwin(store, { number, ...twin, now: NOW + 60 }), true);
+  assert.equal(item(store, number).state, 'closed', 'the twin that finished while it ran settles it');
+
+  // A commit step is done once its pull request is published; that pull request may be closed without a merge (#157).
+  deliverable = 'commit';
+  const commit = start('request-18-a', 24, 18, NOW);
+  const open = notDoneOf('request-18-a', commit);
+  control('request-18-a', 'finished');
+  start('request-18-b', 25, 18, NOW + 20); done('request-18-b', NOW + 30, { knownDefects: [{ id: 'F1' }] });
+  control('request-18-b', 'finished');
+  start('request-18-c', 26, 18, NOW + 20); done('request-18-c', NOW + 30);
+  assert.deepEqual(twins(open), [['request-18-c', false]], 'a published head has not landed, and one with known defects never counts');
+  assert.equal(settleByTwin(store, { number: open, ...doneTwins(store, open)[0], now: NOW + 60 }), false);
+  control('request-18-c', 'cancelled');
+  store.journal('request-18-c', 'merged', { task: 'DEVELOP', sha: 'b'.repeat(40) }, NOW + 55);
+  assert.deepEqual(twins(open), [['request-18-c', false]], 'another head merged is not this one');
+  store.journal('request-18-c', 'merged', { task: 'DEVELOP', sha: head }, NOW + 56);
+  assert.deepEqual(twins(open), [['request-18-c', true]], 'a recorded merge of the verified head stays, whatever became of the campaign');
 });

@@ -12,6 +12,7 @@ import { campaignCancel, campaignPause, campaignStart } from '../../src/supervis
 import { canonicalJson } from '../../src/supervisor/campaign.mjs';
 import { installationPaths, pauseReason, rebuild } from '../../src/supervisor/rebuild.mjs';
 import { Store } from '../../src/supervisor/store.mjs';
+import { Controller } from '../../src/supervisor/controller.mjs';
 import { declaration, SQLITE } from './helpers.mjs';
 
 const skip = SQLITE ? false : 'node:sqlite requires Node >= 22.5';
@@ -238,16 +239,21 @@ test('earlier pauses, cancellations and STOP stay, and the resumed campaign keep
     campaignPause(inst.store, 'owner-paused', 'owner reason');
     campaignCancel(inst.store, 'cancelled', 'owner cancel');
     inst.store.run("UPDATE campaigns SET control = 'cancelled' WHERE id = 'cancelled'");
+    inst.store.run("UPDATE tasks SET retry_at = 999 WHERE campaign_id = 'cancelled' AND task_id = 'T1'");
     inst.store.run("UPDATE campaigns SET runs_used = 3 WHERE id = 'running'");
     inst.store.run("UPDATE tasks SET attempts = 2, retry_at = 12345, last_error = 'timeout' WHERE campaign_id = 'running' AND task_id = 'T1'");
     inst.store.journal('running', 'task-failed', { task: 'T1' }, 1);
     const before = inst.store.campaign('running');
     const history = inst.store.all('SELECT seq, kind FROM journal ORDER BY seq');
     writeFileSync(inst.paths.stop, 'operator stop');
-    const svc = services(inst);
+    // The new version settles a campaign the old one only marked cancelled as soon as it starts, before the comparison.
+    const svc = services(inst, { onDeploy: (step) => {
+      if (step === 'Start') Controller.prototype.endCancelled.call({ store: inst.store, now: Date.now }, { id: 'cancelled' });
+    } });
     const summary = await rebuild(inst.options, svc);
 
     assert.deepEqual(summary.resumed, ['running']);
+    assert.equal(inst.store.task('cancelled', 'T1').state, 'cancelled');
     assert.equal(inst.store.campaign('owner-paused').control, 'paused');
     assert.equal(lastPause(inst.store, 'owner-paused'), 'owner reason');
     assert.equal(inst.store.campaign('cancelled').control, 'cancelled');

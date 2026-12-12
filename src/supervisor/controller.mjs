@@ -46,12 +46,13 @@ import { programPass } from './program.mjs';
 import { cleanupPass } from './cleanup.mjs';
 import { loginCheckPass } from './login-check.mjs';
 import { closeFinishedPass } from './close-finished.mjs';
+import { settleTwinsPass } from './settle-twins.mjs';
 import { BROWSER_RUN, browserLockPath, GATE_FILES, gateFailureList, gateFailure, gateHeadProblem, readGateRun, slotSettings } from './gate.mjs';
 import { baseCheckStep, baseCompareSettings, baseRecord, claimBaseRed, projectBaseCompare, settleBaseRed, sharedBaseFailures } from './base-check.mjs';
 import { CACHE_RULE, checkClaims, hasRunner, insertResults, offerCache, otherNodeMajor, resultsOf, testCacheSettings } from './test-cache.mjs';
 import { isLocalTarget, recordCandidate } from './local-candidates.mjs';
 import { checkLocalDispatch, LOCAL_ADMISSION_ON } from './local-admission.mjs';
-import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleDoneTwin, settleMergedNotDone, settleSubject, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
+import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleMergedNotDone, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
 import { OWNER_CLASSES, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
 import { alertDecision, configuredTransport, currentAlertRules, outsideMessage, renderAlert } from './alerts.mjs';
 import { PUBLICATION_REFUSED, cutText, privateTerms, publicationFindings, redactPrivateHosts, relativeTo } from '../shared/public-text.mjs';
@@ -728,6 +729,11 @@ export class Controller {
     for (const { campaign_id: id } of openNotDoneItems(this.store)) {
       if (!ids.includes(id) && this.notDoneDue(id) && this.store.campaign(id)?.control === 'finished') ids.push(id);
     }
+    // And a cancelled campaign left unsettled by a version that only changed its control (#155), once.
+    if (!this.unmergedRevision()) {
+      for (const { id } of this.store.all(`SELECT id FROM campaigns c WHERE control = 'cancelled' AND (status <> 'cancelled'
+        OR EXISTS (SELECT 1 FROM tasks t WHERE t.campaign_id = c.id AND t.state NOT IN ('done', 'cancelled')))`)) if (!ids.includes(id)) ids.push(id);
+    }
     // And a finished campaign whose owner asked for changes to one of its results (OWNER_UI_V2 WP4).
     for (const { campaign_id: id } of this.store.all(`SELECT DISTINCT events.campaign_id FROM events JOIN campaigns ON campaigns.id = events.campaign_id
       WHERE events.kind = 'result-changes' AND events.processed_at IS NULL AND campaigns.control = 'finished'`)) {
@@ -782,6 +788,13 @@ export class Controller {
     // next wave of each approved program, at most once an hour. The new campaign is stepped from the next tick.
     try { await this.timed('program pass', () => programPass(this)); }
     catch (error) { this.log(`program pass failed: ${error.stack || error}`); }
+    // A not-done follow-up closes once another campaign did the same work and it landed (#157): after the merge and apply
+    // passes, so it sees what they just recorded.
+    try { await this.timed('settle twins', () => settleTwinsPass(this)); }
+    catch (error) {
+      if (error instanceof FencedError || error instanceof ConflictError) this.log(`settling follow-ups retried later: ${error.message}`);
+      else this.log(`settling follow-ups failed: ${error.stack || error}`);
+    }
     // Cleanup after finished work (PROJECT_WORKSPACE_PLAN 6.8c, CLN1): off unless config.json `cleanup.enabled` is true;
     // removes only finished, owned, clean worktrees and the local task branches the trusted main contains.
     try { await this.timed('cleanup pass', () => cleanupPass(this)); }
@@ -981,6 +994,7 @@ export class Controller {
     this.requestedChanges(ctx);
     // AW-016: a published result without an independent check on record is checked again by AIWorks, once per version.
     await this.timed('unchecked results', () => this.recheckUnchecked(ctx));
+    if (!this.unmergedRevision() && this.cancelUnsettled(id)) this.fenced(ctx, () => this.endCancelled(ctx));
     if (['finished', 'cancelled'].includes(this.store.campaign(id).control)) return;
 
     this.processEvents(ctx);
@@ -993,13 +1007,8 @@ export class Controller {
     // A host asked before a pause or a hold is asked again afterwards: no step is released or ended on that old answer.
     if (campaign.control !== 'registered' || this.unmergedRevision()) this.hostAsks.delete(id);
     if (campaign.control === 'cancel-requested') {
-      if (!this.store.openOperations(id).length) {
-        this.fenced(ctx, () => {
-          const c = this.store.campaign(id);
-          this.store.patch('campaigns', { id }, c.version, { control: 'cancelled', blocker: null, next_action: null, next_wakeup_at: null }, this.now());
-          this.store.journal(id, 'cancelled', null, this.now());
-        });
-      }
+      // Its open runs are stopped or recorded first (reconcile); until then the cancel stays requested.
+      if (!this.store.openOperations(id).length) this.fenced(ctx, () => this.endCancelled(ctx));
       return;
     }
     if (campaign.control === 'registered') {
@@ -1018,6 +1027,34 @@ export class Controller {
       }
     }
     this.refreshStatus(ctx);
+  }
+
+  /** Whether a cancelled campaign with no open run still has another status or a step that is neither done nor ended (#155). */
+  cancelUnsettled(id) {
+    const c = this.store.campaign(id);
+    return c.control === 'cancelled' && !this.store.openOperations(id).length &&
+      (c.status !== 'cancelled' || this.store.tasks(id).some((task) => !['done', 'cancelled'].includes(task.state)));
+  }
+
+  /**
+   * Settle a cancel once no run of the campaign is open (#155), inside the fence: control and status become `cancelled`, and
+   * every step that is not done ends as `cancelled`. Done steps keep their results, and an ended step keeps its commits,
+   * findings and verdict on its row; its earlier state, stop and last error go to the `cancel-settled` entry, with the
+   * campaign's earlier status. The owner ended this work on purpose, so no step gets a follow-up item, no blocker is
+   * resolved or announced and nothing is queued. Also settles a campaign an earlier version had cancelled (cancelUnsettled).
+   */
+  endCancelled(ctx) {
+    const now = this.now(), c = this.store.campaign(ctx.id);
+    if (!['cancel-requested', 'cancelled'].includes(c.control) || this.store.openOperations(ctx.id).length) return;
+    const ended = this.store.tasks(ctx.id).filter((task) => !['done', 'cancelled'].includes(task.state));
+    this.store.patch('campaigns', { id: ctx.id }, c.version, { control: 'cancelled', status: 'cancelled', blocker: null, next_action: null, next_wakeup_at: null }, now);
+    if (c.control !== 'cancelled') this.store.journal(ctx.id, 'cancelled', null, now);
+    for (const task of ended) {
+      this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version,
+        { state: 'cancelled', blocked: null, retry_at: null, last_error: 'cancelled: the campaign was cancelled before this step was done' }, now);
+    }
+    this.store.journal(ctx.id, 'cancel-settled', { status: c.status, steps: ended.map((task) => ({ task: task.task_id, state: task.state,
+      ...(task.blocked ? { blocked: task.blocked } : {}), ...(task.last_error ? { lastError: task.last_error } : {}), ...(task.retry_at ? { retryAt: task.retry_at } : {}) })) }, now);
   }
 
   // ---- WORK_ENVELOPE slice E5: planning triggers, the planning step PLAN and the closing check ACCEPT. Only with this.ap. ----
@@ -1408,12 +1445,6 @@ export class Controller {
       // worktree are as its last run left them.
       const head = !isLocalTarget(decl) && specs.get(row.task_id)?.deliverable === 'commit' ? { head: this.stepHead(ctx, decl, row) } : {};
       this.store.journal(ctx.id, 'step-not-done', { task: row.task_id, reason: why, item: item.number, ...head }, now);
-      // A twin of this work in another campaign that finished while this one ran settles the item now (#152): its own
-      // settling ran before the item existed. Bookkeeping: a refused comment never keeps the step from ending.
-      try {
-        const twin = settleDoneTwin(this.store, { number: item.number, subject, campaignId: ctx.id, now });
-        if (twin) this.store.journal(ctx.id, 'follow-up-settled', { task: row.task_id, item: item.number, by: twin }, now);
-      } catch (error) { if (!(error instanceof WorkListError)) throw error; this.store.journal(ctx.id, 'follow-up-settle-refused', { task: row.task_id, code: error.code }, now); }
     }
   }
 
@@ -5075,13 +5106,6 @@ export class Controller {
       if (!waiting.length) {
         status = 'ready';
         control = 'finished';
-        // A step done without known defects settles the not-done follow-ups other campaigns left for the same work.
-        for (const task of tasks) {
-          if (task.state !== 'done' || defectsOf(task)?.length) continue;
-          // Settling is bookkeeping: a refused comment never keeps the campaign from finishing.
-          try { settleSubject(this.store, { subject: subjectLabel(decl, task.task_id), campaignId: ctx.id, taskId: task.task_id, now }); }
-          catch (error) { if (!(error instanceof WorkListError)) throw error; this.store.journal(ctx.id, 'follow-up-settle-refused', { task: task.task_id, code: error.code }, now); }
-        }
         const reportsOnly = decl.tasks.every((task) => task.deliverable === 'report');
         // AW-017: steps AIWorks finished by itself are said as they are, never as passed.
         const notDone = tasks.filter((task) => task.state === 'cancelled' && /^not done:/.test(task.last_error ?? '')).length;

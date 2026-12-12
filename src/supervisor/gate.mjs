@@ -727,7 +727,8 @@ async function run(id, command) {
   const deadline = Date.now() + 120 * 60_000;
   try {
     if (!identity.creationTime || !POWERSHELL) throw new Error('gate custody unavailable');
-    store = new GateSlotStore();
+    // This process does nothing else, and a write it gives up on loses the gate's result: it waits longer for the record.
+    store = new GateSlotStore(undefined, { busyMs: 30_000 });
     if (!store.bind(id, identity)) throw new Error('gate request already belongs to another process');
     writeFileSync(GATE_FILES.pid, String(process.pid) + '\n');
     const request = store.request(id);
@@ -801,6 +802,9 @@ async function run(id, command) {
   } finally { store?.close(); }
 }
 
+// How long `wait` keeps asking for a gate record it cannot read before it gives up.
+const UNREADABLE_MS = 60_000;
+
 async function wait({ minutes, pollSeconds, requestId = null }) {
   let pid = recordedPid();
   if (pid === null && exitCode() === null && !requestId) {
@@ -810,29 +814,33 @@ async function wait({ minutes, pollSeconds, requestId = null }) {
   const deadline = Date.now() + minutes * 60_000;
   let expected = requestId;
   if (!expected) { try { expected = JSON.parse(read(GATE_FILES.request)).id; } catch { /* older helper output */ } }
+  const pause = () => sleep(Math.max(1, Math.min(pollSeconds * 1000, deadline - Date.now())));
+  // The gate runs on while its record cannot be read, so only a record unreadable for UNREADABLE_MS ends the wait.
+  let unreadableSince = null;
   for (;;) {
-    let receipt = null;
+    let receipt = null, current = null;
     try { receipt = JSON.parse(read(GATE_FILES.request)); } catch { /* unavailable evidence */ }
+    if (expected) {
+      let store;
+      try { store = new GateSlotStore(gateHost().root, { readOnly: true }); current = store.request(expected); unreadableSince = null; }
+      catch {
+        unreadableSince ??= Date.now();
+        if (Date.now() - unreadableSince >= UNREADABLE_MS) { console.log('incomplete: gate request ownership is unavailable'); return 1; }
+        if (Date.now() >= deadline) { console.log('incomplete: the gate request could not be read within the wait bound'); return 2; }
+        await pause(); continue;
+      } finally { store?.close(); }
+    }
     if (expected && receipt?.id !== expected) {
-      let store, current;
-      try { store = new GateSlotStore(gateHost().root, { readOnly: true }); current = store.request(expected); }
-      catch { console.log('incomplete: gate request ownership is unavailable'); return 1; }
-      finally { store?.close(); }
       if (!current || !['queued','running','held'].includes(current.state)) {
         console.log('incomplete: this checkout no longer holds this request evidence'); return 1;
       }
       if (Date.now() >= deadline) { console.log('incomplete: the selected gate request did not finish within its wait bound'); return 2; }
-      await sleep(Math.max(1, Math.min(pollSeconds * 1000, deadline - Date.now())));
-      continue;
+      await pause(); continue;
     }
     if (expected) {
-      let store, current;
-      try { store = new GateSlotStore(gateHost().root, { readOnly: true }); current = store.request(expected); }
-      catch { console.log('incomplete: gate request ownership is unavailable'); return 1; }
-      finally { store?.close(); }
       if (current?.state === 'queued' && !current.identity) {
         if (Date.now() >= deadline) { console.log('incomplete: the selected gate request was not acknowledged'); return 2; }
-        await sleep(Math.max(1, Math.min(pollSeconds * 1000, deadline - Date.now()))); continue;
+        await pause(); continue;
       }
       pid = current?.identity?.pid ?? recordedPid();
     }
