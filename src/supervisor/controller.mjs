@@ -46,20 +46,21 @@ import { programPass } from './program.mjs';
 import { cleanupPass } from './cleanup.mjs';
 import { loginCheckPass } from './login-check.mjs';
 import { closeFinishedPass } from './close-finished.mjs';
+import { settleTwinsPass } from './settle-twins.mjs';
 import { BROWSER_RUN, browserLockPath, GATE_FILES, gateFailureList, gateFailure, gateHeadProblem, readGateRun, slotSettings } from './gate.mjs';
 import { baseCheckStep, baseCompareSettings, baseRecord, claimBaseRed, projectBaseCompare, settleBaseRed, sharedBaseFailures } from './base-check.mjs';
 import { CACHE_RULE, checkClaims, hasRunner, insertResults, offerCache, otherNodeMajor, resultsOf, testCacheSettings } from './test-cache.mjs';
 import { isLocalTarget, recordCandidate } from './local-candidates.mjs';
 import { checkLocalDispatch, LOCAL_ADMISSION_ON } from './local-admission.mjs';
-import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleDoneTwin, settleMergedNotDone, settleSubject, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
+import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleMergedNotDone, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
 import { OWNER_CLASSES, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
-import { alertDecision, configuredTransport, currentAlertRules, renderAlert } from './alerts.mjs';
-import { PUBLICATION_REFUSED, privateTerms, publicationFindings, relativeTo } from '../shared/public-text.mjs';
+import { alertDecision, configuredTransport, currentAlertRules, outsideMessage, renderAlert } from './alerts.mjs';
+import { PUBLICATION_REFUSED, cutText, privateTerms, publicationFindings, redactPrivateHosts, relativeTo } from '../shared/public-text.mjs';
 import { captureCodeEvidence, codeEvidence, reportDigest as digestReport } from './verification-evidence.mjs';
 import { rewriteNote, rewriteProof, withoutRewrite } from './report-rewrite.mjs';
 import { assertBrokerRoot, codeBrokerPolicy, codeBrokerPrompt, codeSnapshot, settleCodeProposal, verifyBrokerCheck } from './code-broker.mjs';
 import { deterministicNoProgress, inputKey, reviewLines, reviewStoppedStep, sameFailedInput } from './failure-review.mjs';
-import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS, PROBE_LIMIT_MS, answerWords, hostAnswerOf, hostWaitOf, probeHost, requiredHosts, resultText, unreachableClaims } from './host-wait.mjs';
+import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS, PROBE_LIMIT_MS, answerWords, hostAnswerOf, hostWaitEnds, hostWaitOf, releasedWords, probeHost, requiredHosts, resultText, unreachableClaims } from './host-wait.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const POLICY = JSON.parse(readFileSync(resolve(here, '../../registry/worker-context-policy.json'), 'utf8'));
@@ -76,6 +77,8 @@ export const NO_PROGRESS_LIMIT = 4;
 const REPEAT_GUARDED = new Set(['invalid-result', 'exit-without-result', 'timeout', 'spawn-failed', 'error', 'lost']);
 // GitHub rejects issue/PR bodies and comments over 65,536 characters.
 const BODY_LIMIT = 65536;
+// The length GitHub receives: the adapter's placeholders (github.mjs publicFields) may be longer than what they replace.
+const overLimit = (text) => redactPrivateHosts(text).length > BODY_LIMIT;
 // fencedPrepared(): the signal that rolls a pass back so its Git operation runs outside the transaction, and the bound.
 const PREPARE = Object.freeze({ prepare: true });
 const PREPARE_PASSES = 8;
@@ -726,6 +729,11 @@ export class Controller {
     for (const { campaign_id: id } of openNotDoneItems(this.store)) {
       if (!ids.includes(id) && this.notDoneDue(id) && this.store.campaign(id)?.control === 'finished') ids.push(id);
     }
+    // And a cancelled campaign left unsettled by a version that only changed its control (#155), once.
+    if (!this.unmergedRevision()) {
+      for (const { id } of this.store.all(`SELECT id FROM campaigns c WHERE control = 'cancelled' AND (status <> 'cancelled'
+        OR EXISTS (SELECT 1 FROM tasks t WHERE t.campaign_id = c.id AND t.state NOT IN ('done', 'cancelled')))`)) if (!ids.includes(id)) ids.push(id);
+    }
     // And a finished campaign whose owner asked for changes to one of its results (OWNER_UI_V2 WP4).
     for (const { campaign_id: id } of this.store.all(`SELECT DISTINCT events.campaign_id FROM events JOIN campaigns ON campaigns.id = events.campaign_id
       WHERE events.kind = 'result-changes' AND events.processed_at IS NULL AND campaigns.control = 'finished'`)) {
@@ -780,6 +788,13 @@ export class Controller {
     // next wave of each approved program, at most once an hour. The new campaign is stepped from the next tick.
     try { await this.timed('program pass', () => programPass(this)); }
     catch (error) { this.log(`program pass failed: ${error.stack || error}`); }
+    // A not-done follow-up closes once another campaign did the same work and it landed (#157): after the merge and apply
+    // passes, so it sees what they just recorded.
+    try { await this.timed('settle twins', () => settleTwinsPass(this)); }
+    catch (error) {
+      if (error instanceof FencedError || error instanceof ConflictError) this.log(`settling follow-ups retried later: ${error.message}`);
+      else this.log(`settling follow-ups failed: ${error.stack || error}`);
+    }
     // Cleanup after finished work (PROJECT_WORKSPACE_PLAN 6.8c, CLN1): off unless config.json `cleanup.enabled` is true;
     // removes only finished, owned, clean worktrees and the local task branches the trusted main contains.
     try { await this.timed('cleanup pass', () => cleanupPass(this)); }
@@ -979,6 +994,7 @@ export class Controller {
     this.requestedChanges(ctx);
     // AW-016: a published result without an independent check on record is checked again by AIWorks, once per version.
     await this.timed('unchecked results', () => this.recheckUnchecked(ctx));
+    if (!this.unmergedRevision() && this.cancelUnsettled(id)) this.fenced(ctx, () => this.endCancelled(ctx));
     if (['finished', 'cancelled'].includes(this.store.campaign(id).control)) return;
 
     this.processEvents(ctx);
@@ -991,13 +1007,8 @@ export class Controller {
     // A host asked before a pause or a hold is asked again afterwards: no step is released or ended on that old answer.
     if (campaign.control !== 'registered' || this.unmergedRevision()) this.hostAsks.delete(id);
     if (campaign.control === 'cancel-requested') {
-      if (!this.store.openOperations(id).length) {
-        this.fenced(ctx, () => {
-          const c = this.store.campaign(id);
-          this.store.patch('campaigns', { id }, c.version, { control: 'cancelled', blocker: null, next_action: null, next_wakeup_at: null }, this.now());
-          this.store.journal(id, 'cancelled', null, this.now());
-        });
-      }
+      // Its open runs are stopped or recorded first (reconcile); until then the cancel stays requested.
+      if (!this.store.openOperations(id).length) this.fenced(ctx, () => this.endCancelled(ctx));
       return;
     }
     if (campaign.control === 'registered') {
@@ -1016,6 +1027,34 @@ export class Controller {
       }
     }
     this.refreshStatus(ctx);
+  }
+
+  /** Whether a cancelled campaign with no open run still has another status or a step that is neither done nor ended (#155). */
+  cancelUnsettled(id) {
+    const c = this.store.campaign(id);
+    return c.control === 'cancelled' && !this.store.openOperations(id).length &&
+      (c.status !== 'cancelled' || this.store.tasks(id).some((task) => !['done', 'cancelled'].includes(task.state)));
+  }
+
+  /**
+   * Settle a cancel once no run of the campaign is open (#155), inside the fence: control and status become `cancelled`, and
+   * every step that is not done ends as `cancelled`. Done steps keep their results, and an ended step keeps its commits,
+   * findings and verdict on its row; its earlier state, stop and last error go to the `cancel-settled` entry, with the
+   * campaign's earlier status. The owner ended this work on purpose, so no step gets a follow-up item, no blocker is
+   * resolved or announced and nothing is queued. Also settles a campaign an earlier version had cancelled (cancelUnsettled).
+   */
+  endCancelled(ctx) {
+    const now = this.now(), c = this.store.campaign(ctx.id);
+    if (!['cancel-requested', 'cancelled'].includes(c.control) || this.store.openOperations(ctx.id).length) return;
+    const ended = this.store.tasks(ctx.id).filter((task) => !['done', 'cancelled'].includes(task.state));
+    this.store.patch('campaigns', { id: ctx.id }, c.version, { control: 'cancelled', status: 'cancelled', blocker: null, next_action: null, next_wakeup_at: null }, now);
+    if (c.control !== 'cancelled') this.store.journal(ctx.id, 'cancelled', null, now);
+    for (const task of ended) {
+      this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version,
+        { state: 'cancelled', blocked: null, retry_at: null, last_error: 'cancelled: the campaign was cancelled before this step was done' }, now);
+    }
+    this.store.journal(ctx.id, 'cancel-settled', { status: c.status, steps: ended.map((task) => ({ task: task.task_id, state: task.state,
+      ...(task.blocked ? { blocked: task.blocked } : {}), ...(task.last_error ? { lastError: task.last_error } : {}), ...(task.retry_at ? { retryAt: task.retry_at } : {}) })) }, now);
   }
 
   // ---- WORK_ENVELOPE slice E5: planning triggers, the planning step PLAN and the closing check ACCEPT. Only with this.ap. ----
@@ -1083,7 +1122,7 @@ export class Controller {
     this.store.journal(ctx.id, 'closing-uncovered', { op: op.id, items, done, repeated }, now);
     Object.assign(change, { state: 'pending', head_sha: null, retry_at: null });
     if (repeated) {
-      change.blocked = { class: 'B3', reason: `This can't be finished within what you approved: ${items.join('; ')}`.slice(0, 1000), at: now };
+      change.blocked = { class: 'B3', reason: cutText(`This can't be finished within what you approved: ${items.join('; ')}`, 1000), at: now };
       return;
     }
     this.recordPlanTrigger(ctx, { trigger: 'uncovered', task: ACCEPT_TASK, items }, now);
@@ -1105,16 +1144,16 @@ export class Controller {
         findings: pending, failures: {}, retry_at: null, last_error: null }, now);
       return null;
     }
-    const lastError = `amendment-refused: ${refused.code}: ${String(refused.detail ?? '').slice(0, 600)}`;
+    const lastError = `amendment-refused: ${refused.code}: ${cutText(refused.detail, 600)}`;
     if (refused.kind === 'owner') {
-      const blocked = { class: 'B3', reason: `This work needs more than you approved: ${String(refused.detail ?? refused.code).slice(0, 600)}. Other steps continue.`, at: now };
+      const blocked = { class: 'B3', reason: `This work needs more than you approved: ${cutText(refused.detail ?? refused.code, 600)}. Other steps continue.`, at: now };
       this.store.patch('tasks', { campaign_id: ctx.id, task_id: PLAN_TASK }, row.version, { state: 'pending', retry_at: null, last_error: lastError, blocked }, now);
       return blocked;
     }
     const failures = { ...row.failures, 'amendment-refused': (row.failures?.['amendment-refused'] ?? 0) + 1 };
     const count = failures['amendment-refused'];
     const backoff = this.config.retryBackoffMs;
-    const blocked = count >= NO_PROGRESS_LIMIT ? { class: 'B3', reason: `no progress: ${count} planning results refused in a row; last: ${lastError}`.slice(0, 1000), at: now } : null;
+    const blocked = count >= NO_PROGRESS_LIMIT ? { class: 'B3', reason: cutText(`no progress: ${count} planning results refused in a row; last: ${lastError}`, 1000), at: now } : null;
     this.store.patch('tasks', { campaign_id: ctx.id, task_id: PLAN_TASK }, row.version, { state: 'pending', failures, last_error: lastError,
       retry_at: blocked ? null : now + backoff[Math.min(count - 1, backoff.length - 1)], ...(blocked ? { blocked } : {}) }, now);
     return blocked;
@@ -1210,7 +1249,7 @@ export class Controller {
             if (hostWait) {
               const failures = { ...task.failures };
               delete failures.hostWait;
-              this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version, { failures, retry_at: null, last_error: null }, now);
+              this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version, { failures, retry_at: null, last_error: releasedWords(task, 'a recheck ended the wait') }, now);
               this.store.journal(ctx.id, 'host-wait-ended', { task: task.task_id, service: hostWait.service, host: hostWait.host, reason: 'recheck' }, now);
               continue;
             }
@@ -1361,7 +1400,7 @@ export class Controller {
     const words = redact(String(reason ?? 'stopped')).slice(0, 600), title = spec?.title ? `${task.task_id}: ${spec.title}` : task.task_id;
     // A project without GitHub has no merge path: only the owner's Apply writes its folder (AW-012), so its step ends.
     if (!isLocalTarget(decl) && deliverableWithDefects(task, spec?.deliverable)) {
-      const knownDefects = (task.findings ?? []).map((f) => ({ id: f.id, description: String(f.description ?? '').slice(0, 2000) }));
+      const knownDefects = (task.findings ?? []).map((f) => ({ id: f.id, description: cutText(f.description, 2000) }));
       this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version, { state: 'verified', verified_sha: task.head_sha,
         verification: { ...task.verification, knownDefects }, blocked: null, failures: {}, retry_at: null, last_error: null }, now);
       this.resolveTaskBlocker(ctx, task, `AIWorks delivered ${task.head_sha.slice(0, 12)} with known defects`, now);
@@ -1406,12 +1445,6 @@ export class Controller {
       // worktree are as its last run left them.
       const head = !isLocalTarget(decl) && specs.get(row.task_id)?.deliverable === 'commit' ? { head: this.stepHead(ctx, decl, row) } : {};
       this.store.journal(ctx.id, 'step-not-done', { task: row.task_id, reason: why, item: item.number, ...head }, now);
-      // A twin of this work in another campaign that finished while this one ran settles the item now (#152): its own
-      // settling ran before the item existed. Bookkeeping: a refused comment never keeps the step from ending.
-      try {
-        const twin = settleDoneTwin(this.store, { number: item.number, subject, campaignId: ctx.id, now });
-        if (twin) this.store.journal(ctx.id, 'follow-up-settled', { task: row.task_id, item: item.number, by: twin }, now);
-      } catch (error) { if (!(error instanceof WorkListError)) throw error; this.store.journal(ctx.id, 'follow-up-settle-refused', { task: row.task_id, code: error.code }, now); }
     }
   }
 
@@ -1476,7 +1509,10 @@ export class Controller {
    * answer waits HOST_RECHECK_MS more, until the wait is HOST_WAIT_LIMIT_MS old: an answer asked for after that moment
    * decides, and one that is still not ok stops the step for system recovery, which AW-017 finishes as not done with a
    * follow-up item (settleStopped), freeing its files. A pause counts towards the limit, but a paused step is never ended,
-   * and a resumed one asks its host first. Starts no run itself.
+   * and a resumed one asks its host first. One answer decides only when the host was asked on time until then; after a gap
+   * (the supervisor was down, or the campaign paused) this computer itself may not be ready yet, so the first not-ok
+   * answer is only recorded (`lateAnswerAt`) and the next one, HOST_RECHECK_MS later, decides (#159). That happens once
+   * per wait, whatever restarts follow, so the end is never put off twice. Starts no run itself.
    */
   recheckHostWaits(ctx) {
     const now = this.now(), decl = this.store.campaign(ctx.id).declaration;
@@ -1485,10 +1521,10 @@ export class Controller {
     if (!due.length) { this.hostAsks.delete(ctx.id); return; }
     if (!this.hostAsks.has(ctx.id)) this.hostAsks.set(ctx.id, now);
     const asked = this.hostAsks.get(ctx.id), services = requiredHosts(this.config, decl.target.repository, this.dataDir), answers = new Map();
-    const expired = (wait) => now - wait.since >= HOST_WAIT_LIMIT_MS;
+    const expired = (wait) => now >= hostWaitEnds(wait);
     for (const task of due) {
       const wait = hostWaitOf(task), service = services.find((item) => item.name === wait.service);
-      const since = expired(wait) ? Math.max(asked, wait.since + HOST_WAIT_LIMIT_MS) : asked;
+      const since = expired(wait) ? Math.max(asked, hostWaitEnds(wait)) : asked;
       answers.set(task.task_id, service ? this.hostAnswer(service, since) : 'gone');
     }
     if ([...answers.values()].every((answer) => answer === null)) return;
@@ -1503,8 +1539,13 @@ export class Controller {
         const failures = { ...fresh.failures };
         delete failures.hostWait;
         if (answer === 'up' || answer === 'gone') {
-          save({ failures, retry_at: at, last_error: null });
-          ended(answer === 'up' ? 'the service answers ok' : 'the service is no longer configured for this repository');
+          const why = answer === 'up' ? 'the service answers ok' : 'the service is no longer configured for this repository';
+          save({ failures, retry_at: at, last_error: releasedWords(fresh, why) });
+          ended(why);
+        } else if (expired(wait) && !wait.lateAnswerAt && now - (fresh.retry_at ?? 0) > HOST_RECHECK_MS) {
+          // Due for longer than one recheck: nobody asked just before the limit.
+          const late = { ...wait, answer, lateAnswerAt: at };
+          save({ failures: { ...failures, hostWait: late }, retry_at: at + HOST_RECHECK_MS, last_error: this.hostWaitWords(late) });
         } else if (expired(wait)) {
           const reason = `no progress: waited ${HOST_WAIT_LIMIT_MS / 3600_000} hours for the required check service ${wait.service}, which ${answerWords(answer)}`;
           save({ failures, retry_at: null, last_error: `host-unreachable: ${reason}`, blocked: { class: 'stalled', recovery: 'system', reason, at } });
@@ -1518,7 +1559,7 @@ export class Controller {
 
   /** A waiting step's state in words for status: which service, what it last did, and when the wait ends. No address. */
   hostWaitWords(wait) {
-    return `host-unreachable: waiting for check service ${wait.service}, which ${answerWords(wait.answer)}; no run starts, asked again every ${HOST_RECHECK_MS / 60_000} min until ${new Date(wait.since + HOST_WAIT_LIMIT_MS).toISOString()}`;
+    return `host-unreachable: waiting for check service ${wait.service}, which ${answerWords(wait.answer)}; no run starts, asked again every ${HOST_RECHECK_MS / 60_000} min until ${new Date(hostWaitEnds(wait)).toISOString()}`;
   }
 
   /**
@@ -1908,7 +1949,7 @@ export class Controller {
           });
           else if (op.kind === 'verify') verifyBrokerCheck(op);
         }
-      } catch (error) { outcome = { ...outcome, class: 'error', value: undefined, detail: `Code broker denied: ${String(error.message).slice(0, 450)}` }; }
+      } catch (error) { outcome = { ...outcome, class: 'error', value: undefined, detail: `Code broker denied: ${cutText(error.message, 450)}` }; }
     }
     // A runner that never attached its job proves no worker started (runner.mjs): the launch is retried, but it is not
     // one of the task's attempts (maxRetriesPerTask). The repeat guard still stops a launch that keeps failing.
@@ -2266,23 +2307,23 @@ export class Controller {
         const same = mine ? sameFailedInput(mine, attempts.filter((a) => a.id !== op.id)) : null;
         if (same) {
           this.store.journal(ctx.id, 'predictable-repeat', { task: task.task_id, op: op.id, same: same.id }, now);
-          return stop({ class: 'stalled', recovery: 'system', reason: `predictable failure: ${op.id} had the same input as ${same.id} and ended the same way (${cls}); change the task's sources, executor or scope before trying again. Last: ${String(detail).slice(0, 300)}` });
+          return stop({ class: 'stalled', recovery: 'system', reason: `predictable failure: ${op.id} had the same input as ${same.id} and ended the same way (${cls}); change the task's sources, executor or scope before trying again. Last: ${cutText(detail, 300)}` });
         }
       }
       if (cls === 'evidence-unavailable' && failures[cls] >= NO_PROGRESS_LIMIT) {
-        return stop({ class: 'stalled', recovery: 'system', reason: `no progress: ${failures[cls]} evidence-unavailable results; last: ${String(detail).slice(0, 300)}` });
+        return stop({ class: 'stalled', recovery: 'system', reason: `no progress: ${failures[cls]} evidence-unavailable results; last: ${cutText(detail, 300)}` });
       }
       // Launches that never started have their own bound, whatever their details: a host that cannot start workers stops
       // with a reason instead of being retried for ever with alternating launch errors.
       if (counted === 'not-started' && failures[counted] >= NO_PROGRESS_LIMIT) {
         return { state, failures, retry_at: null, last_error: `${cls}: ${detail}`,
-          blocked: { class: 'stalled', recovery: 'system', reason: `no progress: ${failures[counted]} launches in a row never started a worker; last: ${String(detail).slice(0, 300)}`, at: now } };
+          blocked: { class: 'stalled', recovery: 'system', reason: `no progress: ${failures[counted]} launches in a row never started a worker; last: ${cutText(detail, 300)}`, at: now } };
       }
       if (failures.repeat?.count >= NO_PROGRESS_LIMIT) {
-        return stop({ class: 'stalled', recovery: 'system', reason: `no progress: ${failures.repeat.count} identical ${cls} failures; last: ${String(detail).slice(0, 300)}` });
+        return stop({ class: 'stalled', recovery: 'system', reason: `no progress: ${failures.repeat.count} identical ${cls} failures; last: ${cutText(detail, 300)}` });
       }
       if (limits.maxRetriesPerTask !== null && total > limits.maxRetriesPerTask) {
-        return stop({ class: 'stalled', reason: `${total} failed attempts; last ${cls}: ${String(detail).slice(0, 300)}` });
+        return stop({ class: 'stalled', reason: `${total} failed attempts; last ${cls}: ${cutText(detail, 300)}` });
       }
       // A class outside the retry budget (an unavailable host) still waits for the first backoff step, never 0 ms.
       const backoff = this.config.retryBackoffMs;
@@ -2308,7 +2349,7 @@ export class Controller {
     };
     // A worker that left its boundary is never retried on the same provider: the task waits for the owner.
     if (v.violation) return { state: back, retry_at: null, last_error: `violation: ${v.detail}`,
-      blocked: { class: 'B3', reason: `boundary violation on ${op.executor_kind}: ${String(v.detail).slice(0, 300)}`, at: now } };
+      blocked: { class: 'B3', reason: `boundary violation on ${op.executor_kind}: ${cutText(v.detail, 300)}`, at: now } };
     // A routed run whose model the provider refused (MODEL_ROUTING 9, slice R5): that candidate alone waits until a recheck,
     // so the task neither loops on it nor holds the provider's other models; the next choice takes another candidate.
     const refusedModel = v.modelUnavailable && op.routing?.mode === 'auto' ? op.routing.decision?.chosen?.model ?? null : null;
@@ -2497,7 +2538,7 @@ export class Controller {
     } catch (error) {
       if (!(error instanceof WorkListError)) throw error;
       this.raiseBlocker(ctx, decl, { kind: 'work-authorization', class: 'B2', code: error.code,
-        reason: `No new worker started for ${decl.target.repository}: ${String(error.message).slice(0, 400)} (${error.code})`,
+        reason: `No new worker started for ${decl.target.repository}: ${cutText(error.message, 400)} (${error.code})`,
         requestedAction: `Name an open work item you wrote for campaign ${ctx.id} as its authorization, then run: supervisor recheck ${ctx.id}` },
       this.now(), { identity: error.code });
       return false;
@@ -3996,7 +4037,7 @@ export class Controller {
       const binding = this.planBinding(current, task.task_id);
       if (!binding.current) {
         this.raiseBlocker(ctx, decl, { kind: 'plan-integrity', class: 'B2',
-          reason: `No worker dispatched for ${task.task_id}: the approved plan does not verify (${String(binding.problem).slice(0, 400)})`,
+          reason: `No worker dispatched for ${task.task_id}: the approved plan does not verify (${cutText(binding.problem, 400)})`,
           requestedAction: `Restore the plan rows of ${ctx.id} (plan_amendments, task_specs) from a backup of the supervisor store, or cancel the campaign; ${recheckWords(decl, ctx.id)}` },
         this.now(), { identity: binding.problem });
         return null;
@@ -4017,7 +4058,7 @@ export class Controller {
         } catch (error) {
           if (!error?.code) throw error;
           this.raiseBlocker(ctx, decl, { kind: 'local-admission', class: 'B2', code: error.code,
-            reason: `No new worker started for ${this.projectWords(decl)}: ${String(error.message).slice(0, 400)} (${error.code})`,
+            reason: `No new worker started for ${this.projectWords(decl)}: ${cutText(error.message, 400)} (${error.code})`,
             requestedAction: `Confirm this project's rules or approve the plan again in the AIWorks dashboard, ${recheckWords(decl, ctx.id)}` },
           this.now(), { identity: error.code });
           return null;
@@ -4027,7 +4068,7 @@ export class Controller {
         try { governance = projectGovernance(decl.target.repository, this.governanceRoot); }
         catch (error) {
           this.raiseBlocker(ctx, decl, { kind: 'project-governance', class: 'B2',
-            reason: `No new worker dispatched: the governance of ${decl.target.repository} cannot be resolved from the governance checkout (${error.code ? `${error.code}: ` : ''}${String(error.message).slice(0, 400)})`,
+            reason: `No new worker dispatched: the governance of ${decl.target.repository} cannot be resolved from the governance checkout (${error.code ? `${error.code}: ` : ''}${cutText(error.message, 400)})`,
             requestedAction: `Make sure governanceRoot in the supervisor config.json names a current governance provider checkout in which exactly one registry/projects entry declares repository.github ${decl.target.repository}, then run: supervisor recheck ${ctx.id}` }, this.now());
           return null;
         }
@@ -4344,7 +4385,7 @@ export class Controller {
             policy: codePolicy, deniedPaths: [],
             evidenceTexts: [...(task.findings ?? []).map((f) => `${f.description ?? ''} ${f.evidence ?? ''}`), task.last_error ?? ''] });
         } catch (error) {
-          this.raiseBlocker(ctx, decl, { kind: 'research-context', class: 'B2', reason: String(error.message).slice(0, 500),
+          this.raiseBlocker(ctx, decl, { kind: 'research-context', class: 'B2', reason: cutText(error.message, 500),
             requestedAction: 'Repair the pinned code sources or broker configuration, then recheck.' }, this.now());
           return null;
         }
@@ -4359,7 +4400,7 @@ export class Controller {
       if (executor.researchOnly && !codePolicy) {
         try { prompt += researchContext({ gh: this.cmd.gh, git: this.cmd.git, workspace, declaration: decl, task: spec, now: this.now(), revision }); }
         catch (error) {
-          this.raiseBlocker(ctx, decl, { kind: 'research-context', class: 'B2', reason: String(error.message).slice(0, 500),
+          this.raiseBlocker(ctx, decl, { kind: 'research-context', class: 'B2', reason: cutText(error.message, 500),
             requestedAction: 'Restore read-only GitHub evidence access or narrow the declared research sources, then recheck.' }, this.now());
           return null;
         }
@@ -4579,7 +4620,7 @@ export class Controller {
           const key = `${ctx.id}:${task.task_id}:${repairKind}:${task.verified_sha}`;
           const comment = this.publicText(decl, `${integration ? this.integrationBody(decl, spec, task, integration) : this.repairBody(decl, spec, task, repair)}\n\n${github.marker(key)}`);
           if (this.refusedPublication(ctx, decl, spec, fresh, [comment], terms)) return;
-          if (comment.length > BODY_LIMIT) {
+          if (overLimit(comment)) {
             this.raiseBlocker(ctx, decl, { kind: 'publication-size', class: 'B2', reason: `The ${REPAIR_WORDS[repairKind]} repair verification exceeds the GitHub comment limit; nothing was truncated or pushed.`,
               requestedAction: 'Provide an authorized publication format that preserves the verification, then recheck.' }, this.now(),
             { identity: task.task_id });
@@ -4604,14 +4645,14 @@ export class Controller {
           if (!github.findMarkedComment(target)) github.postComment({ ...target, body: comment, bodyFile, terms });
         } else if (spec.deliverable === 'commit') {
           // Over GitHub's body limit, the verification moves to its own marked PR comment: nothing is truncated.
-          const split = this.prBody(decl, spec, task).length > BODY_LIMIT;
+          const split = overLimit(this.prBody(decl, spec, task));
           const body = this.publicText(decl, this.prBody(decl, spec, task, { verificationElsewhere: split }));
           const verification = split ? this.publicText(decl, this.verificationBody(decl, spec, task)) : null;
           const vKey = `${ctx.id}:${task.task_id}:verification:${task.verified_sha}`;
           const title = `${spec.id}: ${spec.title}`;
           // Checked before the push: a refused text leaves nothing on GitHub, not even the branch.
           if (this.refusedPublication(ctx, decl, spec, fresh, [`${branch}\n${title}\n${body}`, verification ?? ''], terms)) return;
-          if (body.length > BODY_LIMIT || (verification && `${verification}\n\n${github.marker(vKey)}`.length > BODY_LIMIT)) {
+          if (overLimit(body) || (verification && overLimit(`${verification}\n\n${github.marker(vKey)}`))) {
             this.raiseBlocker(ctx, decl, { kind: 'publication-size', class: 'B2', reason: 'Even split into a PR body and a verification comment, the verified report exceeds the GitHub limit; nothing was truncated or published.',
               requestedAction: 'Provide an authorized publication format that preserves the verified report, then recheck.' }, this.now(),
             { identity: task.task_id });
@@ -4638,12 +4679,12 @@ export class Controller {
           const key = `${ctx.id}:${task.task_id}:report:${digest}`;
           const target = { gh: this.cmd.gh, repository: decl.target.repository, issue: spec.issue, key };
           // Over GitHub's comment limit, the verification goes in a second marked comment: nothing is truncated.
-          const split = `${this.reportBody(decl, spec, task, digest)}\n\n${github.marker(key)}`.length > BODY_LIMIT;
+          const split = overLimit(`${this.reportBody(decl, spec, task, digest)}\n\n${github.marker(key)}`);
           const body = this.publicText(decl, `${this.reportBody(decl, spec, task, digest, { verificationElsewhere: split })}\n\n${github.marker(key)}`);
           const vTarget = { ...target, key: `${key}:verification` };
           const verification = split ? this.publicText(decl, `${this.verificationBody(decl, spec, task)}\n\n${github.marker(vTarget.key)}`) : null;
           if (this.refusedPublication(ctx, decl, spec, fresh, [body, verification ?? ''], terms)) return;
-          if (body.length > BODY_LIMIT || (verification && verification.length > BODY_LIMIT)) {
+          if (overLimit(body) || (verification && overLimit(verification))) {
             this.raiseBlocker(ctx, decl, { kind: 'publication-size', class: 'B2', reason: 'Even split into a report comment and a verification comment, the verified report exceeds the GitHub limit; nothing was truncated or posted.',
               requestedAction: 'Provide an authorized publication format that preserves the verified report, then recheck.' }, this.now(),
             { identity: task.task_id });
@@ -5065,13 +5106,6 @@ export class Controller {
       if (!waiting.length) {
         status = 'ready';
         control = 'finished';
-        // A step done without known defects settles the not-done follow-ups other campaigns left for the same work.
-        for (const task of tasks) {
-          if (task.state !== 'done' || defectsOf(task)?.length) continue;
-          // Settling is bookkeeping: a refused comment never keeps the campaign from finishing.
-          try { settleSubject(this.store, { subject: subjectLabel(decl, task.task_id), campaignId: ctx.id, taskId: task.task_id, now }); }
-          catch (error) { if (!(error instanceof WorkListError)) throw error; this.store.journal(ctx.id, 'follow-up-settle-refused', { task: task.task_id, code: error.code }, now); }
-        }
         const reportsOnly = decl.tasks.every((task) => task.deliverable === 'report');
         // AW-017: steps AIWorks finished by itself are said as they are, never as passed.
         const notDone = tasks.filter((task) => task.state === 'cancelled' && /^not done:/.test(task.last_error ?? '')).length;
@@ -5371,7 +5405,7 @@ export class Controller {
       const until = choice.retryAt ?? Infinity;
       if (until - since < STALL_ALERT_MS || (record && record.status !== 'resolved')) return;
       const reasons = [...new Set(executorOrder(decl.executor).map(({ kind }) => accountWait(this.store, this.config, kind)?.reason)
-        .filter(Boolean).map((reason) => String(reason).slice(0, 120)))].slice(0, 3);
+        .filter(Boolean).map((reason) => cutText(reason, 120)))].slice(0, 3);
       const when = choice.retryAt ? `at ${new Date(choice.retryAt).toISOString().slice(0, 16).replace('T', ' ')} UTC at the earliest`
         : 'once its account can be used again (a sign-in, or a recheck)';
       this.openBlocker(ctx, decl, { dependency: STALL_DEPENDENCY, cls: 'B4', identity, parents: [],
@@ -5454,7 +5488,8 @@ export class Controller {
         let failure = null;
         this.notificationsInFlight.add(item.key);
         try {
-          try { receipt = await this.notifier.send({ key: item.key, message: item.message, alert: renderAlert(item.message) }); } catch (error) { failure = error; }
+          const message = outsideMessage(item.message);
+          try { receipt = await this.notifier.send({ key: item.key, message, alert: renderAlert(message) }); } catch (error) { failure = error; }
           this.fenced(ctx, () => {
             const at = this.now();
             if (!failure && !live && receipt?.rehearsed === true) {

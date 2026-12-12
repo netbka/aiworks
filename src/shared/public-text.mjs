@@ -1,6 +1,7 @@
 // Privacy rules for text that leaves this computer: staged source and commit messages (scripts/check-public-scope.mjs)
 // and every GitHub publication body (aiworks#8). Findings name a category only; a matched value is never returned.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { BlockList, isIPv4, isIPv6 } from 'node:net';
 import { join, resolve } from 'node:path';
 import { containsKnownSecretValue } from './credential-metadata.mjs';
 
@@ -126,4 +127,80 @@ export function assertPublishable(what, text, options) {
   if (!findings.length) return;
   throw Object.assign(new Error(`${PUBLICATION_REFUSED}: the ${what} was not sent: it contains ${findings.join(', ')}. No matched text is printed.`),
     { code: PUBLICATION_REFUSED, findings });
+}
+
+// Addresses that name a machine on a private network (#158): RFC 1918, shared address space (RFC 6598, which overlay
+// networks use), loopback and link-local; for IPv6 loopback, unique local and link-local. An IPv4-mapped IPv6 address is
+// judged by its IPv4 part. 0.0.0.0, `localhost` and the documentation ranges name no machine and stay.
+const PRIVATE_NETWORKS = new BlockList();
+for (const [network, bits] of [['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16]]) {
+  PRIVATE_NETWORKS.addSubnet(network, bits, 'ipv4');
+}
+for (const [network, bits] of [['::1', 128], ['fc00::', 7], ['fe80::', 10]]) PRIVATE_NETWORKS.addSubnet(network, bits, 'ipv6');
+
+const PORT = String.raw`(?::\d{1,5}(?!\w))?`;
+// Four numbers that are no part of a longer dotted number. `v` or the word "version" right before them marks a version
+// number, unless a port follows; any other four-part version inside a private range cannot be told from an address.
+const IPV4 = new RegExp(String.raw`(?<!\d|\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)(${PORT})`, 'g');
+const VERSION_BEFORE = /(?<![\p{L}\p{N}_])(?:v\.?|(?:version|ver|верси[а-я]+)[\s"'`:=.]{0,3})$/iu;
+// A whole run of hex digits, colons and dots, with a zone and, in brackets, a port (ipv6In says what is in it). It may
+// start right after the single colon of a label (`host:fd00::1`), never inside a word or after `::` (`std::abc`).
+const IPV6 = new RegExp(String.raw`\[([0-9a-f:.]{2,60})(?:%[\w.-]+)?\]${PORT}|(?<![A-Za-z0-9]|::)([0-9a-f:][0-9a-f:.]*)(?:%[\w.-]+)?(?![A-Za-z0-9])`, 'gi');
+// A name under a suffix that only a private network resolves, with the `*.` of a certificate. Its suffix is written in one
+// case (`Acme.Internal` is a code namespace), and the start of a longer name (`settings.local.json`) is no host. The path
+// of a GitHub link is passed over: a file there may end the same way, and the link would break.
+const HOST = new RegExp(String.raw`https:\/\/github\.com\/[\w./%@+~-]*|(?<!\w|[\w)\]]\.)(?:\*\.)?((?:[A-Za-z0-9_](?:[\w-]{0,61}[A-Za-z0-9_])?\.){1,32}(?:lan|LAN|local|LOCAL|internal|INTERNAL|intranet|INTRANET|localdomain|LOCALDOMAIN|corp|CORP|home\.arpa|HOME\.ARPA))(?![A-Za-z0-9]|[_-]\w|\.\w)${PORT}`, 'g');
+// Names every Docker installation has, and first labels that are code or files, never a machine.
+const NO_HOST = /^(?:[a-z]+\.docker\.internal|(?:this|self)\.(?:[\w-]+\.)*(?:local|internal)|(?:config|settings|appsettings|env|process|module|package)\.(?:local|internal))$/i;
+
+const privateIpv6 = (value) => isIPv6(value) && PRIVATE_NETWORKS.check(value, 'ipv6');
+/**
+ * Where a private IPv6 address starts in a run of hex digits, colons and dots, or -1. The run may carry an unbracketed
+ * port, as Node writes a network error (`::1:52341`), which can even look like one more group, and may begin with labels
+ * that happen to be hex (`db:fd00::1`). A run that starts as a global address (2000::/3) is never searched for a private end.
+ */
+function ipv6In(run) {
+  for (let start = 0; ;) {
+    const value = run.slice(start);
+    if (privateIpv6(value) || privateIpv6(value.replace(/[.:]\d{1,5}$/, ''))) return start;
+    const label = /^[0-9a-f]+:(?!:(?!:))/i.exec(value)?.[0];
+    if (!label || /^[23][0-9a-f]{3}:/i.test(label)) return -1;
+    start += label.length;
+  }
+}
+
+/**
+ * `text` with every private, loopback and link-local address, with or without a port, and every local host name replaced
+ * by a placeholder (#158). For text that goes to an outside service only: the GitHub adapter applies it to every field
+ * of every write (adapters/github.mjs rest) and the controller to every owner alert, while the journal and the
+ * database keep the original. Never for committed content, where such an address is usually code. Applying it twice
+ * changes nothing more.
+ */
+export function redactPrivateHosts(text) {
+  return String(text ?? '')
+    .replace(IPV6, (match, bracketed, bare) => {
+      // Prose may end the run with its own `:` or `.`.
+      const run = bracketed ?? bare, end = bracketed ? '' : /(?:(?<!:):|\.+)?$/.exec(run)[0];
+      const start = run.includes(':') ? ipv6In(run.slice(0, run.length - end.length)) : -1;
+      return start < 0 ? match : `${run.slice(0, start)}[private address]${end}`;
+    })
+    .replace(IPV4, (match, address, port, offset, whole) =>
+      !isIPv4(address) || !PRIVATE_NETWORKS.check(address, 'ipv4') || (!port && VERSION_BEFORE.test(whole.slice(Math.max(0, offset - 20), offset)))
+        ? match : '[private address]')
+    // After a single dot it is a file name (`.env.local`), unless its suffix is none a file or a property has.
+    .replace(HOST, (match, name, offset, whole) =>
+      name === undefined || NO_HOST.test(name) || (/(?<!\.)\.$/.test(whole.slice(Math.max(0, offset - 2), offset)) && /\.(?:local|internal)$/i.test(name)) ? match : '[private host]');
+}
+
+/**
+ * The first `max` characters of `text`, `mark` included when it was cut. The cut never falls inside an address or name
+ * redactPrivateHosts would replace: a piece of one (`192.168.7`) would no longer be recognised when the text is published.
+ */
+export function cutText(text, max, mark = '') {
+  const whole = String(text ?? '');
+  if (whole.length <= max) return whole;
+  const near = whole.slice(0, max + 300), shown = redactPrivateHosts(near);
+  let end = max - mark.length;
+  while (end > 0 && !shown.startsWith(redactPrivateHosts(near.slice(0, end)))) end--;
+  return near.slice(0, end) + mark;
 }

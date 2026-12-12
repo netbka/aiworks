@@ -18,7 +18,7 @@ import { backupStatus } from './github-backup.mjs';
 import { effectiveLimits, projectOf, protectedWriteConflicts } from './project-settings.mjs';
 import { operationGateWait } from './gate-slot.mjs';
 import { checkServiceView } from './check-service-caller.mjs';
-import { answerWords, HOST_WAIT_LIMIT_MS, hostWaitOf } from './host-wait.mjs';
+import { answerWords, hostWaitEnds, hostWaitOf } from './host-wait.mjs';
 
 export class CampaignError extends Error {
   constructor(code, message) { super(message); this.name = 'CampaignError'; this.code = code; }
@@ -187,7 +187,8 @@ export function campaignStatus(store, id, now = Date.now(), { releaseStop = fals
   if (c.control === 'finished' && projectRelease.expected?.length && !projectRelease.complete) readiness = 'RELEASE_PENDING';
   const operations = store.openOperations(id);
   const lastEvent = store.get('SELECT seq, kind, at FROM journal WHERE campaign_id = ? ORDER BY seq DESC LIMIT 1', id);
-  const progress = store.get("SELECT MAX(at) AS at FROM journal WHERE campaign_id = ? AND kind != 'lease-acquired'", id);
+  // Settling a cancel is bookkeeping, also long after it (#155): it makes no old work recent.
+  const progress = store.get("SELECT MAX(at) AS at FROM journal WHERE campaign_id = ? AND kind NOT IN ('lease-acquired', 'cancel-settled')", id);
   const legacyWaitUntil = Math.max(0, ...tasks
     .filter((t) => !t.blocked && String(t.last_error ?? '').startsWith('quota:') && t.retry_at > now)
     .map((t) => t.retry_at));
@@ -232,7 +233,7 @@ export function campaignStatus(store, id, now = Date.now(), { releaseStop = fals
     },
     control: c.control,
     // Cancelled work is reported as cancelled: the status stored before the cancel (active, blocked on the owner) is no
-    // longer what the campaign does. The stored row and its history are left as they were.
+    // longer what the campaign does. The supervisor settles the stored row too (controller.mjs endCancelled).
     status: c.control === 'cancelled' ? 'cancelled' : live || ['finished', 'paused', 'cancel-requested'].includes(c.control) ? c.status : 'controller-offline',
     recordedStatus: c.control === 'cancelled' ? 'cancelled' : c.status,
     nextAction: c.next_action,
@@ -430,7 +431,7 @@ export function waitReason(task, { store, campaign: c, tasks, open, held = new M
   const hostWait = hostWaitOf(task);
   if (hostWait) {
     return reason('host-wait', `Waiting for the check service ${hostWait.service}, which ${answerWords(hostWait.answer)}`,
-      `Asked again every 5 minutes without a worker run; ends as not done after ${iso(hostWait.since + HOST_WAIT_LIMIT_MS)}`, task.retry_at);
+      `Asked again every 5 minutes without a worker run; ends as not done after ${iso(hostWaitEnds(hostWait))}`, task.retry_at);
   }
   if (task.retry_at > now) {
     return /^(quota:|waiting for executor availability)/.test(error)

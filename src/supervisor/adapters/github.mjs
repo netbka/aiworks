@@ -3,9 +3,9 @@
 // outcome reconciles instead of duplicating (no exactly-once promise).
 // Every call is REST (gh api), never GraphQL: the account's GraphQL quota is shared with the
 // dashboard and other tools, and a spent quota must not stall publication (AIWorks).
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { assertNoWorkflowChange, exec, execBounded } from './git.mjs';
-import { assertPublishable } from '../../shared/public-text.mjs';
+import { assertPublishable, redactPrivateHosts } from '../../shared/public-text.mjs';
 
 // The bound of one asynchronous read (restAsync) when its caller gives none, as the blocking reads have.
 const READ_MS = 30_000;
@@ -45,10 +45,12 @@ export function rateLimitReset({ status, headers, body }, stderr = '', now = Dat
 /**
  * One REST call; returns the parsed JSON body or throws (RateLimitError for a rate-limit refusal). A write also needs
  * `local` ({ git, repoPath, base, head }) when it publishes code (a pull request or a merge): the change must not touch
- * .github/workflows. Comments and issue updates change no code and need none.
+ * .github/workflows. Comments and issue updates change no code and need none. Every write goes through here, so this is
+ * where private addresses and local host names leave its text (publicFields): a new caller is covered without asking for it.
  */
 export function rest(gh, what, args, { timeoutMs, local } = {}) {
   const { method, route } = requestScope(args);
+  let sent = args;
   if (!['GET', 'HEAD'].includes(method)) {
     const repository = /^repos\/([^/]+\/[^/]+)\//.exec(route ?? '')?.[1];
     // The Actions setting is not read and never blocks a write (owner directive 2 November 2026); the ban is this allow-list.
@@ -62,8 +64,33 @@ export function rest(gh, what, args, { timeoutMs, local } = {}) {
     }
     // A pull request or merge publishes code: it must not add or change a workflow file (comments and issue updates need no check).
     if (method === 'PUT' || method === 'POST' && /\/pulls$/.test(route)) assertNoWorkflowChange(local ?? {});
+    sent = publicFields(args);
   }
-  return answer(what, exec(gh, ['api', '--include', ...args], { timeoutMs }));
+  return answer(what, exec(gh, ['api', '--include', ...sent], { timeoutMs }));
+}
+
+// Fields GitHub reads as an identifier or a fixed word, never as text: changing one would change what the call does.
+const IDENTIFIER_FIELDS = new Set(['head', 'base', 'sha', 'state', 'state_reason', 'merge_method']);
+
+/**
+ * The arguments of a write with every text field passed through redactPrivateHosts (#158). The publication checks refuse
+ * a text before this point; an address alone never refuses one, since that would stall a delivery over ordinary prose.
+ * A field read from a file (`body=@file`) has that file rewritten: it is the caller's send buffer, not a record.
+ */
+function publicFields(args) {
+  const sent = [...args];
+  for (let index = 0; index < sent.length; index++) {
+    const flag = sent[index];
+    if (!['--method', '-X', '-f', '-F', '--field', '--raw-field'].includes(flag)) continue;
+    const field = sent[++index], at = field.indexOf('='), name = field.slice(0, at), value = field.slice(at + 1);
+    if (flag === '--method' || flag === '-X' || IDENTIFIER_FIELDS.has(name)) continue;
+    if (at < 1) throw developmentRefusal('a GitHub write field must be name=value');
+    if (['-F', '--field'].includes(flag) && value.startsWith('@')) {
+      const text = readFileSync(value.slice(1), 'utf8'), shown = redactPrivateHosts(text);
+      if (shown !== text) writeFileSync(value.slice(1), shown, 'utf8');
+    } else sent[index] = `${name}=${redactPrivateHosts(value)}`;
+  }
+  return sent;
 }
 
 /**
@@ -291,7 +318,8 @@ ${body}`, { repository, terms });
   return created.html_url;
 }
 
-export const marker = (key) => `<!-- aiworks:${key} -->`;
+// As the write sends it (publicFields), so a lookup finds the comment whatever its campaign id looks like.
+export const marker = (key) => redactPrivateHosts(`<!-- aiworks:${key} -->`);
 
 /** URL of the comment carrying this marker, or null. */
 export function findMarkedComment({ gh, repository, issue, key }) {

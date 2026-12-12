@@ -16,6 +16,7 @@
 import { createHash } from 'node:crypto';
 import { canonicalJson } from './campaign.mjs';
 import { redact } from './owner-intervention.mjs';
+import { redactPrivateHosts } from '../shared/public-text.mjs';
 import { containsKnownSecretValue } from '../shared/credential-metadata.mjs';
 import { telegramTransport } from './alert-telegram.mjs';
 import { isAbsolute } from 'node:path';
@@ -220,6 +221,13 @@ export function configuredTransport(config, { store, now = () => Date.now(), res
 
 const LABEL = { B2: 'Action required', B3: 'Decision required', B4: 'External wait', B5: 'Incident' };
 const line = (text, max = 300) => redact(text, max) || null;
+/**
+ * An outbox message as it may leave this computer: every text in it without private addresses and local host names (#158).
+ * The controller hands a transport nothing else, so a new transport is covered too; the stored message keeps its words.
+ */
+export const outsideMessage = (value) => (typeof value === 'string' ? redactPrivateHosts(value)
+  : Array.isArray(value) ? value.map(outsideMessage)
+    : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).map(([key, item]) => [key, outsideMessage(item)])) : value);
 /**
  * The alert a transport is given for one outbox message: a title, short lines and buttons. Every text is redacted again
  * and bounded. Buttons are dashboard addresses on this computer (and the tracking link the message already names);
