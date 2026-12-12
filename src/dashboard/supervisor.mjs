@@ -1384,7 +1384,7 @@ export function supervisorSnapshot(dataDir, now = Date.now(), { since, textCheck
       settledViews.set(slot, { key, view: structuredClone(view) });
       return view;
     });
-    const activity = store.all("SELECT seq, campaign_id, at, kind, detail FROM journal WHERE kind NOT IN ('event-dashboard-command', 'lease-acquired') ORDER BY seq DESC LIMIT 80").map((item) =>
+    const activity = store.all("SELECT seq, campaign_id, at, kind, detail FROM journal WHERE kind NOT IN ('event-dashboard-command', 'lease-acquired', 'cancel-settled') ORDER BY seq DESC LIMIT 80").map((item) =>
       publicEvent(item, typeof item.detail?.op === 'string' ? store.get('SELECT * FROM operations WHERE id = ?', item.detail.op) : null));
     const recent = recentEvents(store, since, now);
     const releases = recordedReleases(store, { config: readConfig(dataDir), stop: releaseStopped(dataDir), now });

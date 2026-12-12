@@ -5,6 +5,7 @@
 // credential.
 import { createHash } from 'node:crypto';
 import { containsSecret } from './coordinator.mjs';
+import { isLocalTarget } from './local-candidates.mjs';
 import { trustsLocalMain } from './self-hosting.mjs';
 
 export const KINDS = Object.freeze(['finding', 'decision', 'review', 'task', 'note']);
@@ -221,63 +222,86 @@ const openSubjectItem = (store, subject) => present(store) && store.get(`SELECT 
   AND state = 'open' AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?) AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)
   ORDER BY number LIMIT 1`, subject, `${FOLLOW_UP}:${NOT_DONE}`);
 
-/** Close one not-done follow-up as settled by a step of another campaign that finished the same work. */
-function settleBy(store, { number, campaignId, taskId, now }) {
-  addComment(store, { number, idempotencyKey: `settled:${campaignId}:${taskId}`, authorKind: 'supervisor', now,
-    body: `Settled: the same work finished in campaign ${campaignId}, step ${taskId}.` });
-  setItemState(store, { number, state: 'closed', now });
-}
-
-/**
- * A step finished done: the open not-done follow-ups of the same subject from other campaigns are settled by it. Each is
- * closed with one comment naming the campaign that finished the work. Known-defect follow-ups stay open: a later pass
- * of the same work does not show their defects were fixed. Returns the closed item numbers.
- */
-export function settleSubject(store, { subject, campaignId, taskId, now }) {
-  if (!subject || !present(store)) return [];
-  const rows = store.all(`SELECT number FROM work_items WHERE kind = 'task' AND author_kind = 'supervisor' AND state = 'open'
-    AND (campaign_id IS NULL OR campaign_id <> ?) AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)
-    AND EXISTS (SELECT 1 FROM json_each(labels) WHERE value = ?)`, campaignId, subject, `${FOLLOW_UP}:${NOT_DONE}`);
-  for (const { number } of rows) settleBy(store, { number, campaignId, taskId, now });
-  return rows.map((row) => row.number);
-}
-
 // The journal entries that make a step done: a published result, a merge, a local candidate.
 const DONE_KINDS = ['published', 'merged', 'candidate-recorded'];
+const DONE_IN = DONE_KINDS.map(() => '?').join(', ');
 
 /**
- * A not-done follow-up just recorded (#152) whose work a step of another campaign already finished: settleSubject ran when
- * that step finished, before this item existed, so it is settled here. The twin must be done without known defects, have
- * the same subject, and have become done (its first `published`, `merged` or `candidate-recorded` entry) no earlier than
- * the registration of this campaign and of the campaign the item belongs to. A step done before a campaign was registered
- * is what that campaign was registered to do again, so it never settles it. A commit step is done once published, and
- * AIWorks never merges a cancelled campaign's pull request, so a twin in a cancelled campaign (or one being cancelled)
- * counts only when its verified head is recorded as merged. Returns the twin { campaignId, taskId } that closed the item,
- * or null.
+ * The steps of other campaigns that did the work of an open not-done follow-up (#152): done without known defects, with
+ * the item's subject, and done (the first `published`, `merged` or `candidate-recorded` entry) no earlier than the
+ * registration of every campaign the item was recorded for. A step done before a campaign was registered is what that
+ * campaign was registered to do again, so it never counts. Known-defect follow-ups have no twins: a later pass of the same
+ * work does not show their defects were fixed.
+ *
+ * Done is not landed (#157): a commit step is done once its pull request is published, and that pull request may never
+ * merge. `landed` says how the work reached its place, from the store alone, or is null while nothing recorded shows it:
+ * - a report has no merge, so it landed once done. One in a cancelled campaign (or one being cancelled) is no twin;
+ * - a commit landed once its verified head is recorded as merged (`merged`, also into trusted local main, or
+ *   `merged-outside`), whatever became of its campaign since;
+ * - a commit of a project without GitHub landed once that revision was applied to the project's folder (AW-018).
+ * A commit whose `landed` is null may still be in its base, merged by hand where AIWorks merges nothing: settleTwinsPass
+ * (settle-twins.mjs) reads the base for it. Returns [{ campaignId, taskId, sha, declaration, landed }], oldest campaign first.
  */
-export function settleDoneTwin(store, { number, subject, campaignId, now }) {
-  if (!subject || !present(store)) return null;
-  const found = item(store, number);
-  if (found?.state !== 'open' || !found.labels.includes(subject) || !found.labels.includes(`${FOLLOW_UP}:${NOT_DONE}`)) return null;
-  const campaigns = [...new Set([campaignId, found.campaign_id].filter(Boolean))].map((id) => store.get('SELECT created_at, declaration FROM campaigns WHERE id = ?', id));
-  if (campaigns.some((c) => !Number.isSafeInteger(c?.created_at))) return null;
-  const since = Math.max(...campaigns.map((c) => c.created_at));
-  const target = campaigns[0].declaration?.target?.repository ?? campaigns[0].declaration?.target?.projectId ?? null;
-  if (!target) return null;
-  // Only steps of the same target that became done since then; their declarations are read only for those few.
-  const kinds = DONE_KINDS.map(() => '?').join(', ');
-  const doneSince = `FROM journal j WHERE j.campaign_id = t.campaign_id AND j.kind IN (${kinds}) AND json_extract(j.detail, '$.task') = t.task_id`;
-  const rows = store.all(`SELECT t.campaign_id, t.task_id, t.verification, c.declaration FROM tasks t JOIN campaigns c ON c.id = t.campaign_id
-    WHERE t.state = 'done' AND t.campaign_id NOT IN (?, ?)
-    AND (c.control NOT IN ('cancelled', 'cancel-requested') OR EXISTS (SELECT 1 FROM journal m WHERE m.campaign_id = t.campaign_id
-      AND m.kind IN ('merged', 'merged-outside') AND json_extract(m.detail, '$.task') = t.task_id AND json_extract(m.detail, '$.sha') = t.verified_sha))
-    AND coalesce(json_extract(c.declaration, '$.target.repository'), json_extract(c.declaration, '$.target.projectId')) = ?
-    AND EXISTS (SELECT 1 ${doneSince}) AND NOT EXISTS (SELECT 1 ${doneSince} AND j.at < ?)
-    ORDER BY c.created_at, t.campaign_id, t.ord`, campaignId, found.campaign_id ?? campaignId, target, ...DONE_KINDS, ...DONE_KINDS, since);
-  const twin = rows.find((row) => !row.verification?.knownDefects?.length && subjectLabel(row.declaration, row.task_id) === subject);
-  if (!twin) return null;
-  store.tx(() => settleBy(store, { number, campaignId: twin.campaign_id, taskId: twin.task_id, now }));
-  return { campaignId: twin.campaign_id, taskId: twin.task_id };
+export function doneTwins(store, number) {
+  const found = item(store, number), subject = found?.labels.find((label) => label.startsWith(`${SUBJECT}:`));
+  if (found?.state !== 'open' || !subject || !found.labels.includes(`${FOLLOW_UP}:${NOT_DONE}`)) return [];
+  // The campaign that filed the item and each one that reported the same work not done again (followUp).
+  const ids = [...new Set([found.campaign_id, ...comments(store, number).filter((c) => c.idempotency_key.startsWith('again:')).map((c) => c.idempotency_key.split(':')[1])])];
+  const registered = ids.map((id) => store.get('SELECT created_at FROM campaigns WHERE id = ?', id)?.created_at);
+  if (!registered.every(Number.isSafeInteger)) return [];
+  // Only steps that became done since then, so their rows changed since then too (read first: cheap). The subject names the target.
+  const doneEntry = `FROM journal j WHERE j.campaign_id = t.campaign_id AND j.kind IN (${DONE_IN}) AND json_extract(j.detail, '$.task') = t.task_id`;
+  const since = Math.max(...registered);
+  return store.all(`SELECT t.campaign_id, t.task_id, t.verified_sha, t.verification, c.control, c.authorization_version FROM tasks t JOIN campaigns c ON c.id = t.campaign_id
+    WHERE t.state = 'done' AND t.updated_at >= ? AND t.campaign_id NOT IN (${ids.map(() => '?').join(', ')})
+    AND EXISTS (SELECT 1 ${doneEntry}) AND NOT EXISTS (SELECT 1 ${doneEntry} AND j.at < ?)
+    ORDER BY c.created_at, t.campaign_id, t.ord`, since, ...ids, ...DONE_KINDS, ...DONE_KINDS, since)
+    .filter((row) => !row.verification?.knownDefects?.length && subjectOf(store, row) === subject)
+    .flatMap((row) => {
+      const { declaration } = store.campaign(row.campaign_id);
+      const twin = { campaignId: row.campaign_id, taskId: row.task_id, sha: row.verified_sha, declaration };
+      if (declaration.tasks.find((task) => task.id === row.task_id).deliverable === 'commit') return [{ ...twin, landed: landedCommit(store, twin) }];
+      return ['cancelled', 'cancel-requested'].includes(row.control) ? [] : [{ ...twin, landed: 'its report is recorded' }];
+    });
+}
+
+// Subjects by step, in memory: a declaration changes only with a higher authorization version (campaignStart), and reading
+// every declaration again on each pass would hold the tick.
+const subjects = new WeakMap();
+function subjectOf(store, { campaign_id: campaignId, task_id: taskId, authorization_version: version }) {
+  if (!subjects.has(store)) subjects.set(store, new Map());
+  const known = subjects.get(store), key = `${campaignId}/${taskId}/${version}`;
+  if (!known.has(key)) known.set(key, subjectLabel(store.campaign(campaignId)?.declaration, taskId));
+  return known.get(key);
+}
+
+/** How the store shows that a done commit step's verified revision reached its place (doneTwins), or null. */
+function landedCommit(store, { campaignId, taskId, sha, declaration }) {
+  if (!SHA.test(sha ?? '')) return null;
+  if (isLocalTarget(declaration)) {
+    return store.get("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'local_applies'")
+      && store.get("SELECT 1 AS applied FROM local_applies WHERE campaign_id = ? AND task_id = ? AND sha = ? AND last_outcome = 'applied'", campaignId, taskId, sha)
+      ? `its checked revision \`${sha}\` was applied to the project's folder` : null;
+  }
+  return store.get(`SELECT 1 AS merged FROM journal WHERE campaign_id = ? AND kind IN ('merged', 'merged-outside')
+    AND json_extract(detail, '$.task') = ? AND json_extract(detail, '$.sha') = ?`, campaignId, taskId, sha)
+    ? `its verified head \`${sha}\` was merged` : null;
+}
+
+/**
+ * Close one not-done follow-up as settled by a twin whose work landed; `landed` is how, for the comment. The twin is read
+ * again in the same transaction, so a step that moved on since closes nothing. One comment names it. Returns whether the
+ * item was closed now.
+ */
+export function settleByTwin(store, { number, campaignId, taskId, sha, landed, now }) {
+  return store.tx(() => {
+    const twin = doneTwins(store, number).find((row) => row.campaignId === campaignId && row.taskId === taskId && row.sha === sha);
+    if (!twin || !landed) return false;
+    addComment(store, { number, idempotencyKey: `settled:${campaignId}:${taskId}`, authorKind: 'supervisor', now,
+      body: `Settled: the same work finished in campaign ${campaignId}, step ${taskId}; ${landed}.` });
+    setItemState(store, { number, state: 'closed', now });
+    return true;
+  });
 }
 
 /**

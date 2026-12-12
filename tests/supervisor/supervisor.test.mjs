@@ -247,9 +247,8 @@ test('AW-017: an owner-reserved result without a suggestion blocks only that tas
   assert.equal(env.calls().filter((c) => c.role === 'implement').length, 3);
 });
 
-test('cancel terminates the exact owned in-flight run and records it', { skip: skipWithoutSqlite }, async (t) => {
-  const decl = declaration({ tasks: [declaration().tasks[0]] });
-  const { m, store, controller, env, id } = await setup(t, { decl, scenario: { implement: ['hang'] } });
+test('cancel terminates the exact owned in-flight run, records it and ends the steps not done, also for a campaign an earlier version cancelled', { skip: skipWithoutSqlite }, async (t) => {
+  const { m, store, controller, env, id } = await setup(t, { scenario: { implement: ['hang'] } });
   await runUntil(controller, store, id, () => env.calls().length === 1);
   m.campaignCancel(store, id, 'owner cancel');
   const cancelled = await runUntil(controller, store, id, (c) => c.control === 'cancelled');
@@ -257,6 +256,22 @@ test('cancel terminates the exact owned in-flight run and records it', { skip: s
   const op = store.get('SELECT * FROM operations WHERE campaign_id = ?', id);
   assert.equal(op.state, 'abandoned');
   assert.equal(m.campaignStatus(store, id).readiness, 'CANCELLED');
+  const settled = () => [store.campaign(id).status, ...store.tasks(id).map((task) => task.state)];
+  assert.deepEqual(settled(), ['cancelled', 'cancelled', 'cancelled']);
+
+  // As an earlier version left it: only the control says cancelled. The next start settles it and does nothing else.
+  store.run("UPDATE campaigns SET status = 'blocked-owner-decision' WHERE id = ?", id);
+  store.run("UPDATE tasks SET state = 'pending', blocked = ?, last_error = 'stalled: earlier stop' WHERE campaign_id = ? AND task_id = 'T1'", JSON.stringify({ class: 'B3', reason: 'asks' }), id);
+  store.run("UPDATE tasks SET state = 'verified' WHERE campaign_id = ? AND task_id = 'T2'", id);
+  const effects = () => [store.all('SELECT * FROM operations'), store.all('SELECT * FROM outbox'), store.all('SELECT * FROM owner_notifications'),
+    store.all('SELECT * FROM work_items'), env.calls(), env.ghCalls()];
+  const before = effects();
+  await new m.Controller({ store, config: { ...env.config, ownerIntervention: { enabled: true } }, dataDir: env.dataDir, now: () => Date.now() + 3_600_000, fault: null }).tick();
+  assert.deepEqual(settled(), ['cancelled', 'cancelled', 'cancelled']);
+  assert.deepEqual(effects(), before, 'no run, publication, comment, alert or follow-up');
+  const kept = store.all("SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'cancel-settled' ORDER BY seq", id).at(-1).detail;
+  assert.deepEqual([kept.status, kept.steps.map((step) => [step.task, step.state, step.blocked?.class ?? null])],
+    ['blocked-owner-decision', [['T1', 'pending', 'B3'], ['T2', 'verified', null]]], 'what it was is kept');
 });
 
 test('claude output classification covers the failure classes', { skip: skipWithoutSqlite }, async () => {
