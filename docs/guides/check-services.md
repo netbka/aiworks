@@ -4,7 +4,7 @@ A check service can run an additional check of an exact published commit on anot
 
 Code: src/supervisor/check-services.mjs holds the settings, client and exact-revision result validation; src/supervisor/check-service-caller.mjs is the authorized caller that offers verified commits (see [Offering verified commits](#offering-verified-commits)). The gate helper does not offer jobs, accept a remote result as its local exit, or cancel service jobs. Existing configuration and historical receipts remain intact.
 
-The caller offers only the exact commit a verifier accepted, once that commit is on origin (or, for a service with `"sources": true`, as a bundle). The client checks service health, polls its own job and bounds its waits. A missing, busy, unreachable or unsuitable service is no barrier to the local checks, publication or merge. An offered job is never duplicated merely because a local gate starts or the supervisor restarts.
+The caller offers only the exact commit a verifier accepted, once that commit is on origin (or, for a service with `"sources": true`, as a bundle). The client checks service health, polls its own job and bounds its waits. A missing, busy, unreachable or unsuitable service is no barrier to the local checks, publication or merge. One exception concerns a step, not an offer: when a worker's own result says its task needs a listed service that did not answer, and the supervisor proves that service unreachable, the step waits for it, without a run and for at most 24 hours ([SUPERVISOR.md](../SUPERVISOR.md), "Required test host unreachable"). An offered job is never duplicated merely because a local gate starts or the supervisor restarts.
 
 ## Which answers count
 
