@@ -7,6 +7,7 @@ import { normalizedUsage, providerTokens } from '../token-usage.mjs';
 
 import Ajv from 'ajv';
 import { DEVELOPMENT_DENIED } from '../development-policy.mjs';
+import { cutText } from '../../shared/public-text.mjs';
 
 const SHA = '^[0-9a-f]{40}$';
 // A verifier citation names where a rule is written: a reference in the task reference grammar (SCOPED_READING sections 3
@@ -514,7 +515,7 @@ export function classify({ role, run, stdoutText, stderrText, expect, now }) {
   }
   if (run.exitCode !== 0 || run.signal) return { ...base, class: 'error', detail: 'agent did not exit successfully' };
   if (!out) return { ...base, class: run.exitCode === 0 ? 'exit-without-result' : 'error', detail: 'no JSON result on stdout' };
-  if (out.is_error) return { ...base, class: 'error', detail: `${out.subtype ?? 'error'}: ${String(out.result ?? '').slice(0, 300)}` };
+  if (out.is_error) return { ...base, class: 'error', detail: `${out.subtype ?? 'error'}: ${cutText(out.result, 300)}` };
   if (out.structured_output === undefined || out.structured_output === null) {
     return { ...base, class: 'exit-without-result', detail: 'normal exit without a structured terminal result' };
   }

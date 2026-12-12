@@ -87,7 +87,8 @@ test('a proven unreachable required test host waits without paid runs, and runs 
 
   // A wait never holds the step, its campaign and its files for ever: after a day the host is asked once more, however old
   // the last answer is, and a step whose host is still not ok stops for AW-017 to end, without a run.
-  tasks.set('T1', { ...task, failures: { ...task.failures, hostWait: { ...task.failures.hostWait, since: ctl.now() } } });
+  const waiting = () => ({ ...task, retry_at: ctl.now() + HOST_WAIT_LIMIT_MS, failures: { ...task.failures, hostWait: { ...task.failures.hostWait, since: ctl.now() } } });
+  tasks.set('T1', waiting());
   let asked = 0;
   ctl.probeHost = async () => { asked++; return 'refused'; };
   advance(HOST_WAIT_LIMIT_MS);
@@ -98,6 +99,18 @@ test('a proven unreachable required test host waits without paid runs, and runs 
   assert.equal(asked, 1);
   assert.equal(tasks.get('T1').blocked?.class, 'stalled', 'the wait ended');
   assert.deepEqual(await dispatched(), [], 'and bought no run');
+
+  // #159: after a long downtime this computer may not be ready itself, so one not-ok answer does not end the step; the
+  // second one, after another restart and a gap as long, does: restarts never put the end off twice.
+  tasks.set('T1', waiting());
+  for (const [answers, ended] of [[1, false], [2, true]]) {
+    advance(3 * HOST_WAIT_LIMIT_MS);
+    for (const memory of [ctl.hostHolds, ctl.hostAsks, ctl.hostProbes]) memory.clear();
+    ctl.recheckHostWaits({ id: 'c' });
+    await settle();
+    ctl.recheckHostWaits({ id: 'c' });
+    assert.equal(tasks.get('T1').blocked?.class === 'stalled', ended, `${answers} not-ok answer(s) after a gap`);
+  }
 
   // A host that keeps going away cannot buy unbounded paid runs: the step stops at the no-progress limit.
   let again = { task_id: 'T1', state: 'pending', failures: {} };

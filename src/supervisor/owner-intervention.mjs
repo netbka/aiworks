@@ -2,6 +2,7 @@
 // fingerprint, deduplicate and recheck B2-B5 blockers and to record what an owner notification would say.
 // Nothing here reads credentials or talks to a network: the transport here is the no-op one below.
 import { createHash } from 'node:crypto';
+import { cutText } from '../shared/public-text.mjs';
 
 // B0 (transient) and B1 (agent-resolvable) are handled by retry, backoff and fallback; they never create a
 // blocker record or an owner notification.
@@ -51,7 +52,7 @@ export function redact(text, max = 500) {
   let out = String(text ?? '');
   for (const [pattern, replacement] of PATTERNS) out = out.replace(pattern, replacement);
   out = out.replace(/\s+/g, ' ').trim();
-  return out.length > max ? `${out.slice(0, max - 1)}…` : out;
+  return cutText(out, max, '…');
 }
 
 /** §7 default fingerprint: project + environment + dependency + blocker-class + failure-identity, over redacted text. */

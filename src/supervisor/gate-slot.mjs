@@ -56,7 +56,7 @@ const identitySame = (a, b) => a?.pid === b?.pid && a?.creationTime === b?.creat
 const maybeAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } };
 
 export class GateSlotStore {
-  constructor(root = gateHost().root, { readOnly = false } = {}) {
+  constructor(root = gateHost().root, { readOnly = false, busyMs = 1000 } = {}) {
     this.root = resolve(root);
     const file = join(this.root, 'slot.sqlite');
     let present = true;
@@ -65,7 +65,9 @@ export class GateSlotStore {
     if (!readOnly) mkdirSync(this.root, { recursive: true });
     this.db = new DatabaseSync(file, { readOnly });
     try {
-    this.db.exec(`PRAGMA busy_timeout=${readOnly ? 0 : 1000}`);
+    // A commit locks readers out for a moment. A reader that does not wait takes a passed gate for one that never finished,
+    // and the controller then refuses the verifier's acceptance (work item #160).
+    this.db.exec(`PRAGMA busy_timeout=${busyMs}`);
     if (!readOnly) this.db.exec(`PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS slot (id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL, owner TEXT);
       CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, checkout_key TEXT NOT NULL, head TEXT NOT NULL,

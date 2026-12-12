@@ -11,9 +11,10 @@
 // The step then waits with no run (controller `failures.hostWait`) and the same /health is asked again every
 // HOST_RECHECK_MS, as the check-service caller does for a service that may come back. Only an `ok` health releases it. A
 // wait lasts at most HOST_WAIT_LIMIT_MS: then the host is asked once more and, still not ok, the step ends as not done
-// with a follow-up (AW-017), so it never holds its campaign or its files for ever. Runs that end this way have their own
-// bound (NO_PROGRESS_LIMIT in the controller), so a host that comes and goes buys neither unbounded paid runs nor an
-// unbounded row of waits. The probe never submits a job; a service that declares `auth` gets its credential from
+// with a follow-up (AW-017), so it never holds its campaign or its files for ever. When nobody asked just before that
+// moment (the supervisor was down), it takes two not-ok answers HOST_RECHECK_MS apart (#159). Runs that end this way have
+// their own bound (NO_PROGRESS_LIMIT in the controller), so a host that comes and goes buys neither unbounded paid runs
+// nor an unbounded row of waits. The probe never submits a job; a service that declares `auth` gets its credential from
 // the controller's own config.json, as the check-service caller sends it, and no message or record ever holds it.
 import { isAbsolute, resolve } from 'node:path';
 import { checkServiceSettings, remoteGateHttp, serviceCredentialHeadersAsync } from './check-services.mjs';
@@ -99,3 +100,14 @@ export const hostWaitOf = (task) => {
   const wait = task?.failures?.hostWait;
   return wait && typeof wait === 'object' && typeof wait.service === 'string' ? wait : null;
 };
+
+/** From when on a not-ok answer ends the wait: its limit, or one recheck after the one late answer (`lateAnswerAt`). */
+export const hostWaitEnds = (wait) => Math.max(wait.since + HOST_WAIT_LIMIT_MS, (wait.lateAnswerAt ?? 0) + HOST_RECHECK_MS);
+
+/**
+ * The last_error of a step released from its wait. Kept, not cleared, so that the next worker is told of the earlier run
+ * and keeps its committed work, as after any retry (controller baseNote). The count makes each such prompt its own: an
+ * identical one would be refused as a predictable repeat (failure-review.mjs sameFailedInput). Names no address.
+ */
+export const releasedWords = (task, why) =>
+  `host-unreachable: run ${task.failures?.['host-unreachable'] ?? 1} could not reach check service ${hostWaitOf(task)?.service}; ${why}`;

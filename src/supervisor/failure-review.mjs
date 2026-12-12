@@ -9,6 +9,7 @@
 // is sorted too, and listed as unexplained when no cause covers it.
 import { createHash } from 'node:crypto';
 import { resultText } from './host-wait.mjs';
+import { cutText } from '../shared/public-text.mjs';
 
 const MAX_EXTRA = 24;
 const MAX_SYMBOLS = 8;
@@ -144,7 +145,7 @@ export function reviewStoppedStep(attempts) {
   const causes = new Map(), unexplained = [];
   const cause = (code, prevention, id, evidence) => {
     const entry = causes.get(code) ?? { code, prevention, attempts: [], evidence: [] };
-    entry.attempts.push(id); if (evidence) entry.evidence.push(String(evidence).slice(0, 300));
+    entry.attempts.push(id); if (evidence) entry.evidence.push(cutText(evidence, 300));
     causes.set(code, entry);
   };
   attempts.forEach((attempt, index) => {
