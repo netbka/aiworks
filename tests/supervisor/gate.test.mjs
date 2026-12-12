@@ -58,7 +58,7 @@ const waitFast = (dir, ...more) => gate(dir, 'wait', '--poll-seconds', '0.1', ..
 // A process id whose process has ended.
 const ended = () => spawnSync(process.execPath, ['-e', '']).pid;
 
-test('a gate that passes: wait returns its exit code and the final summary block, and every file it wrote is a .log', native, (t) => {
+test('a gate that passes: wait returns its exit code and the final summary block, and every file it wrote is a .log', native, async (t) => {
   const dir = workdir(t);
   const started = gate(dir, 'start', 'node', 'pass.mjs');
   assert.equal(started.code, 0);
@@ -69,6 +69,15 @@ test('a gate that passes: wait returns its exit code and the final summary block
   const store = new GateSlotStore(HOST);
   try { assert.equal(store.snapshot().owner, null, 'the slot is released only after completion'); }
   finally { store.close(); }
+  // Another gate's commit locks the shared record for a moment: the passed gate must not read as one that never finished.
+  const { readGateRun } = await import('../../src/supervisor/gate.mjs');
+  const writer = spawn(process.execPath, ['-e', `const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(process.argv[1]);
+    db.exec('BEGIN EXCLUSIVE'); console.log('locked'); setTimeout(() => db.exec('COMMIT'), 300);`, join(HOST, 'slot.sqlite')],
+  { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  const closed = new Promise((done) => writer.once('close', done));
+  await new Promise((done) => writer.stdout.once('data', done));
+  assert.equal(readGateRun(dir).exit, '0', 'a passed gate stays passed while another gate commits');
+  assert.equal(await closed, 0);
 });
 
 test('a gate that fails: wait reports its exit code and exits 1', native, (t) => {
