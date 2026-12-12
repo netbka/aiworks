@@ -727,7 +727,8 @@ async function run(id, command) {
   const deadline = Date.now() + 120 * 60_000;
   try {
     if (!identity.creationTime || !POWERSHELL) throw new Error('gate custody unavailable');
-    store = new GateSlotStore();
+    // This process does nothing else, and a write it gives up on loses the gate's result: it waits longer for the record.
+    store = new GateSlotStore(undefined, { busyMs: 30_000 });
     if (!store.bind(id, identity)) throw new Error('gate request already belongs to another process');
     writeFileSync(GATE_FILES.pid, String(process.pid) + '\n');
     const request = store.request(id);
