@@ -40,6 +40,9 @@ test('a not-done step whose head is merged later closes its follow-up, also a co
   campaignStart(store, sameWork('camp-first', 607), now);
   campaignStart(store, sameWork('camp-twin', 608), now);
   campaignStart(store, sameWork('camp-twin-unmerged', 609), now);
+  // And one whose base branch no longer exists on the remote; its base is the first to be read.
+  const gone = sameWork('camp-gone', 610);
+  campaignStart(store, { ...gone, target: { ...gone.target, baseBranch: 'feature-gone' } }, now);
   await controller.tick();
 
   const heads = {}, unresolved = ['E', 'D', 'P'];
@@ -87,7 +90,7 @@ test('a not-done step whose head is merged later closes its follow-up, also a co
   for (const op of Object.values(ops)) store.updateOperation(op.id, { state: 'finished' }, now);
   const first = { id: 'camp-first', generation: controller.held.get('camp-first') };
   controller.fenced(first, () => controller.settleStopped(first, store.task('camp-first', 'F1'), 'stalled', now));
-  for (const [id, sha, pull] of [['camp-twin-unmerged', heads.K, 8], ['camp-twin', heads.T, 7]]) {
+  for (const [id, sha, pull] of [['camp-gone', heads.K, 9], ['camp-twin-unmerged', heads.K, 8], ['camp-twin', heads.T, 7]]) {
     store.patch('tasks', { campaign_id: id, task_id: 'F1' }, store.task(id, 'F1').version,
       { state: 'done', head_sha: sha, verified_sha: sha, pr_url: `https://github.com/example-org/sampleapp/pull/${pull}`, verification: {} }, now);
     store.journal(id, 'published', { task: 'F1', sha }, now);
@@ -102,12 +105,17 @@ test('a not-done step whose head is merged later closes its follow-up, also a co
   assert.equal(store.campaign('camp-twin').control, 'finished');
   assert.equal(item(store, items.F).state, 'open', 'the same work published elsewhere is not in main yet');
 
-  // Without a network one pass reads the base once for both twins, and the next passes leave it alone: the tick waits for it.
-  const { fetchBase } = controller;
-  let reads = 0;
-  controller.fetchBase = async () => { reads++; return { ok: false, sha: null, failure: 'fetch-timeout' }; };
-  for (let i = 0; i < 2; i++) { now += controller.config.integrationPollMs + 1; await settleTwinsPass(controller); }
-  assert.equal(reads, 1);
+  // While the remote does not answer, one pass waits for one read, and the next ones leave a base that failed alone.
+  now += 10 * controller.config.integrationPollMs;
+  const { fetchBase } = controller, reads = [];
+  for (let i = 0; i < 3; i++) {
+    now += controller.config.integrationPollMs + 1;
+    reads.push([]);
+    controller.fetchBase = async (path, base) => { reads[i].push(base); return { ok: false, sha: null, failure: 'fetch-timeout' }; };
+    await settleTwinsPass(controller);
+  }
+  assert.deepEqual(reads.map((bases) => bases.length), [1, 1, 0]);
+  assert.deepEqual(reads.flat().sort(), ['feature-gone', 'main']);
   controller.fetchBase = fetchBase;
   now += 10 * controller.config.integrationPollMs;
 
@@ -128,7 +136,7 @@ test('a not-done step whose head is merged later closes its follow-up, also a co
   assert.equal(item(store, items.E).state, 'closed', 'work that only an evidence-unavailable result left settles it too');
   assert.equal(item(store, items.D).state, 'open', 'another step\'s merged commit is no work of this one');
   assert.equal(item(store, items.P).state, 'open', 'a merged first half does not finish the step');
-  assert.equal(item(store, items.F).state, 'closed', 'the same work merged by hand from another campaign settles it');
+  assert.equal(item(store, items.F).state, 'closed', 'the same work merged by hand from another campaign settles it, also behind a twin whose base branch is gone');
   assert.equal(item(store, items.K).state, 'open', 'the unmerged step keeps its follow-up');
   assert.equal(item(store, items.B).state, 'open', 'a base commit reported as the head is no work of the step');
 });

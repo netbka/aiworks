@@ -9,9 +9,11 @@ import { resolveCheckout } from './project-connect.mjs';
 import { doneTwins, openNotDoneItems, settleByTwin, WorkListError } from './work-list.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
-// A checkout whose base could not be read is left alone for this many integrationPollMs.
+// A base that could not be read is left alone for this many integrationPollMs.
 const FAILED_READ_PASSES = 10;
-// Per controller, in memory only: when its last pass ran, and until when each checkout with a failed base read is left alone.
+// Failed reads (controller.mjs BASE_READ_FAILURES) after which another base of the same checkout would only wait again.
+const CHECKOUT_FAILURES = new Set(['fetch-timeout', 'read-timeout', 'uncontained']);
+// Per controller, in memory only: when its last pass ran, when each base was last read, and until when a failed one is left alone.
 const memory = new WeakMap();
 
 /**
@@ -23,7 +25,7 @@ const memory = new WeakMap();
  */
 export async function settleTwinsPass(ctl) {
   const { store } = ctl;
-  if (!memory.has(ctl)) memory.set(ctl, { checkedAt: -Infinity, failedUntil: new Map() });
+  if (!memory.has(ctl)) memory.set(ctl, { checkedAt: -Infinity, readAt: new Map(), failedUntil: new Map() });
   const state = memory.get(ctl);
   if (ctl.unmergedRevision() || state.checkedAt + ctl.config.integrationPollMs > ctl.now()) return;
   state.checkedAt = ctl.now();
@@ -61,23 +63,30 @@ function baseOf(ctl, { sha, declaration }) {
 }
 
 /**
- * The bases of these twins as { key: sha }, each read once. Checkouts are read side by side and one checkout's bases one
- * after the other until a read fails, so without a network the whole pass waits for one bounded read (config baseReadMs),
- * however many twins and repositories there are. A checkout that failed is then left alone for FAILED_READ_PASSES.
+ * The bases of these twins as { key: sha }, each read at most once. Checkouts are read side by side, and one checkout's
+ * bases one after the other. A base that fails is left alone by itself for FAILED_READ_PASSES: one whose branch is gone
+ * never keeps the others of its checkout from being read. A read that ran out of time or left a process behind ends its
+ * checkout's reading for this pass, and no read starts once the checkout's reads took baseReadMs together; the bases least
+ * recently read go first, so the next pass starts with those left out. The tick thus waits for less than two bounded
+ * reads (config baseReadMs) and the start and drain of their jobs, however many twins, bases and repositories there are.
  */
-async function readBases(ctl, { failedUntil }, twins) {
-  const checkouts = new Map(), bases = new Map();
+async function readBases(ctl, { readAt, failedUntil }, twins) {
+  const checkouts = new Map(), bases = new Map(), now = ctl.now();
   for (const base of twins.map((row) => baseOf(ctl, row))) {
-    if (!base || (failedUntil.get(base.path) ?? -Infinity) > ctl.now()) continue;
+    if (!base || (failedUntil.get(base.key) ?? -Infinity) > now) continue;
     if (!checkouts.has(base.path)) checkouts.set(base.path, new Map());
     checkouts.get(base.path).set(base.key, base);
   }
-  await Promise.all([...checkouts].map(async ([path, wanted]) => {
-    failedUntil.delete(path);
-    for (const { key, branch, repository } of wanted.values()) {
+  const last = ({ key }) => readAt.get(key) ?? 0;
+  await Promise.all([...checkouts.values()].map(async (wanted) => {
+    const started = performance.now();
+    for (const { key, path, branch, repository } of [...wanted.values()].sort((a, b) => last(a) - last(b))) {
+      if (performance.now() - started >= ctl.config.baseReadMs) return;
+      readAt.set(key, now);
       const read = await ctl.fetchBase(path, branch, repository);
-      if (!SHA.test(read.sha ?? '')) { failedUntil.set(path, ctl.now() + FAILED_READ_PASSES * ctl.config.integrationPollMs); return; }
-      bases.set(key, read.sha);
+      if (SHA.test(read.sha ?? '')) { bases.set(key, read.sha); continue; }
+      failedUntil.set(key, now + FAILED_READ_PASSES * ctl.config.integrationPollMs);
+      if (CHECKOUT_FAILURES.has(read.failure)) return;
     }
   }));
   return bases;
