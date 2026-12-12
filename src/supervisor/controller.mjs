@@ -53,13 +53,13 @@ import { isLocalTarget, recordCandidate } from './local-candidates.mjs';
 import { checkLocalDispatch, LOCAL_ADMISSION_ON } from './local-admission.mjs';
 import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleDoneTwin, settleMergedNotDone, settleSubject, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
 import { OWNER_CLASSES, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
-import { alertDecision, configuredTransport, currentAlertRules, renderAlert } from './alerts.mjs';
-import { PUBLICATION_REFUSED, privateTerms, publicationFindings, relativeTo } from '../shared/public-text.mjs';
+import { alertDecision, configuredTransport, currentAlertRules, outsideMessage, renderAlert } from './alerts.mjs';
+import { PUBLICATION_REFUSED, privateTerms, publicationFindings, redactPrivateHosts, relativeTo } from '../shared/public-text.mjs';
 import { captureCodeEvidence, codeEvidence, reportDigest as digestReport } from './verification-evidence.mjs';
 import { rewriteNote, rewriteProof, withoutRewrite } from './report-rewrite.mjs';
 import { assertBrokerRoot, codeBrokerPolicy, codeBrokerPrompt, codeSnapshot, settleCodeProposal, verifyBrokerCheck } from './code-broker.mjs';
 import { deterministicNoProgress, inputKey, reviewLines, reviewStoppedStep, sameFailedInput } from './failure-review.mjs';
-import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS, PROBE_LIMIT_MS, answerWords, hostAnswerOf, hostWaitOf, probeHost, requiredHosts, resultText, unreachableClaims } from './host-wait.mjs';
+import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS, PROBE_LIMIT_MS, answerWords, hostAnswerOf, hostWaitEnds, hostWaitOf, releasedWords, probeHost, requiredHosts, resultText, unreachableClaims } from './host-wait.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const POLICY = JSON.parse(readFileSync(resolve(here, '../../registry/worker-context-policy.json'), 'utf8'));
@@ -76,6 +76,8 @@ export const NO_PROGRESS_LIMIT = 4;
 const REPEAT_GUARDED = new Set(['invalid-result', 'exit-without-result', 'timeout', 'spawn-failed', 'error', 'lost']);
 // GitHub rejects issue/PR bodies and comments over 65,536 characters.
 const BODY_LIMIT = 65536;
+// The length GitHub receives: the adapter's placeholders (github.mjs publicFields) may be longer than what they replace.
+const overLimit = (text) => redactPrivateHosts(text).length > BODY_LIMIT;
 // fencedPrepared(): the signal that rolls a pass back so its Git operation runs outside the transaction, and the bound.
 const PREPARE = Object.freeze({ prepare: true });
 const PREPARE_PASSES = 8;
@@ -1210,7 +1212,7 @@ export class Controller {
             if (hostWait) {
               const failures = { ...task.failures };
               delete failures.hostWait;
-              this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version, { failures, retry_at: null, last_error: null }, now);
+              this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version, { failures, retry_at: null, last_error: releasedWords(task, 'a recheck ended the wait') }, now);
               this.store.journal(ctx.id, 'host-wait-ended', { task: task.task_id, service: hostWait.service, host: hostWait.host, reason: 'recheck' }, now);
               continue;
             }
@@ -1476,7 +1478,10 @@ export class Controller {
    * answer waits HOST_RECHECK_MS more, until the wait is HOST_WAIT_LIMIT_MS old: an answer asked for after that moment
    * decides, and one that is still not ok stops the step for system recovery, which AW-017 finishes as not done with a
    * follow-up item (settleStopped), freeing its files. A pause counts towards the limit, but a paused step is never ended,
-   * and a resumed one asks its host first. Starts no run itself.
+   * and a resumed one asks its host first. One answer decides only when the host was asked on time until then; after a gap
+   * (the supervisor was down, or the campaign paused) this computer itself may not be ready yet, so the first not-ok
+   * answer is only recorded (`lateAnswerAt`) and the next one, HOST_RECHECK_MS later, decides (#159). That happens once
+   * per wait, whatever restarts follow, so the end is never put off twice. Starts no run itself.
    */
   recheckHostWaits(ctx) {
     const now = this.now(), decl = this.store.campaign(ctx.id).declaration;
@@ -1485,10 +1490,10 @@ export class Controller {
     if (!due.length) { this.hostAsks.delete(ctx.id); return; }
     if (!this.hostAsks.has(ctx.id)) this.hostAsks.set(ctx.id, now);
     const asked = this.hostAsks.get(ctx.id), services = requiredHosts(this.config, decl.target.repository, this.dataDir), answers = new Map();
-    const expired = (wait) => now - wait.since >= HOST_WAIT_LIMIT_MS;
+    const expired = (wait) => now >= hostWaitEnds(wait);
     for (const task of due) {
       const wait = hostWaitOf(task), service = services.find((item) => item.name === wait.service);
-      const since = expired(wait) ? Math.max(asked, wait.since + HOST_WAIT_LIMIT_MS) : asked;
+      const since = expired(wait) ? Math.max(asked, hostWaitEnds(wait)) : asked;
       answers.set(task.task_id, service ? this.hostAnswer(service, since) : 'gone');
     }
     if ([...answers.values()].every((answer) => answer === null)) return;
@@ -1503,8 +1508,13 @@ export class Controller {
         const failures = { ...fresh.failures };
         delete failures.hostWait;
         if (answer === 'up' || answer === 'gone') {
-          save({ failures, retry_at: at, last_error: null });
-          ended(answer === 'up' ? 'the service answers ok' : 'the service is no longer configured for this repository');
+          const why = answer === 'up' ? 'the service answers ok' : 'the service is no longer configured for this repository';
+          save({ failures, retry_at: at, last_error: releasedWords(fresh, why) });
+          ended(why);
+        } else if (expired(wait) && !wait.lateAnswerAt && now - (fresh.retry_at ?? 0) > HOST_RECHECK_MS) {
+          // Due for longer than one recheck: nobody asked just before the limit.
+          const late = { ...wait, answer, lateAnswerAt: at };
+          save({ failures: { ...failures, hostWait: late }, retry_at: at + HOST_RECHECK_MS, last_error: this.hostWaitWords(late) });
         } else if (expired(wait)) {
           const reason = `no progress: waited ${HOST_WAIT_LIMIT_MS / 3600_000} hours for the required check service ${wait.service}, which ${answerWords(answer)}`;
           save({ failures, retry_at: null, last_error: `host-unreachable: ${reason}`, blocked: { class: 'stalled', recovery: 'system', reason, at } });
@@ -1518,7 +1528,7 @@ export class Controller {
 
   /** A waiting step's state in words for status: which service, what it last did, and when the wait ends. No address. */
   hostWaitWords(wait) {
-    return `host-unreachable: waiting for check service ${wait.service}, which ${answerWords(wait.answer)}; no run starts, asked again every ${HOST_RECHECK_MS / 60_000} min until ${new Date(wait.since + HOST_WAIT_LIMIT_MS).toISOString()}`;
+    return `host-unreachable: waiting for check service ${wait.service}, which ${answerWords(wait.answer)}; no run starts, asked again every ${HOST_RECHECK_MS / 60_000} min until ${new Date(hostWaitEnds(wait)).toISOString()}`;
   }
 
   /**
@@ -4579,7 +4589,7 @@ export class Controller {
           const key = `${ctx.id}:${task.task_id}:${repairKind}:${task.verified_sha}`;
           const comment = this.publicText(decl, `${integration ? this.integrationBody(decl, spec, task, integration) : this.repairBody(decl, spec, task, repair)}\n\n${github.marker(key)}`);
           if (this.refusedPublication(ctx, decl, spec, fresh, [comment], terms)) return;
-          if (comment.length > BODY_LIMIT) {
+          if (overLimit(comment)) {
             this.raiseBlocker(ctx, decl, { kind: 'publication-size', class: 'B2', reason: `The ${REPAIR_WORDS[repairKind]} repair verification exceeds the GitHub comment limit; nothing was truncated or pushed.`,
               requestedAction: 'Provide an authorized publication format that preserves the verification, then recheck.' }, this.now(),
             { identity: task.task_id });
@@ -4604,14 +4614,14 @@ export class Controller {
           if (!github.findMarkedComment(target)) github.postComment({ ...target, body: comment, bodyFile, terms });
         } else if (spec.deliverable === 'commit') {
           // Over GitHub's body limit, the verification moves to its own marked PR comment: nothing is truncated.
-          const split = this.prBody(decl, spec, task).length > BODY_LIMIT;
+          const split = overLimit(this.prBody(decl, spec, task));
           const body = this.publicText(decl, this.prBody(decl, spec, task, { verificationElsewhere: split }));
           const verification = split ? this.publicText(decl, this.verificationBody(decl, spec, task)) : null;
           const vKey = `${ctx.id}:${task.task_id}:verification:${task.verified_sha}`;
           const title = `${spec.id}: ${spec.title}`;
           // Checked before the push: a refused text leaves nothing on GitHub, not even the branch.
           if (this.refusedPublication(ctx, decl, spec, fresh, [`${branch}\n${title}\n${body}`, verification ?? ''], terms)) return;
-          if (body.length > BODY_LIMIT || (verification && `${verification}\n\n${github.marker(vKey)}`.length > BODY_LIMIT)) {
+          if (overLimit(body) || (verification && overLimit(`${verification}\n\n${github.marker(vKey)}`))) {
             this.raiseBlocker(ctx, decl, { kind: 'publication-size', class: 'B2', reason: 'Even split into a PR body and a verification comment, the verified report exceeds the GitHub limit; nothing was truncated or published.',
               requestedAction: 'Provide an authorized publication format that preserves the verified report, then recheck.' }, this.now(),
             { identity: task.task_id });
@@ -4638,12 +4648,12 @@ export class Controller {
           const key = `${ctx.id}:${task.task_id}:report:${digest}`;
           const target = { gh: this.cmd.gh, repository: decl.target.repository, issue: spec.issue, key };
           // Over GitHub's comment limit, the verification goes in a second marked comment: nothing is truncated.
-          const split = `${this.reportBody(decl, spec, task, digest)}\n\n${github.marker(key)}`.length > BODY_LIMIT;
+          const split = overLimit(`${this.reportBody(decl, spec, task, digest)}\n\n${github.marker(key)}`);
           const body = this.publicText(decl, `${this.reportBody(decl, spec, task, digest, { verificationElsewhere: split })}\n\n${github.marker(key)}`);
           const vTarget = { ...target, key: `${key}:verification` };
           const verification = split ? this.publicText(decl, `${this.verificationBody(decl, spec, task)}\n\n${github.marker(vTarget.key)}`) : null;
           if (this.refusedPublication(ctx, decl, spec, fresh, [body, verification ?? ''], terms)) return;
-          if (body.length > BODY_LIMIT || (verification && verification.length > BODY_LIMIT)) {
+          if (overLimit(body) || (verification && overLimit(verification))) {
             this.raiseBlocker(ctx, decl, { kind: 'publication-size', class: 'B2', reason: 'Even split into a report comment and a verification comment, the verified report exceeds the GitHub limit; nothing was truncated or posted.',
               requestedAction: 'Provide an authorized publication format that preserves the verified report, then recheck.' }, this.now(),
             { identity: task.task_id });
@@ -5454,7 +5464,8 @@ export class Controller {
         let failure = null;
         this.notificationsInFlight.add(item.key);
         try {
-          try { receipt = await this.notifier.send({ key: item.key, message: item.message, alert: renderAlert(item.message) }); } catch (error) { failure = error; }
+          const message = outsideMessage(item.message);
+          try { receipt = await this.notifier.send({ key: item.key, message, alert: renderAlert(message) }); } catch (error) { failure = error; }
           this.fenced(ctx, () => {
             const at = this.now();
             if (!failure && !live && receipt?.rehearsed === true) {

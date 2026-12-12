@@ -1,6 +1,7 @@
 // Privacy rules for text that leaves this computer: staged source and commit messages (scripts/check-public-scope.mjs)
 // and every GitHub publication body (aiworks#8). Findings name a category only; a matched value is never returned.
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { BlockList, isIPv4, isIPv6 } from 'node:net';
 import { join, resolve } from 'node:path';
 import { containsKnownSecretValue } from './credential-metadata.mjs';
 
@@ -126,4 +127,49 @@ export function assertPublishable(what, text, options) {
   if (!findings.length) return;
   throw Object.assign(new Error(`${PUBLICATION_REFUSED}: the ${what} was not sent: it contains ${findings.join(', ')}. No matched text is printed.`),
     { code: PUBLICATION_REFUSED, findings });
+}
+
+// Addresses that name a machine on a private network (#158): RFC 1918, shared address space (RFC 6598, which overlay
+// networks use), loopback and link-local; for IPv6 loopback, unique local and link-local. An IPv4-mapped IPv6 address is
+// judged by its IPv4 part. 0.0.0.0, `localhost` and the documentation ranges name no machine and stay.
+const PRIVATE_NETWORKS = new BlockList();
+for (const [network, bits] of [['10.0.0.0', 8], ['172.16.0.0', 12], ['192.168.0.0', 16], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16]]) {
+  PRIVATE_NETWORKS.addSubnet(network, bits, 'ipv4');
+}
+for (const [network, bits] of [['::1', 128], ['fc00::', 7], ['fe80::', 10]]) PRIVATE_NETWORKS.addSubnet(network, bits, 'ipv6');
+
+const PORT = String.raw`(?::\d{1,5}(?!\w))?`;
+// Four numbers that are no part of a longer dotted number. `v` or the word "version" right before them marks a version
+// number, unless a port follows; any other four-part version inside a private range cannot be told from an address.
+const IPV4 = new RegExp(String.raw`(?<!\d|\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)(${PORT})`, 'g');
+const VERSION_BEFORE = /(?<![\p{L}\p{N}_])(?:v\.?|(?:version|ver|верси[а-я]+)[\s"'`:=.]{0,3})$/iu;
+// A whole run of hex digits, colons and dots, with a zone and, in brackets, a port; net.isIPv6 decides what it is.
+const IPV6 = new RegExp(String.raw`\[([0-9a-f:.]{2,45})(?:%[\w.-]+)?\]${PORT}|(?<![\w:.])([0-9a-f:][0-9a-f:.]*)(?:%[\w.-]+)?(?!\w)`, 'gi');
+// A name under a suffix that only a private network resolves. Its suffix is written in one case (`Acme.Internal` is a
+// code namespace), and a file name (`settings.local.json`, `.env.local`) is no host.
+const HOST = new RegExp(String.raw`(?<![\w.-])((?:[A-Za-z0-9_](?:[\w-]{0,61}[A-Za-z0-9_])?\.){1,8}(?:lan|LAN|local|LOCAL|internal|INTERNAL|intranet|INTRANET|localdomain|LOCALDOMAIN|corp|CORP|home\.arpa|HOME\.ARPA))(?![\w-]|\.\w)${PORT}`, 'g');
+// Names every Docker installation has, and first labels that are code or files, never a machine; a property that code
+// calls or assigns (`row.local()`, `row.internal = 1`) is none either.
+const NO_HOST = /^(?:[a-z]+\.docker\.internal|(?:this|self)\.[\w.-]+|(?:config|settings|appsettings|env|process|module|package)\.(?:local|internal))$/i;
+
+/**
+ * `text` with every private, loopback and link-local address, with or without a port, and every local host name replaced
+ * by a placeholder (#158). For text that goes to an outside service only: the GitHub adapter applies it to every field
+ * of every write (adapters/github.mjs rest) and the controller to every owner alert, while the journal and the
+ * database keep the original. Never for committed content, where such an address is usually code. Applying it twice
+ * changes nothing more.
+ */
+export function redactPrivateHosts(text) {
+  return String(text ?? '')
+    .replace(IPV6, (match, bracketed, bare) => {
+      // Prose may end the run with its own `:` or `.`.
+      const address = bracketed ?? bare, end = bracketed ? '' : /(?:(?<!:):|\.)?$/.exec(address)[0];
+      const value = end ? address.slice(0, -end.length) : address;
+      return isIPv6(value) && PRIVATE_NETWORKS.check(value, 'ipv6') ? `[private address]${end}` : match;
+    })
+    .replace(IPV4, (match, address, port, offset, whole) =>
+      !isIPv4(address) || !PRIVATE_NETWORKS.check(address, 'ipv4') || (!port && VERSION_BEFORE.test(whole.slice(Math.max(0, offset - 20), offset)))
+        ? match : '[private address]')
+    .replace(HOST, (match, name, offset, whole) =>
+      NO_HOST.test(name) || /^.*\.(?:local|internal)(?:\(|\s?=)/i.test(whole.slice(offset, offset + name.length + 2)) ? match : '[private host]');
 }
