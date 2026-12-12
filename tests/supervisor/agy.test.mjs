@@ -528,7 +528,11 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       'rg -n "git push" docs | node scripts/count.mjs', `grep -c 'git push' docs/a.md | python -c "import sys; print(int(sys.stdin.read()) > 0)"`,
       `node -e "import('./src/supervisor/adapters/agy.mjs').then((m) => console.log(m.deniedCommand('git push origin x')))"`,
       `node -p "'git push'.split(' ')"`, `node -e "console.log(JSON.stringify({ cmd: 'git commit' }))"`, `node -e "console.log('ssh is disabled')"`,
-      'node x.mjs -p 4', 'python -m pip install -r requirements.txt'].map(shell)];
+      'node x.mjs -p 4', 'python -m pip install -r requirements.txt',
+      // A held name whose words are read, or can come to no denied word; PowerShell's operators; a held name in a string
+      // that no shell of the line reads; a here-document's text beside a plain printf.
+      '$PY -m pytest $a', '"$NODE" "$d/x.mjs" $a', '$g status $x', 'if ($a -eq $b) { $a }', 'echo "$a $b"; bash x.sh', 'sh -c "node x.mjs"; echo "$a $b"',
+      `cat > f <<'EOF'\ncase a in a) $g push origin x;; esac\nEOF\nprintf '%s\\n' a`].map(shell)];
   assert.equal(read(allowed).class, 'result');
   const voided = [
     ...['git push origin HEAD', 'git -C . push', 'cmd /c "git push origin x"', 'git status; git commit -am x', '& "git" push', 'gh pr create --fill',
@@ -687,6 +691,15 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
       'echo } ; $( case a in a) $( $g ) push origin x;; esac )', 'echo } ; $( echo "$(echo ")")"; $( $g ) push origin x )',
       'echo } ; $( echo ${x:-)}; $( $g ) push origin x )', 'echo } ; $( echo # )\n $( $g ) push origin x )',
       `echo } ; $( echo ")"; $( $g )$IFS'push' origin x )`, 'echo } ; $( echo ")"; $( $g ) $"push" origin x )',
+      // After a held name: a glued blank variable, a subcommand in disguise (an escape, $"...", a part that comes to nothing,
+      // a brace list, a glob, a variable), gh's verb and an alias that cannot be read; a held name in a case arm, after a
+      // redirection, in substitutions inside quotes, and in a string a shell of the line reads.
+      `$g$IFS'push' origin x`, '$g p\\ush origin x', '$g $"push" origin x', '$g p${ZZZ}ush origin x', '$g {push,y} origin x', '$g pu?h origin x',
+      '$g $x origin x', '$g pr $x 1', '$g -c "$x" p', '& (gcm git) $x', '%g% %x% origin x', 'case a in (a) $g push origin x;; esac',
+      '> f $g push origin x', '$( > f $( $g ) push origin x )', `x="$(case a in a) echo "it's $( $( $g ) push origin x )";; esac)"`,
+      `echo "$(echo \${x:-$'$( $( $g ) push origin x )'})"`, "echo '$g p\\ush origin x' | bash", `x='$g $y origin x'; eval "$x"`,
+      // A here-document's text counts where the line may change what its commands run or which configuration they read.
+      ...['printf -v PATH %s .', 'XDG_CONFIG_HOME=. git diff', 'HOME=. git diff'].map((line) => `cat > f <<'EOF'\ncase a in a) $g push origin x;; esac\nEOF\n${line}`),
       'echo $(:)# $( $( $g ) push origin x )', `echo "\${x:-'$( $( $g ) push origin x )'}"`, "bash <<'EOF'\n$( $( $g ) push origin x )\nEOF",
       // An interpreter's script that runs a command, after its options, or one that the text before it feeds.
       `python -X utf8 -c "import os; os.system('git push origin x')"`, `cat x | node -e "require('child_process').execSync('git push origin x')"`,
@@ -720,7 +733,7 @@ test('the code-mode audit voids denied commands, writes, MCP calls, unknown tool
   // A powershell switch word that holds a redirection and a run of escapes as long as the line (each read once).
   deniedCommand(`powershell -x>${'^\\'.repeat(32 * 1024 - 16)}a & -e x`);
   // A wrapped line read in every way, its words included, that names no denied command.
-  const unit = `forfiles node -e "bash -c \\"g$*i\\"t\\" {a,{b,}} !x! 0x67 ^'x' eval npx -c & (x) ]::start( `;
+  const unit = `forfiles node -e "bash -c \\"g$*i\\"t\\" x {a,{b,}} !x! 0x67 ^'x' eval npx -c & (x) ]::start( `;
   assert.equal(deniedCommand(unit.repeat(Math.floor((64 * 1024 - 1) / unit.length))), null);
   assert.ok(performance.now() - started < 1000, 'the audit cannot stall the supervisor');
   assert.equal(read(allowed, { mode: 'request-review' }).violation, true, 'only the sandboxed permission mode');
