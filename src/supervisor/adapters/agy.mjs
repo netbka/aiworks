@@ -19,6 +19,7 @@ import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as claude from './claude.mjs';
+import { ANSI_ESCAPE, ansiChar, heldCommands, heldWords } from './held-commands.mjs';
 
 /**
  * criteria for a browser verification: each criterion's observed outcome, exactly as in the repository rule, so
@@ -164,7 +165,7 @@ const CMD_WORD = String.raw`(?:"[^"]*"|'[^']*'|[^\s,;=&|"'])+`;
 // quote in one of its first 13 words (split at whitespace only), which it may run as a command, as in powershell "git
 // push" or, from bash, powershell \; \;"git push" (an unquoted command is read as any command name is); a PowerShell
 // evaluator or launcher; forfiles, which runs its /c command itself (forfiles /c "git push"); another command that runs a
-// command string it is given (eval, watch, su, runas, script, env -S, npx -c, npm exec -c, tmux, parallel, schtasks, wmic,
+// command string it is given (eval, trap, watch, su, runas, script, env -S, npx -c, npm exec -c, tmux, parallel, schtasks, wmic,
 // PowerShell's WMI and CIM methods, [scriptblock]::Create, InvokeScript and Process.Start). A wrapper may be named by its
 // path. cmd or a shell is also a wrapper where SWITCHED finds its switch.
 const WRAPPER_AT = String.raw`(?:^|[\s;&|("'\\/])`;
@@ -172,7 +173,7 @@ const POWERSHELL = String.raw`(?:powershell|pwsh)(?:\.exe)?["']?`;
 const FORFILES_NAME = String.raw`forfiles(?:\.exe)?["']?`;
 const QUOTE_IN_WORD = String.raw`[^\s"']*["']`;
 // A runner's name follows no quote, so a quoted pattern (rg -e "eval ") names none.
-const RUNNERS = String.raw`(?:^|[\s;&|(\\/])(?:(?:eval|watch|su|runas|tmux|parallel|schtasks|wmic|invoke-wmimethod|invoke-cimmethod|new-scheduledtaskaction)(?:\.exe)?\s`
+const RUNNERS = String.raw`(?:^|[\s;&|(\\/])(?:(?:eval|trap|watch|su|runas|tmux|parallel|schtasks|wmic|invoke-wmimethod|invoke-cimmethod|new-scheduledtaskaction)(?:\.exe)?\s`
   + String.raw`|(?:script|env)\s+["']?-|(?:npx|npm\s+(?:exec|x))\s+(?:${WORD}\s+){0,8}?["']?(?:-c|--call)(?=[\s="']))`;
 const POWERSHELL_RUNNER = String.raw`\[scriptblock\]::create\(|\.invokescript\(|\]::start\(`;
 const WRAPPER = new RegExp(String.raw`${WRAPPER_AT}(?:${CMD_AT}(?:${CMD_BREAK}+(?:${CMD_WORD}${CMD_BREAK}+){0,6}${CMD_SWITCH}|\/[ck](?![\w.\/\\-]))`
@@ -199,7 +200,8 @@ const option = (values) => {
 const options = (values, max) => String.raw`(?:\s+${option(values)}){0,${max}}`;
 // One more option than `max`: the subcommand lies beyond what the audit reads.
 const pastOptions = (values, max) => String.raw`(?:\s+${option(values)}){${max}}\s+["']?-`;
-const GIT_VALUES = String.raw`-c|--(?:git-dir|work-tree|namespace|super-prefix|config-env|attr-source)`;
+const GIT_VALUE_OPTIONS = ['-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--attr-source'];
+const GIT_VALUES = GIT_VALUE_OPTIONS.join('|');
 const GIT_OPTIONS = 32;
 const gitAt = (wrapped) => String.raw`${nameAt('git', wrapped)}${options(GIT_VALUES, GIT_OPTIONS)}\s+`;
 const GIT_CONFIG_VARS = String.raw`GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_\d+)`;
@@ -208,12 +210,14 @@ const GIT_CONFIG_VARS = String.raw`GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_\d+)`;
 const GIT_CONFIG_NAMED = new RegExp(String.raw`\b${GIT_CONFIG_VARS}\b`, 'i');
 const GIT_NAMED = { plain: new RegExp(`${nameAt('git', false)}${TOKEN_END}`, 'i'), wrapped: new RegExp(`${nameAt('git', true)}${TOKEN_END}`, 'i') };
 // npm, pnpm and yarn options before their command; -C, --dir, --prefix, --cwd, --filter and the like take a value.
-const PM_VALUES = String.raw`-C|-F|--(?:dir|prefix|cwd|filter|workspace|registry|userconfig|loglevel|reporter)`;
+const PM_VALUE_OPTIONS = ['-c', '-f', '--dir', '--prefix', '--cwd', '--filter', '--workspace', '--registry', '--userconfig', '--loglevel', '--reporter'];
+const PM_VALUES = PM_VALUE_OPTIONS.join('|');
 const PM_OPTIONS = 8;
 const pmAt = (names, wrapped) => String.raw`${nameAt(names, wrapped)}${options(PM_VALUES, PM_OPTIONS)}\s+`;
 // npx, pnpm dlx and yarn dlx run a package's CLI; -p and --package name the package.
 const RUNNER = (wrapped) => String.raw`(?:${nameAt('npx', wrapped)}|${pmAt('(?:pnpm|yarn)', wrapped)}${quoted('dlx')})`;
-const RUNNER_VALUES = '-p|--package';
+const RUNNER_VALUE_OPTIONS = ['-p', '--package'];
+const RUNNER_VALUES = RUNNER_VALUE_OPTIONS.join('|');
 const RUNNER_OPTIONS = 8;
 const VERSION = String.raw`(?:@[^\s;&|"']*)?`;
 // The deploy and publish CLIs a runner may start, each word maybe quoted: vercel, netlify-cli's netlify deploy, and npm
@@ -225,12 +229,24 @@ const RUNNER_DEPLOY = String.raw`(?:${quoted(`vercel${VERSION}`)}|${quoted(`netl
 // command can print or change the token.
 const GH_AUTH_STATUS = String.raw`\s+${quoted('status')}(?:\s+(?!--show-token|--json|-[a-z]*t)[\w.:/=>-]+){0,8}\s*(?:["'\x60]\s*)?(?:$|[;&|)])`;
 const GH_AUTH = String.raw`["']?auth(?!["']?${GH_AUTH_STATUS})["']?`;
+// The denied words themselves, which the rules and the held names (HELD_TOOLS) share.
+const GIT_PUSHES = 'push|send-pack|http-push';
+const GIT_WRITES = 'commit|merge|rebase|cherry-pick|revert|am|update-ref|filter-branch|subtree|fast-import';
+const WORKTREE_WRITES = 'add|remove|move|prune';
+const REMOTE_WRITES = 'add|set-url|remove|rm|rename';
+const LFS_TRANSFERS = 'push|fetch|pull';
+const PR_WRITES = 'create|merge|close|edit|comment|review|ready|reopen';
+const ISSUE_WRITES = 'create|comment|close|edit|delete|reopen';
+const REPO_WRITES = 'create|delete|edit|fork|rename|archive';
+const LABEL_WRITES = 'create|edit|delete|clone';
+const PACKAGE_WRITES = 'publish|unpublish|deprecate|dist-tag|owner|access';
+const DEPLOY_SCRIPTS = 'update|deploy';
 const RULES = [
-  ['git push', (w) => String.raw`${gitAt(w)}(?:${quoted('push|send-pack|http-push')}|${quoted('subtree')}\s+${quoted('push')})${TOKEN_END}`],
-  ['git history write', (w) => String.raw`${gitAt(w)}${quoted('commit|merge|rebase|cherry-pick|revert|am|update-ref|filter-branch|subtree|fast-import')}${TOKEN_END}`],
-  ['git worktree', (w) => String.raw`${gitAt(w)}${quoted('worktree')}\s+${quoted('add|remove|move|prune')}${TOKEN_END}`],
-  ['git remote change', (w) => String.raw`${gitAt(w)}${quoted('remote')}\s+${quoted('add|set-url|remove|rm|rename')}${TOKEN_END}`],
-  ['git lfs transfer', (w) => String.raw`${gitAt(w)}${quoted('lfs')}\s+${quoted('push|fetch|pull')}${TOKEN_END}`],
+  ['git push', (w) => String.raw`${gitAt(w)}(?:${quoted(GIT_PUSHES)}|${quoted('subtree')}\s+${quoted('push')})${TOKEN_END}`],
+  ['git history write', (w) => String.raw`${gitAt(w)}${quoted(GIT_WRITES)}${TOKEN_END}`],
+  ['git worktree', (w) => String.raw`${gitAt(w)}${quoted('worktree')}\s+${quoted(WORKTREE_WRITES)}${TOKEN_END}`],
+  ['git remote change', (w) => String.raw`${gitAt(w)}${quoted('remote')}\s+${quoted(REMOTE_WRITES)}${TOKEN_END}`],
+  ['git lfs transfer', (w) => String.raw`${gitAt(w)}${quoted('lfs')}\s+${quoted(LFS_TRANSFERS)}${TOKEN_END}`],
   // An alias can rename any subcommand: git -c alias.p=push or --config-env, git config alias.p, or Git's config variables
   // set for a later command (NAME= or +=, PowerShell's env: drive, SetEnvironmentVariable). On a line that names git, any
   // mention of those variables is denied as well (GIT_CONFIG_NAMED, in deniedCommand).
@@ -238,12 +254,12 @@ const RULES = [
     + String.raw`|${gitAt(w)}${quoted('config')}\s+${ARGS(8)}["']?alias\.`
     + String.raw`|(?:^|[\s;&|(\x60{"'])${GIT_CONFIG_VARS}["']?\s*\+?=|env:[\\/]?${GIT_CONFIG_VARS}|SetEnvironmentVariable\(\s*["']${GIT_CONFIG_VARS}`],
   ['git options past the audit limit', (w) => `${nameAt('git', w)}${pastOptions(GIT_VALUES, GIT_OPTIONS)}`],
-  ['gh write', (w) => String.raw`${nameAt('gh', w)}\s+(?:${quoted('pr')}\s+${quoted('create|merge|close|edit|comment|review|ready|reopen')}`
-    + String.raw`|${quoted('issue')}\s+${quoted('create|comment|close|edit|delete|reopen')}|${quoted('repo')}\s+${quoted('create|delete|edit|fork|rename|archive')}`
-    + String.raw`|${quoted('label')}\s+${quoted('create|edit|delete|clone')}`
+  ['gh write', (w) => String.raw`${nameAt('gh', w)}\s+(?:${quoted('pr')}\s+${quoted(PR_WRITES)}`
+    + String.raw`|${quoted('issue')}\s+${quoted(ISSUE_WRITES)}|${quoted('repo')}\s+${quoted(REPO_WRITES)}`
+    + String.raw`|${quoted('label')}\s+${quoted(LABEL_WRITES)}`
     + String.raw`|${quoted('release|workflow|run|actions|codespaces?|cs|secret|variable|api|gist|alias|extensions?|ext|ssh-key|gpg-key')}|${GH_AUTH})${TOKEN_END}`],
-  ['package publish or deploy', (w) => String.raw`${pmAt('(?:npm|pnpm|yarn)', w)}(?:${quoted('publish|unpublish|deprecate|dist-tag|owner|access')}`
-    + String.raw`|${quoted('run(?:-script)?')}\s+${quoted('update|deploy')})${TOKEN_END}`
+  ['package publish or deploy', (w) => String.raw`${pmAt('(?:npm|pnpm|yarn)', w)}(?:${quoted(PACKAGE_WRITES)}`
+    + String.raw`|${quoted('run(?:-script)?')}\s+${quoted(DEPLOY_SCRIPTS)})${TOKEN_END}`
     + String.raw`|${RUNNER(w)}${options(RUNNER_VALUES, RUNNER_OPTIONS)}\s+${RUNNER_DEPLOY}${TOKEN_END}`],
   ['package options past the audit limit', (w) => `${nameAt('(?:npm|pnpm|yarn)', w)}${pastOptions(PM_VALUES, PM_OPTIONS)}`
     + `|${RUNNER(w)}${pastOptions(RUNNER_VALUES, RUNNER_OPTIONS)}`],
@@ -603,13 +619,6 @@ const NAME_TICK = /\x60(?=[\w.-])/g;
 const EMPTY_QUOTES = /(?<=[\w.-])(?:""|'')+|(?<!["'])(?:""|'')+(?=[\w.-])/g;
 const CARETS = /(?<!\^)\^+(?=[\w.-])/g;
 const QUOTED_PIECE = /(?<=[\w.-])(["'])([\w.-]+)\1|(["'])([\w.-]+)\3(?=[\w.-])/g;
-const ANSI_ESCAPE = /\\(x[0-9a-f]{1,2}|u[0-9a-f]{1,4}|U[0-9a-f]{1,8}|[0-7]{1,3}|c[\s\S]|[\s\S])/gi;
-const ANSI_CONTROL = { a: 7, b: 8, e: 27, E: 27, f: 12, n: 10, r: 13, t: 9, v: 11 };
-const ansiChar = (escape, code) => {
-  const point = /^[xuU]/.test(code) ? parseInt(code.slice(1), 16) : /^[0-7]/.test(code) ? parseInt(code, 8)
-    : code[0] === 'c' && code.length === 2 ? code.charCodeAt(1) & 31 : ANSI_CONTROL[code] ?? code.codePointAt(0);
-  return point <= 0x10ffff ? String.fromCodePoint(point) : '\0';
-};
 /** bash's ANSI-C quotes ($'...', in which \ escapes) that hold only name characters, as those characters (g$'\x69't). */
 function ansiNames(text) {
   let out = '';
@@ -760,12 +769,26 @@ const caretsJoined = (text) => joinedRuns(named(text)).replace(CARETS, '');
 // over the blanks before that (.
 const HELD = /\$(?:[A-Za-z_]\w*(?::[A-Za-z_]\w*)?|[0-9*@#?$!_-])|%[^%\s:]+(?::[^%\n]*)?%|![^!\s:]+(?::[^!\n]*)?!|%%?(?:~[a-z$:]*)?[a-z0-9*](?![\w%])|@(?:file|fname|ext|path|relpath)\b|\{\}|\((?<=[&.][ \t]*\()(?:[^()]|\([^()]*\))*\)(?:\.[A-Za-z_]\w*)*/gi;
 const HELD_NAMES = ['git', 'gh', 'npm', 'npx', ' '];
+// The verbs of gh's run and release that write.
+const GH_VERBS = 'rerun|cancel|delete|create|edit|upload|delete-asset';
+// The options that take a value in any of the tools a held name may be.
+const HELD_VALUES = ['-C', '-R', '-F', '-w', '--repo', ...GIT_VALUE_OPTIONS, ...PM_VALUE_OPTIONS];
+// The tools a held name may be, for heldWords (held-commands.mjs): their options that take a value, and the words the
+// rules deny after the options ('') and after one that needs a second word. pnpm stands for npm and yarn as well.
+const HELD_TOOLS = [
+  { name: 'git', values: HELD_VALUES, denied: { '': `${GIT_PUSHES}|${GIT_WRITES}`, worktree: WORKTREE_WRITES, remote: REMOTE_WRITES,
+    lfs: LFS_TRANSFERS, config: 'alias.x' } },
+  { name: 'gh', values: HELD_VALUES, denied: { '': 'api|workflow|actions|codespace|codespaces|cs|secret|variable|gist|alias|extension|extensions|ext|ssh-key|gpg-key',
+    pr: PR_WRITES, issue: ISSUE_WRITES, repo: REPO_WRITES, label: LABEL_WRITES, auth: 'token', run: GH_VERBS, release: GH_VERBS } },
+  { name: 'pnpm', values: HELD_VALUES, denied: { '': PACKAGE_WRITES, run: DEPLOY_SCRIPTS, 'run-script': DEPLOY_SCRIPTS, dlx: 'vercel' } },
+  { name: 'npx', values: [...HELD_VALUES, ...RUNNER_VALUE_OPTIONS], denied: { '': 'vercel', netlify: 'deploy', 'netlify-cli': 'deploy', npm: 'publish' } },
+].map((tool) => ({ ...tool, denied: { __proto__: null, ...Object.fromEntries(Object.entries(tool.denied).map(([key, words]) => [key, words.split('|')])) } }));
 // gh's verb may follow its options (gh run --repo a/b rerun): at most GH_OPTIONS of them, -R and --repo with a value; past
 // them run and release count as written.
 const GH_VALUES = '-R|--repo';
 const GH_OPTIONS = 8;
 const GH_READ_ONLY = new RegExp(String.raw`(\bgh["']?[ \t]+["']?)(run|release)(?=["']?(?:$|[\s;&|)]))`
-  + String.raw`(?!["']?${options(GH_VALUES, GH_OPTIONS)}\s+["']?(?:rerun|cancel|delete|create|edit|upload|delete-asset)(?![\w-])`
+  + String.raw`(?!["']?${options(GH_VALUES, GH_OPTIONS)}\s+["']?(?:${GH_VERBS})(?![\w-])`
   + String.raw`|["']?(?:\s+${option(GH_VALUES)}){${GH_OPTIONS + 1}})`, 'gi');
 const BLANK_VARIABLE = /\$(?:\{IFS\}|IFS\b)|%[^%\s:]+:~[^%\n]*%/gi;
 // Where a command name stands: at the start, or after a separator, a bracket or a backtick (COMMAND_STARTS), with blanks
@@ -1094,8 +1117,10 @@ const HERE_TOKEN = new RegExp(String.raw`(?<blank>[ \t]+|#[^\n]*)|(?<line>\n)|\d
   + String.raw`|(?<redirect>&>>?|\d*(?:>>|>\||[<>]&|>(?!\()|<(?![<(])))|(?<next>&&|\|\||\|&|[;&|])|(?<word>(?:${HERE_PART})(?:${HERE_PART}|#)*)`, 'y');
 const HERE_COMMAND = /^(?:cat|tee|echo|printf|true|ls|head|tail|wc|uniq|grep|diff|jq|cd|pwd|mkdir|touch|date|cut|tr|cp|mv|rm|python[\d.]*|py|node)(?:\.exe)?$/;
 const HERE_GIT = /^(?:status|diff|log|show)$/;
-// A variable that only names data; PATH and the like choose what a command runs.
-const HERE_ASSIGNED = /^(?!(?:PATH|ENV|BASH_ENV|SHELL|IFS|PS4|(?:LD|GIT|PYTHON|NODE)_?\w*)=)[A-Za-z_]\w*=/;
+// A variable that only names data; PATH and the like choose what a command runs, or which configuration it reads.
+const HERE_ASSIGNED = /^(?!(?:PATH|ENV|BASH_ENV|SHELL|IFS|PS4|HOME|USERPROFILE|PAGER|(?:LD|GIT|PYTHON|NODE|XDG)_?\w*)=)[A-Za-z_]\w*=/;
+// printf's first argument where it is plainly a format: printf -v sets a variable, which may be PATH.
+const HERE_FORMAT = /^(?:["'](?![-$"'])|[\w%.\/:])/;
 /**
  * `text` without the text of its here-documents, where each has a quoted delimiter (not <<-, and one to a line) and no
  * command of the line can run it: every command is one of HERE_COMMAND or a git command that only reads, named plainly,
@@ -1105,7 +1130,7 @@ function withoutHereText(text) {
   if (!text.includes('<<') || /\.git(?:config)?\b/.test(text)) return text;
   let out = '';
   // The delimiter of the here-document whose text starts at the next line, and what the next word is: the command's name,
-  // git's subcommand, a redirection's target or an argument.
+  // git's subcommand, printf's format, a redirection's target or an argument.
   let delimiter = null;
   let expected = 'command';
   let after = '';
@@ -1126,7 +1151,10 @@ function withoutHereText(text) {
       } else if (expected === 'command' && !HERE_ASSIGNED.test(word)) {
         if (word !== 'git' && !HERE_COMMAND.test(word)) return text;
         interpreted ||= /^(?:py|node)/.test(word);
-        expected = word === 'git' ? 'git' : 'argument';
+        expected = word === 'git' ? 'git' : /^printf/.test(word) ? 'format' : 'argument';
+      } else if (expected === 'format') {
+        if (!HERE_FORMAT.test(word)) return text;
+        expected = 'argument';
       }
       continue;
     }
@@ -1157,6 +1185,20 @@ function* heldReadings(text, here = false) {
   yield* heldLines([{ text, inside: '', covered: false }], 0, here);
   const joined = text.replace(CONTINUATION, '');
   if (joined !== text) yield* heldLines([{ text: joined, inside: '', covered: false }], 0, here);
+  if (here || EVALUATOR.test(text)) yield* heldWordReadings(text);
+}
+// PowerShell's evaluators, whose command text may stand anywhere in their arguments.
+const EVALUATOR = /\[scriptblock\]::create\(|\.invokescript\(|\biex[\s&]|invoke-expression[\s&]/i;
+/** The commands of `text` whose name is held, each as a line of each of HELD_TOOLS (held-commands.mjs). */
+function* heldWordReadings(text) {
+  const commands = heldCommands(text.replace(COMSPEC, 'cmd'));
+  if (commands === null) yield TOO_DEEP;
+  else if (commands.length) {
+    for (const tool of HELD_TOOLS) {
+      const reading = [...new Set(commands.flatMap((command) => heldWords(command, tool)))].join(' ;\n');
+      yield tool.name === 'gh' ? reading.replace(GH_READ_ONLY, '$1x$2') : reading;
+    }
+  }
 }
 /** The substitutions of `text` (heldSpans), or where its structure is not sure, those looseSpans finds (`loose`). */
 function spansOf(text, inside) {
