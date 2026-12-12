@@ -16,8 +16,10 @@ test('a full worker stall alerts once across re-waits and closes when a worker i
   t.after(() => { store.close(); env.cleanup(); });
   campaignStart(store, declaration({ campaignId: 'camp' }));
   let now = Date.now();
-  const config = { ...env.config, ownerIntervention: { enabled: true } };
-  const controller = new Controller({ store, config, dataDir: env.dataDir, now: () => now, fault: null, sampler: { sample: () => null } });
+  const sent = [];
+  const config = { ...env.config, ownerIntervention: { enabled: true, deliver: true } };
+  const controller = new Controller({ store, config, dataDir: env.dataDir, now: () => now, fault: null,
+    notifier: { name: 'fake', live: true, send: async (item) => { sent.push(item); return { delivered: true }; } }, sampler: { sample: () => null } });
   controller.launch = async () => {};
   await controller.step('camp');
   const ctx = { id: 'camp', generation: controller.held.get('camp') };
@@ -25,8 +27,9 @@ test('a full worker stall alerts once across re-waits and closes when a worker i
   const alerts = () => store.all("SELECT key FROM owner_notifications WHERE key IN (SELECT fingerprint || ':' || episode || ':initial' FROM blockers WHERE dependency = 'provider-stall') OR class = 'B4'");
   const record = () => store.get("SELECT status, episode FROM blockers WHERE dependency = 'provider-stall'");
 
+  const address = `${[192, 168, 7, 9].join('.')}:8443`;
   // The only worker's account is signed out (untimed): dispatch re-waits the task every 15 minutes.
-  setAccountWait(store, config, { kind: 'claude-cli', retryAt: null, reason: 'auth: signed out', campaignId: 'camp', now });
+  setAccountWait(store, config, { kind: 'claude-cli', retryAt: null, reason: `auth: signed out at ${address}`, campaignId: 'camp', now });
   for (let i = 0; i < 4; i++) {
     store.run("UPDATE tasks SET state = 'pending', retry_at = ?, last_error = 'waiting for executor availability: x' WHERE campaign_id = 'camp' AND task_id = 'T1'", now + 15 * 60_000);
     controller.providerStallTick(ctx);
@@ -34,6 +37,11 @@ test('a full worker stall alerts once across re-waits and closes when a worker i
     controller.providerStallTick(ctx);
   }
   assert.deepEqual([record()?.status, record()?.episode, alerts().length], ['open', 1, 1], 'one alert for one stall, however many re-waits');
+  // #158: the words of an alert keep a private address in the store and lose it on the way to the transport.
+  assert.ok(store.get("SELECT message FROM owner_notifications WHERE class = 'B4'").message.blocked.includes(address));
+  await controller.drainOwnerNotifications();
+  assert.equal(sent.length, 1);
+  assert.ok(JSON.stringify(sent[0].alert).includes('[private address]') && !JSON.stringify(sent).includes(address), JSON.stringify(sent));
 
   clearAccountWait(store, config, 'claude-cli');
   advance(60_000);

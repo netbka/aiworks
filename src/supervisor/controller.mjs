@@ -54,7 +54,7 @@ import { checkLocalDispatch, LOCAL_ADMISSION_ON } from './local-admission.mjs';
 import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleDoneTwin, settleMergedNotDone, settleSubject, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
 import { OWNER_CLASSES, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
 import { alertDecision, configuredTransport, currentAlertRules, outsideMessage, renderAlert } from './alerts.mjs';
-import { PUBLICATION_REFUSED, privateTerms, publicationFindings, redactPrivateHosts, relativeTo } from '../shared/public-text.mjs';
+import { PUBLICATION_REFUSED, cutText, privateTerms, publicationFindings, redactPrivateHosts, relativeTo } from '../shared/public-text.mjs';
 import { captureCodeEvidence, codeEvidence, reportDigest as digestReport } from './verification-evidence.mjs';
 import { rewriteNote, rewriteProof, withoutRewrite } from './report-rewrite.mjs';
 import { assertBrokerRoot, codeBrokerPolicy, codeBrokerPrompt, codeSnapshot, settleCodeProposal, verifyBrokerCheck } from './code-broker.mjs';
@@ -1085,7 +1085,7 @@ export class Controller {
     this.store.journal(ctx.id, 'closing-uncovered', { op: op.id, items, done, repeated }, now);
     Object.assign(change, { state: 'pending', head_sha: null, retry_at: null });
     if (repeated) {
-      change.blocked = { class: 'B3', reason: `This can't be finished within what you approved: ${items.join('; ')}`.slice(0, 1000), at: now };
+      change.blocked = { class: 'B3', reason: cutText(`This can't be finished within what you approved: ${items.join('; ')}`, 1000), at: now };
       return;
     }
     this.recordPlanTrigger(ctx, { trigger: 'uncovered', task: ACCEPT_TASK, items }, now);
@@ -1107,16 +1107,16 @@ export class Controller {
         findings: pending, failures: {}, retry_at: null, last_error: null }, now);
       return null;
     }
-    const lastError = `amendment-refused: ${refused.code}: ${String(refused.detail ?? '').slice(0, 600)}`;
+    const lastError = `amendment-refused: ${refused.code}: ${cutText(refused.detail, 600)}`;
     if (refused.kind === 'owner') {
-      const blocked = { class: 'B3', reason: `This work needs more than you approved: ${String(refused.detail ?? refused.code).slice(0, 600)}. Other steps continue.`, at: now };
+      const blocked = { class: 'B3', reason: `This work needs more than you approved: ${cutText(refused.detail ?? refused.code, 600)}. Other steps continue.`, at: now };
       this.store.patch('tasks', { campaign_id: ctx.id, task_id: PLAN_TASK }, row.version, { state: 'pending', retry_at: null, last_error: lastError, blocked }, now);
       return blocked;
     }
     const failures = { ...row.failures, 'amendment-refused': (row.failures?.['amendment-refused'] ?? 0) + 1 };
     const count = failures['amendment-refused'];
     const backoff = this.config.retryBackoffMs;
-    const blocked = count >= NO_PROGRESS_LIMIT ? { class: 'B3', reason: `no progress: ${count} planning results refused in a row; last: ${lastError}`.slice(0, 1000), at: now } : null;
+    const blocked = count >= NO_PROGRESS_LIMIT ? { class: 'B3', reason: cutText(`no progress: ${count} planning results refused in a row; last: ${lastError}`, 1000), at: now } : null;
     this.store.patch('tasks', { campaign_id: ctx.id, task_id: PLAN_TASK }, row.version, { state: 'pending', failures, last_error: lastError,
       retry_at: blocked ? null : now + backoff[Math.min(count - 1, backoff.length - 1)], ...(blocked ? { blocked } : {}) }, now);
     return blocked;
@@ -1363,7 +1363,7 @@ export class Controller {
     const words = redact(String(reason ?? 'stopped')).slice(0, 600), title = spec?.title ? `${task.task_id}: ${spec.title}` : task.task_id;
     // A project without GitHub has no merge path: only the owner's Apply writes its folder (AW-012), so its step ends.
     if (!isLocalTarget(decl) && deliverableWithDefects(task, spec?.deliverable)) {
-      const knownDefects = (task.findings ?? []).map((f) => ({ id: f.id, description: String(f.description ?? '').slice(0, 2000) }));
+      const knownDefects = (task.findings ?? []).map((f) => ({ id: f.id, description: cutText(f.description, 2000) }));
       this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version, { state: 'verified', verified_sha: task.head_sha,
         verification: { ...task.verification, knownDefects }, blocked: null, failures: {}, retry_at: null, last_error: null }, now);
       this.resolveTaskBlocker(ctx, task, `AIWorks delivered ${task.head_sha.slice(0, 12)} with known defects`, now);
@@ -1918,7 +1918,7 @@ export class Controller {
           });
           else if (op.kind === 'verify') verifyBrokerCheck(op);
         }
-      } catch (error) { outcome = { ...outcome, class: 'error', value: undefined, detail: `Code broker denied: ${String(error.message).slice(0, 450)}` }; }
+      } catch (error) { outcome = { ...outcome, class: 'error', value: undefined, detail: `Code broker denied: ${cutText(error.message, 450)}` }; }
     }
     // A runner that never attached its job proves no worker started (runner.mjs): the launch is retried, but it is not
     // one of the task's attempts (maxRetriesPerTask). The repeat guard still stops a launch that keeps failing.
@@ -2276,23 +2276,23 @@ export class Controller {
         const same = mine ? sameFailedInput(mine, attempts.filter((a) => a.id !== op.id)) : null;
         if (same) {
           this.store.journal(ctx.id, 'predictable-repeat', { task: task.task_id, op: op.id, same: same.id }, now);
-          return stop({ class: 'stalled', recovery: 'system', reason: `predictable failure: ${op.id} had the same input as ${same.id} and ended the same way (${cls}); change the task's sources, executor or scope before trying again. Last: ${String(detail).slice(0, 300)}` });
+          return stop({ class: 'stalled', recovery: 'system', reason: `predictable failure: ${op.id} had the same input as ${same.id} and ended the same way (${cls}); change the task's sources, executor or scope before trying again. Last: ${cutText(detail, 300)}` });
         }
       }
       if (cls === 'evidence-unavailable' && failures[cls] >= NO_PROGRESS_LIMIT) {
-        return stop({ class: 'stalled', recovery: 'system', reason: `no progress: ${failures[cls]} evidence-unavailable results; last: ${String(detail).slice(0, 300)}` });
+        return stop({ class: 'stalled', recovery: 'system', reason: `no progress: ${failures[cls]} evidence-unavailable results; last: ${cutText(detail, 300)}` });
       }
       // Launches that never started have their own bound, whatever their details: a host that cannot start workers stops
       // with a reason instead of being retried for ever with alternating launch errors.
       if (counted === 'not-started' && failures[counted] >= NO_PROGRESS_LIMIT) {
         return { state, failures, retry_at: null, last_error: `${cls}: ${detail}`,
-          blocked: { class: 'stalled', recovery: 'system', reason: `no progress: ${failures[counted]} launches in a row never started a worker; last: ${String(detail).slice(0, 300)}`, at: now } };
+          blocked: { class: 'stalled', recovery: 'system', reason: `no progress: ${failures[counted]} launches in a row never started a worker; last: ${cutText(detail, 300)}`, at: now } };
       }
       if (failures.repeat?.count >= NO_PROGRESS_LIMIT) {
-        return stop({ class: 'stalled', recovery: 'system', reason: `no progress: ${failures.repeat.count} identical ${cls} failures; last: ${String(detail).slice(0, 300)}` });
+        return stop({ class: 'stalled', recovery: 'system', reason: `no progress: ${failures.repeat.count} identical ${cls} failures; last: ${cutText(detail, 300)}` });
       }
       if (limits.maxRetriesPerTask !== null && total > limits.maxRetriesPerTask) {
-        return stop({ class: 'stalled', reason: `${total} failed attempts; last ${cls}: ${String(detail).slice(0, 300)}` });
+        return stop({ class: 'stalled', reason: `${total} failed attempts; last ${cls}: ${cutText(detail, 300)}` });
       }
       // A class outside the retry budget (an unavailable host) still waits for the first backoff step, never 0 ms.
       const backoff = this.config.retryBackoffMs;
@@ -2318,7 +2318,7 @@ export class Controller {
     };
     // A worker that left its boundary is never retried on the same provider: the task waits for the owner.
     if (v.violation) return { state: back, retry_at: null, last_error: `violation: ${v.detail}`,
-      blocked: { class: 'B3', reason: `boundary violation on ${op.executor_kind}: ${String(v.detail).slice(0, 300)}`, at: now } };
+      blocked: { class: 'B3', reason: `boundary violation on ${op.executor_kind}: ${cutText(v.detail, 300)}`, at: now } };
     // A routed run whose model the provider refused (MODEL_ROUTING 9, slice R5): that candidate alone waits until a recheck,
     // so the task neither loops on it nor holds the provider's other models; the next choice takes another candidate.
     const refusedModel = v.modelUnavailable && op.routing?.mode === 'auto' ? op.routing.decision?.chosen?.model ?? null : null;
@@ -2507,7 +2507,7 @@ export class Controller {
     } catch (error) {
       if (!(error instanceof WorkListError)) throw error;
       this.raiseBlocker(ctx, decl, { kind: 'work-authorization', class: 'B2', code: error.code,
-        reason: `No new worker started for ${decl.target.repository}: ${String(error.message).slice(0, 400)} (${error.code})`,
+        reason: `No new worker started for ${decl.target.repository}: ${cutText(error.message, 400)} (${error.code})`,
         requestedAction: `Name an open work item you wrote for campaign ${ctx.id} as its authorization, then run: supervisor recheck ${ctx.id}` },
       this.now(), { identity: error.code });
       return false;
@@ -4006,7 +4006,7 @@ export class Controller {
       const binding = this.planBinding(current, task.task_id);
       if (!binding.current) {
         this.raiseBlocker(ctx, decl, { kind: 'plan-integrity', class: 'B2',
-          reason: `No worker dispatched for ${task.task_id}: the approved plan does not verify (${String(binding.problem).slice(0, 400)})`,
+          reason: `No worker dispatched for ${task.task_id}: the approved plan does not verify (${cutText(binding.problem, 400)})`,
           requestedAction: `Restore the plan rows of ${ctx.id} (plan_amendments, task_specs) from a backup of the supervisor store, or cancel the campaign; ${recheckWords(decl, ctx.id)}` },
         this.now(), { identity: binding.problem });
         return null;
@@ -4027,7 +4027,7 @@ export class Controller {
         } catch (error) {
           if (!error?.code) throw error;
           this.raiseBlocker(ctx, decl, { kind: 'local-admission', class: 'B2', code: error.code,
-            reason: `No new worker started for ${this.projectWords(decl)}: ${String(error.message).slice(0, 400)} (${error.code})`,
+            reason: `No new worker started for ${this.projectWords(decl)}: ${cutText(error.message, 400)} (${error.code})`,
             requestedAction: `Confirm this project's rules or approve the plan again in the AIWorks dashboard, ${recheckWords(decl, ctx.id)}` },
           this.now(), { identity: error.code });
           return null;
@@ -4037,7 +4037,7 @@ export class Controller {
         try { governance = projectGovernance(decl.target.repository, this.governanceRoot); }
         catch (error) {
           this.raiseBlocker(ctx, decl, { kind: 'project-governance', class: 'B2',
-            reason: `No new worker dispatched: the governance of ${decl.target.repository} cannot be resolved from the governance checkout (${error.code ? `${error.code}: ` : ''}${String(error.message).slice(0, 400)})`,
+            reason: `No new worker dispatched: the governance of ${decl.target.repository} cannot be resolved from the governance checkout (${error.code ? `${error.code}: ` : ''}${cutText(error.message, 400)})`,
             requestedAction: `Make sure governanceRoot in the supervisor config.json names a current governance provider checkout in which exactly one registry/projects entry declares repository.github ${decl.target.repository}, then run: supervisor recheck ${ctx.id}` }, this.now());
           return null;
         }
@@ -4354,7 +4354,7 @@ export class Controller {
             policy: codePolicy, deniedPaths: [],
             evidenceTexts: [...(task.findings ?? []).map((f) => `${f.description ?? ''} ${f.evidence ?? ''}`), task.last_error ?? ''] });
         } catch (error) {
-          this.raiseBlocker(ctx, decl, { kind: 'research-context', class: 'B2', reason: String(error.message).slice(0, 500),
+          this.raiseBlocker(ctx, decl, { kind: 'research-context', class: 'B2', reason: cutText(error.message, 500),
             requestedAction: 'Repair the pinned code sources or broker configuration, then recheck.' }, this.now());
           return null;
         }
@@ -4369,7 +4369,7 @@ export class Controller {
       if (executor.researchOnly && !codePolicy) {
         try { prompt += researchContext({ gh: this.cmd.gh, git: this.cmd.git, workspace, declaration: decl, task: spec, now: this.now(), revision }); }
         catch (error) {
-          this.raiseBlocker(ctx, decl, { kind: 'research-context', class: 'B2', reason: String(error.message).slice(0, 500),
+          this.raiseBlocker(ctx, decl, { kind: 'research-context', class: 'B2', reason: cutText(error.message, 500),
             requestedAction: 'Restore read-only GitHub evidence access or narrow the declared research sources, then recheck.' }, this.now());
           return null;
         }
@@ -5381,7 +5381,7 @@ export class Controller {
       const until = choice.retryAt ?? Infinity;
       if (until - since < STALL_ALERT_MS || (record && record.status !== 'resolved')) return;
       const reasons = [...new Set(executorOrder(decl.executor).map(({ kind }) => accountWait(this.store, this.config, kind)?.reason)
-        .filter(Boolean).map((reason) => String(reason).slice(0, 120)))].slice(0, 3);
+        .filter(Boolean).map((reason) => cutText(reason, 120)))].slice(0, 3);
       const when = choice.retryAt ? `at ${new Date(choice.retryAt).toISOString().slice(0, 16).replace('T', ' ')} UTC at the earliest`
         : 'once its account can be used again (a sign-in, or a recheck)';
       this.openBlocker(ctx, decl, { dependency: STALL_DEPENDENCY, cls: 'B4', identity, parents: [],

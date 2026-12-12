@@ -86,7 +86,7 @@ async function leakSetup(t, scenario) {
 
 test('the GitHub adapter refuses unsafe text before any gh call and never echoes it; the owner-project rule binds only AIWorks', async (t) => {
   const env = environment(); t.after(() => env.cleanup());
-  const { publicationFindings } = await import('../../src/shared/public-text.mjs');
+  const { cutText, publicationFindings, redactPrivateHosts } = await import('../../src/shared/public-text.mjs');
   const { postComment } = await import('../../src/supervisor/adapters/github.mjs');
   const gh = [process.execPath, FAKE_GH];
   const bodyFile = join(env.tmp, 'body.md');
@@ -103,8 +103,10 @@ test('the GitHub adapter refuses unsafe text before any gh call and never echoes
   // #158: a private address or local host name in a worker's words is cut from every text field, and never refuses it.
   const address = (...parts) => parts.join('.');
   const hosts = [address(10, 0, 0, 5), `${address(192, 168, 7, 9)}:8443`, address(127, 0, 0, 1), address(169, 254, 1, 1), address(172, 20, 0, 3),
-    'fd12:3456::7', '[fe80::1]:8443', 'gate.example.lan', 'db.example.internal:5432', 'nas.local', 'nas.home.arpa'];
-  const ordinary = 'v10.2.3.4, version 10.2.3.4, 10.0.26300.1, 192.0.2.7:443, 2001:db8::7, 2026-12-12T10:11:12Z, .env.local, settings.local.json, example.com';
+    'fd12:3456::7', '[fe80::1]:8443', 'gate.example.lan', 'db.example.internal:5432', 'nas.local', 'nas.home.arpa',
+    '::1:52341', '::1:8443', 'fd12:3456:789a:1:be24:11ff:fe12:3456:8443', 'fd12:3456::7:18443', 'host:fd12:3456::7', 'db:fd12:3456::7', '_fd12::7_',
+    '*.example.lan', 'DNS:*.example.lan', '_gate.example.lan_', 'gate.internal = down', 'gate.local=1', 'gate.local(the NAS)'];
+  const ordinary = 'v10.2.3.4, version 10.2.3.4, 10.0.26300.1, 192.0.2.7:443, 2001:db8::7, 2026-12-12T10:11:12Z, .env.local, settings.local.json, example.com, https://github.com/example-org/sampleapp/blob/main/app.local';
   const words = `${ordinary}; connect ETIMEDOUT ${hosts.join(', ')}.`;
   postComment({ gh, repository: 'example-org/sampleapp', issue: 1, body: words, bodyFile });
   openPullRequest({ gh, repository: 'example-org/sampleapp', baseBranch: 'main', branch: 'campaign/c/T9', title: `T9: ${hosts[0]}`, body: words, bodyFile,
@@ -112,6 +114,11 @@ test('the GitHub adapter refuses unsafe text before any gh call and never echoes
   const sent = [env.comments().at(-1).body, env.prs().at(-1).body, env.prs().at(-1).title];
   for (const host of hosts) assert.ok(!sent.join('\n').includes(host), `${host} was published`);
   for (const body of sent.slice(0, 2)) assert.ok(body.startsWith(`${ordinary}; connect ETIMEDOUT [private address]`), body);
+  assert.doesNotMatch(sent[0], /fd12|::1|gate|nas|example\.lan/, 'no part of one either');
+  // A text AIWorks shortens before it publishes it never ends in a piece of an address the redaction would not know.
+  for (let max = 0; max < words.length; max += 1) {
+    assert.ok(redactPrivateHosts(words).startsWith(redactPrivateHosts(cutText(words, max))), `cut at ${max}`);
+  }
   const sibling = ['netbka', 'sibling-project'].join('/');
   assert.deepEqual(publicationFindings(`see ${sibling} and src/a.mjs`, { repository: 'example-org/sampleapp' }), []);
   assert.deepEqual(publicationFindings(`see ${sibling}`, { repository: 'netbka/aiworks' }), ['another upstream-owner project']);

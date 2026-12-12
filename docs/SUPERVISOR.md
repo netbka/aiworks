@@ -164,8 +164,8 @@ and the GitHub adapter checks again at each call. A refusal names categories onl
 A private address is cut, not refused (#158): it appears in ordinary error text, and a refusal would stall the delivery.
 `rest` in `src/supervisor/adapters/github.mjs`, the one function every GitHub write goes through, passes each text field
 (title and body today, any new one by default) through `redactPrivateHosts` (`src/shared/public-text.mjs`), after that
-check. Private, loopback, link-local and shared-range (100.64.0.0/10) IPv4, with or without a port, and loopback,
-unique-local and link-local IPv6 become `[private address]`; names under `.lan`, `.local`, `.internal`, `.home.arpa`,
+check. Private, loopback, link-local and shared-range (100.64.0.0/10) IPv4, and loopback, unique-local and
+link-local IPv6, each with or without a port, become `[private address]`; names under `.lan`, `.local`, `.internal`, `.home.arpa`,
 `.intranet`, `.localdomain` and `.corp` become `[private host]`. Owner alerts are cut the same way before any transport
 gets them. `localhost`, `0.0.0.0`, documentation ranges, `host.docker.internal` and file names such as
 `settings.local.json` stay.
@@ -173,10 +173,18 @@ gets them. `localhost`, `0.0.0.0`, documentation ranges, `host.docker.internal` 
 - **Records keep the original**: the task row, the journal, the outbox and the local work list. A published report's
   sha256 is that of the stored original.
 - **Commits are never changed** or refused for an address: pushed files, diffs and commit messages go out as committed.
-- **Not certain**: a bare four-part version inside a private range (`10.2.3.4`) reads as an address and is cut, unless `v`
-  or the word "version" stands right before it and no port follows. A code property such as `row.local` in a report reads
-  as a host name. An address a worker cut short, a public name of a private machine and a bare machine name are not
-  recognised; list such names in `privateTerms`.
+- **Shortened text**: a reason AIWorks shortens before storing it is cut in front of an address or local host name, never
+  inside one (`cutText`), so no unrecognisable piece such as the first three numbers is left. A text that a worker or a
+  tool had already cut short can still hold such a piece.
+- **Cut without need**: a bare four-part version inside a private range (`10.2.3.4`), unless `v` or the word "version"
+  stands right before it and no port follows; a code property such as `row.local`, also when it is called or assigned,
+  because `gate.local=1` reads the same; a slice such as `a[::1]`; a file such as `/etc/rc.local`; a package such as
+  `com.acme.internal`. `this.` and `self.` properties, file names that start with a dot and the paths of GitHub links stay.
+- **Not recognised**: a public name of a private machine, a bare machine name, and names under `.local` or `.internal`
+  whose first label is usually code or a file (`config`, `settings`, `appsettings`, `env`, `process`, `module`, `package`).
+  List such names in `privateTerms`, which refuses the text instead.
+- **Comment markers** are cut too, so two campaign ids that differ only in a private address or local host name would share
+  one marker on the same issue, and the second comment would be taken for the first. Do not name campaigns that way.
 
 Completion guidance names the actual target and
 deliverable. SQLite uses FULL synchronization; atomic file writes fsync their contents,

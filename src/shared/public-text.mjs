@@ -143,14 +143,31 @@ const PORT = String.raw`(?::\d{1,5}(?!\w))?`;
 // number, unless a port follows; any other four-part version inside a private range cannot be told from an address.
 const IPV4 = new RegExp(String.raw`(?<!\d|\d\.)(\d{1,3}(?:\.\d{1,3}){3})(?!\d|\.\d)(${PORT})`, 'g');
 const VERSION_BEFORE = /(?<![\p{L}\p{N}_])(?:v\.?|(?:version|ver|верси[а-я]+)[\s"'`:=.]{0,3})$/iu;
-// A whole run of hex digits, colons and dots, with a zone and, in brackets, a port; net.isIPv6 decides what it is.
-const IPV6 = new RegExp(String.raw`\[([0-9a-f:.]{2,45})(?:%[\w.-]+)?\]${PORT}|(?<![\w:.])([0-9a-f:][0-9a-f:.]*)(?:%[\w.-]+)?(?!\w)`, 'gi');
-// A name under a suffix that only a private network resolves. Its suffix is written in one case (`Acme.Internal` is a
-// code namespace), and a file name (`settings.local.json`, `.env.local`) is no host.
-const HOST = new RegExp(String.raw`(?<![\w.-])((?:[A-Za-z0-9_](?:[\w-]{0,61}[A-Za-z0-9_])?\.){1,8}(?:lan|LAN|local|LOCAL|internal|INTERNAL|intranet|INTRANET|localdomain|LOCALDOMAIN|corp|CORP|home\.arpa|HOME\.ARPA))(?![\w-]|\.\w)${PORT}`, 'g');
-// Names every Docker installation has, and first labels that are code or files, never a machine; a property that code
-// calls or assigns (`row.local()`, `row.internal = 1`) is none either.
-const NO_HOST = /^(?:[a-z]+\.docker\.internal|(?:this|self)\.[\w.-]+|(?:config|settings|appsettings|env|process|module|package)\.(?:local|internal))$/i;
+// A whole run of hex digits, colons and dots, with a zone and, in brackets, a port (ipv6In says what is in it). It may
+// start right after the single colon of a label (`host:fd00::1`), never inside a word or after `::` (`std::abc`).
+const IPV6 = new RegExp(String.raw`\[([0-9a-f:.]{2,60})(?:%[\w.-]+)?\]${PORT}|(?<![A-Za-z0-9]|::)([0-9a-f:][0-9a-f:.]*)(?:%[\w.-]+)?(?![A-Za-z0-9])`, 'gi');
+// A name under a suffix that only a private network resolves, with the `*.` of a certificate. Its suffix is written in one
+// case (`Acme.Internal` is a code namespace), and the start of a longer name (`settings.local.json`) is no host. The path
+// of a GitHub link is passed over: a file there may end the same way, and the link would break.
+const HOST = new RegExp(String.raw`https:\/\/github\.com\/[\w./%@+~-]*|(?<!\w|[\w)\]]\.)(?:\*\.)?((?:[A-Za-z0-9_](?:[\w-]{0,61}[A-Za-z0-9_])?\.){1,32}(?:lan|LAN|local|LOCAL|internal|INTERNAL|intranet|INTRANET|localdomain|LOCALDOMAIN|corp|CORP|home\.arpa|HOME\.ARPA))(?![A-Za-z0-9]|[_-]\w|\.\w)${PORT}`, 'g');
+// Names every Docker installation has, and first labels that are code or files, never a machine.
+const NO_HOST = /^(?:[a-z]+\.docker\.internal|(?:this|self)\.(?:[\w-]+\.)*(?:local|internal)|(?:config|settings|appsettings|env|process|module|package)\.(?:local|internal))$/i;
+
+const privateIpv6 = (value) => isIPv6(value) && PRIVATE_NETWORKS.check(value, 'ipv6');
+/**
+ * Where a private IPv6 address starts in a run of hex digits, colons and dots, or -1. The run may carry an unbracketed
+ * port, as Node writes a network error (`::1:52341`), which can even look like one more group, and may begin with labels
+ * that happen to be hex (`db:fd00::1`). A run that starts as a global address (2000::/3) is never searched for a private end.
+ */
+function ipv6In(run) {
+  for (let start = 0; ;) {
+    const value = run.slice(start);
+    if (privateIpv6(value) || privateIpv6(value.replace(/[.:]\d{1,5}$/, ''))) return start;
+    const label = /^[0-9a-f]+:(?!:(?!:))/i.exec(value)?.[0];
+    if (!label || /^[23][0-9a-f]{3}:/i.test(label)) return -1;
+    start += label.length;
+  }
+}
 
 /**
  * `text` with every private, loopback and link-local address, with or without a port, and every local host name replaced
@@ -163,13 +180,27 @@ export function redactPrivateHosts(text) {
   return String(text ?? '')
     .replace(IPV6, (match, bracketed, bare) => {
       // Prose may end the run with its own `:` or `.`.
-      const address = bracketed ?? bare, end = bracketed ? '' : /(?:(?<!:):|\.)?$/.exec(address)[0];
-      const value = end ? address.slice(0, -end.length) : address;
-      return isIPv6(value) && PRIVATE_NETWORKS.check(value, 'ipv6') ? `[private address]${end}` : match;
+      const run = bracketed ?? bare, end = bracketed ? '' : /(?:(?<!:):|\.+)?$/.exec(run)[0];
+      const start = run.includes(':') ? ipv6In(run.slice(0, run.length - end.length)) : -1;
+      return start < 0 ? match : `${run.slice(0, start)}[private address]${end}`;
     })
     .replace(IPV4, (match, address, port, offset, whole) =>
       !isIPv4(address) || !PRIVATE_NETWORKS.check(address, 'ipv4') || (!port && VERSION_BEFORE.test(whole.slice(Math.max(0, offset - 20), offset)))
         ? match : '[private address]')
+    // After a single dot it is a file name (`.env.local`), unless its suffix is none a file or a property has.
     .replace(HOST, (match, name, offset, whole) =>
-      NO_HOST.test(name) || /^.*\.(?:local|internal)(?:\(|\s?=)/i.test(whole.slice(offset, offset + name.length + 2)) ? match : '[private host]');
+      name === undefined || NO_HOST.test(name) || (/(?<!\.)\.$/.test(whole.slice(Math.max(0, offset - 2), offset)) && /\.(?:local|internal)$/i.test(name)) ? match : '[private host]');
+}
+
+/**
+ * The first `max` characters of `text`, `mark` included when it was cut. The cut never falls inside an address or name
+ * redactPrivateHosts would replace: a piece of one (`192.168.7`) would no longer be recognised when the text is published.
+ */
+export function cutText(text, max, mark = '') {
+  const whole = String(text ?? '');
+  if (whole.length <= max) return whole;
+  const near = whole.slice(0, max + 300), shown = redactPrivateHosts(near);
+  let end = max - mark.length;
+  while (end > 0 && !shown.startsWith(redactPrivateHosts(near.slice(0, end)))) end--;
+  return near.slice(0, end) + mark;
 }
