@@ -16,7 +16,7 @@ import * as gitA from './adapters/git.mjs';
 import * as github from './adapters/github.mjs';
 import { authorityDigest, canonicalJson, executorOrder, overlayGovernance, projectGovernance, webBuildOrigins, webBuildRefusal, webDeployEnvRefusal, webDeployProdGranted } from './campaign.mjs';
 import { deployEnvNames, deployEnvSpec, redactAbandonedRun } from './deploy-env.mjs';
-import { deployToolPrompt, deployToolSettings, finishDeployTool, readDeployEvents } from './deploy-tool.mjs';
+import { deployToolPrompt, deployToolSettings, finishDeployTool, readbackProof, readDeployEvents } from './deploy-tool.mjs';
 import { localProjectName, resolveCheckout, resolveLocalProject } from './project-connect.mjs';
 import { admissionBudget } from './api.mjs';
 import { currentSettings, effectiveLimits, projectOf, protectedAreasFor, protectedPaths } from './project-settings.mjs';
@@ -35,7 +35,7 @@ import { MAX_CITES, productDefectsOf } from './adapters/claude.mjs';
 import { runnerIdentified, stopOwnedRun, readJsonIfExists, readTextIfExists, writeAtomic } from './proc.mjs';
 import { pendingInstructions, attachInstructions, decisionInstructions } from './instructions.mjs';
 import { answerGuidance, answersItself, autoOption, autoParts, carriedAnswers, decideGuidance, decisionId, isDecision, sendsBack, settledPoints, structuredDecision } from './decisions.mjs';
-import { deliverableWithDefects, mergedHead, OWNER_CHANGES, ownerChangesFinding } from './result-review.mjs';
+import { deliverableWithDefects, mergedHead, OWNER_CHANGES, ownerChangesFinding, READBACK, reportDigestOf } from './result-review.mjs';
 import { AUTO_POLICIES, autoReceipt, indicators, policyInputs, priorAttempt, receiptInputs, staticReceipt } from './router.mjs';
 import { roleCatalog } from './governance.mjs';
 import { ACCEPT_TASK, PLAN_TASK, admitAmendment, settleAmendment, specOf as storedSpecOf, specsOf as storedSpecsOf, verifyChain } from './plan.mjs';
@@ -1896,6 +1896,17 @@ export class Controller {
     } catch (error) { this.log(`deploy tool events of ${op.id} not journaled: ${String(error?.message ?? error).slice(0, 200)}`); }
   }
 
+  /**
+   * The proof that lets a transfer skip the second worker, or null: the task asked for it (web.review "readback"), the
+   * operator switched it on (config.json `readbackReview: true`), the campaign is not a PROD one, and the run's deploy tool
+   * calls, as journaled, end in a comparison that matched (readbackProof). Anything else goes to independent verification.
+   */
+  readbackOf(ctx, op, spec, decl) {
+    if (spec.web?.review !== 'readback' || spec.web.mode !== 'build' || spec.deliverable !== 'report' || this.config.readbackReview !== true || decl.target?.environment === 'prod') return null;
+    return readbackProof(this.store.all("SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'deploy-tool-call' ORDER BY seq", ctx.id)
+      .map((row) => row.detail).filter((item) => item?.op === op.id));
+  }
+
   consume(ctx, op, run) {
     const external = readJsonIfExists(join(op.run_dir, 'spec.json'))?.externalContainment;
     if (run.containment !== 'windows-job-v1' || run.containmentStopped !== true ||
@@ -2427,6 +2438,14 @@ export class Controller {
         const spec = specOf(this.store, ctx.id, task.task_id, decl);
         const head = spec.deliverable === 'commit' ? value.headSha : op.base_sha;
         const signature = operationSignature({ ...op, outcome: v });
+        const readback = this.readbackOf(ctx, op, spec, decl);
+        if (readback && !/^[0-9a-f]{40}$/.test(head ?? '')) this.log(`readback of ${op.id} not used: no revision`);
+        else if (readback) {
+          this.store.journal(ctx.id, 'verified-by-readback', { task: task.task_id, op: op.id, readback }, this.now());
+          return { state: 'verified', head_sha: head, verified_sha: head, result: value, signature, retry_at: null, last_error: null, failures: {},
+            verification: { verdict: 'accepted', method: READBACK, targetSha: head, reportDigest: reportDigestOf({ result: value }), readback, findings: [], criteria: [],
+              summary: 'The deploy tool took a fresh export of the target after the transfer and it matched the source; no second worker checked this transfer.' } };
+        }
         return { state: 'implemented', head_sha: head, result: value, signature, retry_at: null, last_error: null, failures: {} };
       }
       if (value.result === 'blocked-owner-reserved') {

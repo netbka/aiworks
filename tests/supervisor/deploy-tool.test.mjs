@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createDeployTools, finishDeployTool, readDeployEvents } from '../../src/supervisor/deploy-tool.mjs';
+import { createDeployTools, finishDeployTool, readbackProof, readDeployEvents } from '../../src/supervisor/deploy-tool.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const VALUES = { ELMA_TEST_CREDENTIAL_HOST: 'https://test.example.invalid', ELMA_TEST_TOKEN: 'SYNTHtestTOKEN-0001',
@@ -189,4 +189,44 @@ test('the target decides, not the archive: an archive from the author source dep
   await tools.pack({ dir: 'source', archive: 'source.e365' });
   assert.equal((await tools.deploy({ server: 'test', archive: 'source.e365' })).exitCode, 0, 'TEST is not the author: the form goes by import');
   assert.equal(elma().length, 1);
+});
+
+test('a transfer is proved only by a fresh export of TEST that matches the source after the last deploy, never on PROD', async (t) => {
+  const { dir, runDir, tools: make } = setup(t);
+  const state = join(dir, 'servers.json');
+  const servers = { [VALUES.ELMA_DEV2_CREDENTIAL_HOST]: { 'objects/form.json': 'new', 'objects/other.json': 'newer on the source, not in this transfer' },
+    [VALUES.ELMA_TEST_CREDENTIAL_HOST]: { 'objects/form.json': 'old', 'objects/other.json': 'as it was' } };
+  const hold = (host, files) => { Object.assign(servers[host], files); writeFileSync(state, JSON.stringify(servers)); };
+  hold(VALUES.ELMA_TEST_CREDENTIAL_HOST, {});
+  const tools = make({ FAKE_PM_STATE: state });
+  const verify = (paths = ['objects/form.json']) => tools.verify_transfer({ server: 'test', source: 'dev2', code: 'sample_solution', paths });
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  assert.deepEqual(tools.compare({ a: 'source', b: 'target' }).changed.files, ['objects/form.json', 'objects/other.json']);
+  tools.copy({ from: 'source/objects/form.json', to: 'target/objects/form.json' });
+  await tools.pack({ dir: 'target', archive: 'target.e365' });
+  const deployed = await tools.deploy({ server: 'test', archive: 'target.e365' });
+  assert.deepEqual(deployed.changedOnServer.files, ['objects/form.json']);
+
+  // The command said OK, but the server still holds the old form: no proof.
+  const lost = await verify();
+  assert.equal(lost.matches, false);
+  assert.deepEqual(lost.notAsDeployed.files, ['objects/form.json']);
+  assert.equal(readbackProof(readDeployEvents(runDir)), null);
+  hold(VALUES.ELMA_TEST_CREDENTIAL_HOST, { 'objects/form.json': 'new' });
+  // What the packet asked for and the import left out is named, and so is a path neither server has.
+  assert.deepEqual((await verify(['objects/other.json'])).differsFromSource.files, ['objects/other.json']);
+  assert.deepEqual((await verify(['objects/form.json', 'objects/typo.json'])).unknownPaths, ['objects/typo.json']);
+  assert.equal(readbackProof(readDeployEvents(runDir)), null);
+
+  const match = await verify();
+  assert.equal(match.matches, true);
+  assert.deepEqual(match.otherDifferences.files, ['objects/other.json'], 'a difference outside the transfer is still named');
+  const events = readDeployEvents(runDir);
+  assert.deepEqual(readbackProof(events).map(({ code, files }) => ({ code, files })), [{ code: 'sample_solution', files: 1 }]);
+  // A deploy after the comparison, a Solution without one, a call cut short or any write to PROD takes the proof away.
+  const deploy = events.find((item) => item.tool === 'deploy'), last = events.at(-1);
+  for (const more of [deploy, { ...deploy, code: 'second_solution' }, { ...last, interrupted: true }, { ...last, server: 'prod' }]) {
+    assert.equal(readbackProof([...events, more]), null);
+  }
 });

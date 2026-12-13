@@ -371,14 +371,17 @@ export function validateTask(task, where, { seen, constraints, bad, local = fals
  * names a `mode`: "acceptance" (the default when absent, so older declarations digest as before) or "build".
  */
 function validateWeb(w, where, bad, { task = false } = {}) {
-  const keys = ['urls', 'resourceOrigins', ...(task ? ['mode', 'deployEnv', 'allowProd'] : [])];
+  const keys = ['urls', 'resourceOrigins', ...(task ? ['mode', 'deployEnv', 'allowProd', 'review'] : [])];
   if (!w || typeof w !== 'object' || Array.isArray(w) || Object.keys(w).some((key) => !keys.includes(key))) {
-    bad(`${where} must be { urls, resourceOrigins?${task ? ', mode?, deployEnv?, allowProd?' : ''} }`);
+    bad(`${where} must be { urls, resourceOrigins?${task ? ', mode?, deployEnv?, allowProd?, review?' : ''} }`);
   } else {
     if (w.mode !== undefined && !WEB_MODES.includes(w.mode)) bad(`${where}.mode must be ${WEB_MODES.join(' or ')}`);
     // A build task's deploy environment (aiworks#64): allowlisted names to credential references, part of the scope.
     const deploy = task ? deployEnvProblem(w) : null;
     if (deploy) bad(`${where}: ${deploy}`);
+    // A transfer to TEST may be accepted on the deploy tool's own comparison with the source (readbackProof); never one that can reach PROD.
+    if (task && w.review !== undefined && (w.review !== 'readback' || w.mode !== 'build' || !w.deployEnv || w.allowProd !== undefined ||
+        Object.keys(w.deployEnv).some((key) => key.startsWith('ELMA_PROD_')))) bad(`${where}.review may only be "readback", on a build task whose deployEnv names no ELMA_PROD_*`);
     if (!Array.isArray(w.urls) || w.urls.length < 1 || w.urls.length > 8 || !w.urls.every(webUrl)) bad(`${where}.urls must be 1..8 http(s) URLs without credentials`);
     if (w.resourceOrigins !== undefined && (!Array.isArray(w.resourceOrigins) || w.resourceOrigins.length > 16 ||
         !w.resourceOrigins.every((url) => webUrl(url) && new URL(url).origin === url))) bad(`${where}.resourceOrigins must be 0..16 http(s) origins`);

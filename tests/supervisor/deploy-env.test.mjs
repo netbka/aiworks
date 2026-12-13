@@ -168,3 +168,43 @@ test('a stored build campaign whose registry switch is off is held before dispat
   assert.equal(store.all('SELECT id FROM operations WHERE campaign_id = ?', d.campaignId).length, 0, 'no run started');
   assert.deepEqual(env.calls(), []);
 });
+
+test('a transfer skips the verifier only with the operator\'s switch, the task\'s request and a matching comparison', { skip: skipWithoutSqlite }, async (t) => {
+  const prod = { ...deployEnv, ELMA_PROD_CREDENTIAL_HOST: 'prod-host', ELMA_PROD_TOKEN: 'prod-token' };
+  for (const change of [{ deployEnv: prod }, { deployEnv: prod, allowProd: true }, { deployEnv: undefined }, { review: 'none' }]) {
+    const d = buildDeclaration();
+    d.tasks[0].web = { ...d.tasks[0].web, review: 'readback', ...change };
+    assert.throws(() => validateDeclaration(JSON.parse(JSON.stringify(d))), /review/);
+  }
+  const { Store } = await import('../../src/supervisor/store.mjs');
+  const { Controller } = await import('../../src/supervisor/controller.mjs');
+  const { campaignStart } = await import('../../src/supervisor/api.mjs');
+  const governanceRoot = governanceWith(t, { buildOrigins: [DEV], deployEnv: true });
+  const envFile = join(governanceRoot, '..', 'deploy.env');
+  writeFileSync(envFile, Object.entries(FAKE).map(([ref, value]) => `${ref.toUpperCase().replace(/[^A-Z0-9]/g, '_')}='${value}'`).join('\n'));
+  const chrome = join(governanceRoot, '..', 'chrome');
+  mkdirSync(join(chrome, '155.0.8059.39'), { recursive: true });
+  writeFileSync(join(chrome, 'chrome.exe'), '');
+  const roles = async ({ implement = 'report-readback', readbackReview = true, review = 'readback' }) => {
+    const env = environment({ scenario: { implement: [implement], verify: ['accept-report-criterion'] },
+      config: { governanceRoot, readbackReview, browserLogin: { credentialStore: { kind: 'env-file', path: envFile }, profiles: [] },
+        deployTool: { elmaWorktree: join(chrome, 'platform'), elmaTaskId: 'aiworks-deploy', packer: { command: [join(chrome, 'packer.exe')], hostEnv: 'PACKER_HOST', tokenEnv: 'PACKER_TOKEN' } } } });
+    const store = new Store(join(env.dataDir, 'supervisor.db')), d = buildDeclaration();
+    if (review) d.tasks[0].web.review = review;
+    campaignStart(store, d);
+    const controller = new Controller({ store, config: { ...env.config, commands: { ...env.config.commands, chrome: [join(chrome, 'chrome.exe')] } }, dataDir: env.dataDir, fault: null });
+    try {
+      await runUntil(controller, store, d.campaignId, (c) => c.control === 'finished');
+      const task = store.task(d.campaignId, 'W1');
+      assert.equal(task.state, 'done');
+      return { roles: env.calls().map((call) => call.role), verification: task.verification };
+    } finally { controller.release(); store.close(); env.cleanup(); }
+  };
+  const proved = await roles({});
+  assert.deepEqual(proved.roles, ['implement']);
+  assert.equal(proved.verification.method, 'deploy-readback');
+  assert.equal(proved.verification.readback[0].files, 3);
+  for (const change of [{ readbackReview: false }, { review: null }, { implement: 'report-readback-differs' }]) {
+    assert.deepEqual((await roles(change)).roles, ['implement', 'verify'], JSON.stringify(change));
+  }
+});

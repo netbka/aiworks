@@ -20,7 +20,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ALLOW_PROD, cutSecrets, DEPLOY_ENV_KEY, hostOrigin, secretsOf } from './deploy-env.mjs';
 
 export const DEPLOY_SERVER = 'aiworks_deploy';
-export const DEPLOY_TOOLS = ['export_solution', 'unpack', 'pack', 'list_files', 'read_file', 'write_file', 'copy', 'deploy'];
+export const DEPLOY_TOOLS = ['export_solution', 'unpack', 'pack', 'list_files', 'read_file', 'write_file', 'copy', 'compare', 'deploy', 'verify_transfer'];
 const SCRIPT = fileURLToPath(import.meta.url);
 const CODE = /^[A-Za-z0-9_]{1,64}$/;
 const TOKEN_MARK = /^\[solution-token:([a-f0-9]{16})\]$/;
@@ -76,8 +76,10 @@ export function deployToolPrompt(spec, available) {
     'Use them only for a change the packet says to transfer by package import. They work only inside this run\'s scratch folder, by relative paths; there is no shell. ' +
     `export_solution exports a Solution read-only from ${sources.length ? sources.join(', ') : 'no declared server'}; pack makes a named .e365 archive of a folder (kept outside the scratch folder) and unpack reverses it; list_files, read_file, write_file and copy change files of the scratch folder; ` +
     `deploy imports an archive this run packed, by its name, into ${targets.length ? targets.join(' or ') : 'no declared server'} through the platform's own "elma-dev deploy", which proves the server and takes a rollback snapshot before it writes. ` +
+    'compare names what differs between two exported folders, or the changed lines of two files: use it instead of reading both. ' +
     'Take a fresh export of the target\'s Solution, replace in it only the objects the packet changes (taken from a fresh export of the source server), pack it and deploy that archive. ' +
     'The tools hold the server credentials; you never see or need them. Every export and deploy is recorded. In the report name each deploy: server, Solution, archive sha256, exit code and the command\'s result lines. ' +
+    'After the last change of a Solution call verify_transfer with every file or folder of it that the packet transfers: the program takes a fresh export of the target and compares it with the source, so do not export and compare again yourself. Put its result in the report. ' +
     'Exit code 0 is not acceptance: check the change on the pages afterwards.\n';
 }
 
@@ -144,6 +146,15 @@ const sha256File = (path) => createHash('sha256').update(readFileSync(path)).dig
 const widgetHashes = (dir) => existsSync(join(dir, 'widgets'))
   ? Object.fromEntries(walk(join(dir, 'widgets')).filter((entry) => !entry.dir).map((entry) => [`widgets/${entry.path}`, sha256File(join(dir, 'widgets', ...entry.path.split('/')))]))
   : {};
+// Every file of an exported or unpacked Solution except its root package.json: the server writes that one anew at each
+// export (error ids, a catalogue of related objects), so it says nothing about what was imported.
+const treeHashes = (dir) => Object.fromEntries(walk(dir).filter((entry) => !entry.dir && entry.path !== 'package.json')
+  .map((entry) => [entry.path, sha256File(join(dir, ...entry.path.split('/')))]));
+const differing = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].filter((path) => a[path] !== b[path]).sort();
+// A manifest lists every object of its kind, also those this transfer leaves as they were, so a merged one may differ from
+// the source; it must still be what was deployed.
+const isManifest = (path) => /(^|\/)manifest\.json$/.test(path);
+const MAX_NAMED = 200;
 // A child's inherited environment: no deploy name or permit, and none of the packer's own names (set per child below).
 const baseEnv = (env, packer = {}) => Object.fromEntries(Object.entries(env).filter(([key]) => !NOT_PASSED.test(key) &&
   ![packer.hostEnv, packer.tokenEnv, packer.pathEnv].includes(key)));
@@ -268,22 +279,29 @@ export function createDeployTools(config, env = process.env) {
   const exportsFile = join(state, 'exports.json');
   const readExports = () => { try { return JSON.parse(readFileSync(exportsFile, 'utf8')); } catch { return {}; } };
   const writeExport = (key, value) => { const all = readExports(); if (value) all[key] = value; else delete all[key]; writeFileSync(exportsFile, JSON.stringify(all)); };
+  // The files of `dir` as the packer gives them back after a pack and an unpack, or null when the round trip failed.
+  const roundTrip = async (dir, read) => {
+    const work = join(state, `roundtrip-${randomBytes(6).toString('hex')}`), archive = `${work}.e365`, back = join(work, 'back');
+    let copy = null;
+    try {
+      copy = staged(dir);
+      const packed = await packer(['pack', `--src=${copy}`, `--out=${archive}`]);
+      if (packed.code !== 0 || !existsSync(archive)) return null;
+      const opened = await packer(['unpack', `--src=${archive}`, `--out=${back}`]);
+      return opened.code === 0 ? read(back) : null;
+    } catch { return null; }
+    finally { for (const path of [copy, work, archive].filter(Boolean)) rmSync(path, { recursive: true, force: true }); }
+  };
   const recordExport = async (tier, code, out) => {
     let locked = null;
     try { locked = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8').replace(/^﻿/, ''))?.settings?.locked ?? null; } catch { locked = null; }
-    const work = join(state, `roundtrip-${randomBytes(6).toString('hex')}`), archive = `${work}.e365`, back = join(work, 'back');
-    let widgets = null, copy = null;
-    try {
-      copy = staged(out);
-      const packed = await packer(['pack', `--src=${copy}`, `--out=${archive}`]);
-      if (packed.code === 0 && existsSync(archive)) {
-        const opened = await packer(['unpack', `--src=${archive}`, `--out=${back}`]);
-        if (opened.code === 0) widgets = widgetHashes(back);
-      }
-    } catch { widgets = null; }
-    finally { for (const path of [copy, work, archive].filter(Boolean)) rmSync(path, { recursive: true, force: true }); }
-    writeExport(`${tier}:${code}`, { locked, widgets });
+    const files = await roundTrip(out, treeHashes);
+    const widgets = files && Object.fromEntries(Object.entries(files).filter(([path]) => path.startsWith('widgets/')));
+    writeExport(`${tier}:${code}`, { locked, widgets, files });
   };
+  // Per `${tier}:${code}`: the files of this run's last deploy and what its deploys changed on the server.
+  const deploysFile = join(state, 'deploys.json');
+  const readDeploys = () => { try { return JSON.parse(readFileSync(deploysFile, 'utf8')); } catch { return {}; } };
   const packedCopy = (name, into) => {
     const file = archiveFile(name), recorded = readPacked()[name];
     if (!recorded || !existsSync(file)) throw refusal(`${name} is not an archive this run packed.`);
@@ -382,6 +400,27 @@ export function createDeployTools(config, env = process.env) {
     return { from, to, replaced: true };
   }
 
+  // What differs between two folders, or two text files, of the scratch folder: names for folders, changed lines for files.
+  function compare({ a, b }) {
+    const left = confined(scratch, a), right = confined(scratch, b);
+    for (const [rel, path] of [[a, left], [b, right]]) if (!existsSync(path)) throw refusal(`${rel} does not exist.`);
+    const folders = [left, right].map((path) => statSync(path).isDirectory());
+    if (folders[0] !== folders[1]) throw refusal('Compare two folders or two files.');
+    if (folders[0]) {
+      const [one, two] = [treeHashes(left), treeHashes(right)];
+      const name = (list) => ({ count: list.length, files: list.slice(0, MAX_NAMED) });
+      return { a, b, same: differing(one, two).length === 0, changed: name(differing(one, two).filter((path) => one[path] && two[path])),
+        onlyInA: name(Object.keys(one).filter((path) => !two[path]).sort()), onlyInB: name(Object.keys(two).filter((path) => !one[path]).sort()),
+        note: 'A package.json in the root of the folders is not compared.' };
+    }
+    const run = spawnSync('git', ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', left, right], { cwd: state, encoding: 'utf8', windowsHide: true,
+      timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: baseEnv(env, packerSettings) });
+    if (![0, 1].includes(run.status)) throw refusal('The files could not be compared.');
+    // The first four lines are git's header: it names the folders of this host.
+    const text = cut(run.stdout.split('\n').filter((line, index) => index > 5 || !/^(diff --git|index |--- |\+\+\+ )/.test(line)).join('\n'));
+    return { a, b, same: run.status === 0, diff: text.slice(0, 40_000), truncated: text.length > 40_000 };
+  }
+
   const git = (args) => spawnSync('git', ['-C', elmaWorktree, ...args], { encoding: 'utf8', windowsHide: true, timeout: 120_000,
     env: baseEnv(env, packerSettings) });
 
@@ -422,7 +461,7 @@ export function createDeployTools(config, env = process.env) {
   }
 
   async function deploy({ server: tier, archive }) {
-    let target = null, sha256 = null, solution = null, commit = null, run = null, id = null;
+    let target = null, sha256 = null, solution = null, commit = null, run = null, id = null, changed = null;
     try {
       if (!['test', 'prod'].includes(tier)) throw refusal('server is test or prod.');
       target = server(tier);
@@ -446,6 +485,7 @@ export function createDeployTools(config, env = process.env) {
         const opened = await packer(['unpack', `--src=${copied}`, `--out=${unpacked}`]);
         if (opened.code !== 0) throw refusal(`The archive could not be unpacked: ${tail(opened.output)}`);
         walk(unpacked);
+        const sent = treeHashes(unpacked);
         let manifest;
         try { manifest = JSON.parse(readFileSync(join(unpacked, 'package.json'), 'utf8').replace(/^\uFEFF/, '')); } catch { manifest = null; }
         const code = manifest?.solution?.code ?? manifest?.code ?? null;
@@ -505,6 +545,11 @@ export function createDeployTools(config, env = process.env) {
           [`ELMA_${target.name}_HOST`]: target.origin, [ALLOW_PROD]: prod ? 'true' : 'false' };
         id = started({ tool: 'deploy', server: tier, origin: target.origin, code: solution, archiveSha256: sha256, commit });
         run = await runChild([node, cli, 'deploy', tier, solution], { cwd: elmaWorktree, env: childEnv, timeoutMs: DEPLOY_TIMEOUT_MS });
+        // For verify_transfer: what this run sent, and which of it the server did not hold before the first deploy.
+        const deploys = readDeploys(), held = recorded?.files ?? null;
+        changed = held ? differing(sent, held).filter((path) => sent[path]) : null;
+        deploys[key] = { files: sent, exitCode: run.code, changed: changed && [...new Set([...(deploys[key]?.changed ?? []), ...changed])].sort() };
+        writeFileSync(deploysFile, JSON.stringify(deploys));
       } finally {
         rmSync(work, { recursive: true, force: true });
         release();
@@ -514,10 +559,58 @@ export function createDeployTools(config, env = process.env) {
       event({ ...(id ? { id } : {}), phase: 'end', tool: 'deploy', server: ['test', 'prod'].includes(tier) ? tier : null, origin: target?.origin ?? null,
         code: solution, archiveSha256: sha256, commit, exitCode: run?.code ?? null, refused: !id });
     }
-    return { server: tier, solution, archiveSha256: sha256, commit, exitCode: run.code, output: tail(run.output) };
+    return { server: tier, solution, archiveSha256: sha256, commit, exitCode: run.code,
+      ...(changed ? { changedOnServer: { count: changed.length, files: changed.slice(0, MAX_NAMED) } } : {}), output: tail(run.output) };
   }
 
-  return { export_solution: exportSolution, unpack, pack, list_files: listFiles, read_file: readFile, write_file: writeFile, copy, deploy, cut };
+  /**
+   * Whether the target now holds the transferred files exactly as the source does: a fresh export of the target, compared by
+   * this program with the source's export of this run (both as the packer gives them back). `paths` are the files or folders
+   * of the Solution the packet transfers; every file a deploy of this run changed is added to them. A match is recorded as
+   * the run's proof (`readback`), which no text of the worker can make.
+   */
+  async function verifyTransfer({ server: tier, source: from, code, paths }) {
+    if (!['test', 'prod'].includes(tier)) throw refusal('server is test or prod.');
+    if (!['dev2', 'test', 'prod'].includes(from) || from === tier) throw refusal('source is another server: dev2, test or prod.');
+    if (!CODE.test(code ?? '')) throw refusal('code is a Solution code: letters, digits and _.');
+    const target = server(tier), origin = readExports()[`${from}:${code}`]?.files;
+    if (!origin) throw refusal(`Export ${code} from ${from} with export_solution first: it is compared with that export.`);
+    const sent = readDeploys()[`${tier}:${code}`] ?? null;
+    const id = started({ tool: 'verify_transfer', server: tier, origin: target.origin, code });
+    const out = join(state, `unpack-${randomBytes(6).toString('hex')}`);
+    let run = null, readback = 'failed', checked = 0;
+    try {
+      mkdirSync(out, { recursive: true });
+      run = await packer(['export', 'solution', `--code=${code}`, `--out=${out}`, '--allow-deps', '--dts=false'],
+        { [packerSettings.hostEnv]: target.origin, [packerSettings.tokenEnv]: target.token });
+      secure(out);
+      const now = run.code === 0 ? await roundTrip(out, treeHashes) : null;
+      if (!now) return { server: tier, source: from, code, matches: false, reason: 'The fresh export of the target could not be read.', exitCode: run.code, output: tail(run.output) };
+      const wanted = paths.map((path) => path.replaceAll('\\', '/').replace(/^\.?\//, '').replace(/\/+$/, ''));
+      const within = (path, root) => path === root || path.startsWith(`${root}/`);
+      const all = [...new Set([...Object.keys(origin), ...Object.keys(now)])];
+      const unknown = wanted.filter((root) => !all.some((path) => within(path, root)));
+      const asked = all.filter((path) => wanted.some((root) => within(path, root)));
+      const files = [...new Set([...asked, ...(sent?.changed ?? [])])].sort();
+      checked = files.length;
+      const unlike = files.filter((path) => now[path] !== origin[path] && !(isManifest(path) && sent && now[path] === sent.files[path]));
+      const lost = sent ? Object.keys(sent.files).filter((path) => now[path] !== sent.files[path]).sort() : [];
+      const others = differing(now, origin).filter((path) => !files.includes(path));
+      // Without the target's export before the deploy nobody can say what the import changed, so nothing is proved.
+      const unmeasured = Boolean(sent) && !sent.changed;
+      const matches = files.length > 0 && !unlike.length && !unknown.length && !lost.length && !unmeasured;
+      readback = matches ? 'match' : 'differs';
+      const name = (list) => ({ count: list.length, files: list.slice(0, MAX_NAMED) });
+      return { server: tier, source: from, code, matches, checked: name(files), differsFromSource: name(unlike), notAsDeployed: name(lost), unknownPaths: unknown,
+        ...(unmeasured ? { reason: `${tier} was not exported before the deploy, so what the import changed is unknown.` } : {}),
+        otherDifferences: { ...name(others), note: 'Not transferred: name in the report any of these the packet asked for.' } };
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+      event({ id, phase: 'end', tool: 'verify_transfer', server: tier, origin: target.origin, code, exitCode: run?.code ?? null, readback, files: checked });
+    }
+  }
+
+  return { export_solution: exportSolution, unpack, pack, list_files: listFiles, read_file: readFile, write_file: writeFile, copy, compare, deploy, verify_transfer: verifyTransfer, cut };
 }
 
 /**
@@ -532,7 +625,7 @@ export function readDeployEvents(runDir) {
   for (const line of text.split('\n').filter(Boolean)) {
     let item;
     try { item = JSON.parse(line); } catch { continue; }
-    if (!['export_solution', 'deploy'].includes(item?.tool) || !['start', 'end'].includes(item.phase)) continue;
+    if (!['export_solution', 'deploy', 'verify_transfer'].includes(item?.tool) || !['start', 'end'].includes(item.phase)) continue;
     const key = typeof item.id === 'string' && /^[a-f0-9]{16}$/.test(item.id) ? item.id : `anonymous-${anonymous++}`;
     if (item.phase === 'start' && calls.has(key)) continue;
     calls.set(key, { ...item, interrupted: item.phase === 'start' });
@@ -542,7 +635,23 @@ export function readDeployEvents(runDir) {
     exitCode: Number.isInteger(item.exitCode) ? item.exitCode : null, ...(item.interrupted ? { interrupted: true } : {}),
     ...(item.tool === 'deploy' ? { archiveSha256: /^[a-f0-9]{64}$/.test(item.archiveSha256 ?? '') ? item.archiveSha256 : null,
       commit: /^[a-f0-9]{40}$/.test(item.commit ?? '') ? item.commit : null, refused: item.refused === true } : {}),
+    ...(item.tool === 'verify_transfer' ? { readback: ['match', 'differs'].includes(item.readback) ? item.readback : 'failed', files: Number.isSafeInteger(item.files) ? item.files : 0 } : {}),
     at: String(item.at ?? '').slice(0, 40) }));
+}
+
+/**
+ * Whether a run's calls prove its transfer without a second worker (web.review "readback"): the last call on every Solution
+ * it deployed or checked is a verify_transfer that matched, at least one did, every write went to TEST and none was cut
+ * short. Returns the proofs `[{ code, files, at }]`, or null. Calls in the order they were recorded.
+ */
+export function readbackProof(events) {
+  const calls = (events ?? []).filter((item) => item.tool !== 'export_solution' && !item.refused);
+  if (!calls.length || calls.some((item) => item.server !== 'test' || item.interrupted || !item.code)) return null;
+  const last = new Map();
+  for (const item of calls) { last.delete(item.code); last.set(item.code, item); }
+  const proofs = [...last.values()];
+  return proofs.every((item) => item.tool === 'verify_transfer' && item.readback === 'match' && item.files > 0)
+    ? proofs.map((item) => ({ code: item.code, files: item.files, at: item.at })) : null;
 }
 
 /**
@@ -567,7 +676,9 @@ const DESCRIPTIONS = {
   read_file: 'Read a text file of the scratch folder (up to 100000 characters per call; use offset for more).',
   write_file: 'Write a text file of the scratch folder, replacing it.',
   copy: 'Copy a file or folder of the scratch folder to another place in it, replacing what is there.',
+  compare: 'Compare two folders (names of the changed files and of those only in one) or two text files (changed lines) of the scratch folder. Use it instead of reading both.',
   deploy: 'Import an archive this run packed (by its name) into the test or prod server through the platform\'s own `elma-dev deploy`, which proves the server and takes a rollback snapshot first. Every call is recorded.',
+  verify_transfer: 'After the transfer: take a fresh export of the test or prod server and compare the given files or folders of the Solution, and everything this run deployed, with this run\'s export of the source server. Call it last, once per Solution.',
 };
 
 async function serve(configFile) {
@@ -584,14 +695,16 @@ async function serve(configFile) {
     read_file: z.strictObject({ path: rel, offset: z.number().int().min(0).optional(), length: z.number().int().min(1).max(MAX_READ).optional() }),
     write_file: z.strictObject({ path: rel, content: z.string() }),
     copy: z.strictObject({ from: rel, to: rel }),
+    compare: z.strictObject({ a: rel, b: rel }),
     deploy: z.strictObject({ server: z.enum(['test', 'prod']), archive: rel }),
+    verify_transfer: z.strictObject({ server: z.enum(['test', 'prod']), source: z.enum(['dev2', 'test', 'prod']), code: z.string().regex(CODE), paths: z.array(rel).min(1).max(200) }),
   };
   const create = () => {
     const tools = createDeployTools(config);
     const server = new McpServer({ name: 'aiworks-deploy', version: '1.0.0' }, { capabilities: { tools: {} } });
     for (const name of DEPLOY_TOOLS) {
       server.registerTool(name, { description: DESCRIPTIONS[name], inputSchema: schemas[name],
-        annotations: { readOnlyHint: ['list_files', 'read_file'].includes(name), destructiveHint: name === 'deploy', openWorldHint: ['export_solution', 'deploy'].includes(name) } },
+        annotations: { readOnlyHint: ['list_files', 'read_file', 'compare', 'verify_transfer'].includes(name), destructiveHint: name === 'deploy', openWorldHint: ['export_solution', 'deploy', 'verify_transfer'].includes(name) } },
       async (args) => {
         try { return { content: [{ type: 'text', text: JSON.stringify(await tools[name](args)) }] }; }
         catch (error) {

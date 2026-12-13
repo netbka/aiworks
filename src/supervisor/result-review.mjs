@@ -13,6 +13,8 @@ import { acceptanceMode, projectOf } from './project-settings.mjs';
 /** The finding that reopens a finished step at the owner's request. */
 export const OWNER_CHANGES = 'owner-changes';
 export const MAX_FEEDBACK = 2000;
+/** `verification.method` of a result accepted on the deploy tool's comparison instead of a second worker. */
+export const READBACK = 'deploy-readback';
 const SHA = /^[0-9a-f]{40}$/;
 
 /** The digest of the report the verifier reviewed, as it was bound in its result. */
@@ -60,6 +62,9 @@ export function unresolvedOf(criteria, verification) {
 export function passedCheck(task, acceptance) {
   const v = verifiedReview(task);
   if (!v) return false;
+  // A transfer the deploy tool itself compared with its source (web.review "readback"): no second worker read the criteria,
+  // and they stay shown as not checked; the result is released on the recorded comparison.
+  if (v.method === READBACK && Array.isArray(v.readback) && v.readback.length) return true;
   const unresolved = unresolvedOf(criterionEvidence(acceptance, v), v);
   return !unresolved.failed && !unresolved.notChecked && !unresolved.blocking;
 }

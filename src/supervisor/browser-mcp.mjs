@@ -88,6 +88,35 @@ if (config.login) {
   }
 }
 
+// A hidden tab may never draw the frame its screenshot waits for: of 611 screenshots of a background tab 255 ended at the
+// protocol's 180 s limit, of 2029 with a single tab one did (12 days of runs, 2026-12-13). So the tab comes to the front
+// first, and a capture is given 20 s and one more try before the worker is told. The package loads this same module, so
+// its pages use the patched prototype; this connection only reads the prototype and closes before the server starts.
+const SHOT_MS = 20_000;
+{
+  const library = createRequire(import.meta.url).resolve('chrome-devtools-mcp/build/src/third_party/index.js');
+  const { puppeteer } = await import(pathToFileURL(library).href);
+  const own = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
+  const page = (await own.pages())[0];
+  const prototype = page && Object.getPrototypeOf(page);
+  const capture = prototype?._screenshot;
+  if (typeof capture === 'function') prototype._screenshot = async function (options) {
+    for (let attempt = 1; ; attempt += 1) {
+      await this.bringToFront().catch(() => {});
+      let timer;
+      const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), SHOT_MS); });
+      const shot = capture.call(this, options);
+      shot.catch(() => {}); // a capture given up on may still fail later
+      try {
+        const data = await Promise.race([shot, late]);
+        if (data !== null) return data;
+      } finally { clearTimeout(timer); }
+      if (attempt > 1) throw new Error('The page drew no frame for a screenshot in 40 s. Read it with take_snapshot or evaluate_script, or reload it.');
+    }
+  };
+  await own.disconnect();
+}
+
 // The pinned server can discover global/ancestor config. Use only this run's empty config plus explicit options.
 const mcpConfig = join(config.tempDir, 'mcp-settings.json');
 writeFileSync(mcpConfig, '{}\n');
