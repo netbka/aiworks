@@ -20,6 +20,7 @@ import * as gitA from './adapters/git.mjs';
 import * as github from './adapters/github.mjs';
 import { isLocalTarget } from './local-candidates.mjs';
 import { ACCEPT_TASK, PLAN_TASK, specsOf } from './plan.mjs';
+import { READBACK } from './result-review.mjs';
 import { addComment, item as workItem, setItemState, workLink, WorkListError } from './work-list.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -111,7 +112,7 @@ async function closeSource(ctl, c, bases, report) {
   const present = await ctl.presentTerms(decl);
   const ctx = lease(ctl, c.id);
   if (!ctx) return;
-  const body = [`AIWorks finished the work this ${local ? 'item' : 'issue'} asked for (campaign \`${c.id}\`). Every step passed independent verification and is in \`${decl.target.baseBranch}\`:`,
+  const body = [`AIWorks finished the work this ${local ? 'item' : 'issue'} asked for (campaign \`${c.id}\`). Every step ${ctl.store.tasks(c.id).some((task) => task.verification?.method === READBACK) ? 'is finished' : 'passed independent verification'} and is in \`${decl.target.baseBranch}\`:`,
     '', ...lines, '', `AIWorks closes this ${local ? 'item' : 'issue'} as completed. Merged is not deployed: nothing was released or deployed.`].join('\n');
   const closed = local ? closeWorkItem(ctl, ctx, c, issue, body) : closeIssue(ctl, ctx, c, issue, body, present);
   if (closed) report.sources.push(local ? workLink(issue) : `${repository}#${issue}`);

@@ -279,6 +279,10 @@ export function createDeployTools(config, env = process.env) {
   const exportsFile = join(state, 'exports.json');
   const readExports = () => { try { return JSON.parse(readFileSync(exportsFile, 'utf8')); } catch { return {}; } };
   const writeExport = (key, value) => { const all = readExports(); if (value) all[key] = value; else delete all[key]; writeFileSync(exportsFile, JSON.stringify(all)); };
+  // Per `${tier}:${code}`: the files of this run's first export of that server, before anything the run changed there, also
+  // in the Designer; null when they could not be read.
+  const firstFile = join(state, 'first-exports.json');
+  const readFirst = () => { try { return JSON.parse(readFileSync(firstFile, 'utf8')); } catch { return {}; } };
   // The files of `dir` as the packer gives them back after a pack and an unpack, or null when the round trip failed.
   const roundTrip = async (dir, read) => {
     const work = join(state, `roundtrip-${randomBytes(6).toString('hex')}`), archive = `${work}.e365`, back = join(work, 'back');
@@ -297,7 +301,9 @@ export function createDeployTools(config, env = process.env) {
     try { locked = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8').replace(/^﻿/, ''))?.settings?.locked ?? null; } catch { locked = null; }
     const files = await roundTrip(out, treeHashes);
     const widgets = files && Object.fromEntries(Object.entries(files).filter(([path]) => path.startsWith('widgets/')));
-    writeExport(`${tier}:${code}`, { locked, widgets, files });
+    const key = `${tier}:${code}`, first = readFirst();
+    if (!(key in first)) writeFileSync(firstFile, JSON.stringify({ ...first, [key]: files }));
+    writeExport(key, { locked, widgets, files });
   };
   // Per `${tier}:${code}`: the files of this run's last deploy and what its deploys changed on the server.
   const deploysFile = join(state, 'deploys.json');
@@ -552,10 +558,10 @@ export function createDeployTools(config, env = process.env) {
         const childEnv = { ...baseEnv(env, packerSettings), ...(home ? { USERPROFILE: home, HOME: home } : {}), ELMA_TASK_ID: elmaTaskId,
           ...(packerSettings.pathEnv && packerSettings.command.length === 1 ? { [packerSettings.pathEnv]: packerSettings.command[0] } : {}), ...tierEnv,
           [`ELMA_${target.name}_HOST`]: target.origin, [ALLOW_PROD]: prod ? 'true' : 'false' };
-        // For verify_transfer, written before the import: what this run sends, and what the server held before its first
-        // deploy. Without an export before that one it stays unknown for the run: a later export already shows the change.
+        // For verify_transfer, written before the import: what this run sends, and what the server held at the run's
+        // first export. Without an export before the first deploy it stays unknown: a later one already shows the change.
         const deploys = readDeploys();
-        deploys[key] = { files: sent, before: deploys[key] ? deploys[key].before : recorded?.files ?? null };
+        deploys[key] = { files: sent, before: deploys[key] ? deploys[key].before : readFirst()[key] ?? null };
         writeFileSync(deploysFile, JSON.stringify(deploys));
         id = started({ tool: 'deploy', server: tier, origin: target.origin, code: solution, archiveSha256: sha256, commit });
         run = await runChild([node, cli, 'deploy', tier, solution], { cwd: elmaWorktree, env: childEnv, timeoutMs: DEPLOY_TIMEOUT_MS });

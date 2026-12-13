@@ -111,7 +111,7 @@ try {
       shot.catch(() => {}); // a capture nobody waits for any more may still fail later
       shots.push(shot);
       try {
-        const data = await Promise.race([...shots, late]);
+        const data = await Promise.race([Promise.any(shots).catch((error) => { throw error.errors[0]; }), late]);
         if (data !== null) return data;
       } finally { clearTimeout(timer); }
     }

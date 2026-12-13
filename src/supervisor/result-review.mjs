@@ -20,6 +20,12 @@ export const passedWords = (task) => task?.verification?.method === READBACK
   ? 'was accepted on the deploy tool\'s own comparison with the source, without a second worker' : 'passed independent verification';
 const SHA = /^[0-9a-f]{40}$/;
 
+/** Whether the result was accepted on the recorded comparison of exactly its head and report. It is no passed check. */
+export function readbackAccepted(task) {
+  const v = verifiedReview(task);
+  return v?.method === READBACK && Array.isArray(v.readback) && v.readback.length > 0;
+}
+
 /** The digest of the report the verifier reviewed, as it was bound in its result. */
 export const reportDigestOf = (task) => createHash('sha256').update(String(task?.result?.report ?? ''), 'utf8').digest('hex');
 
