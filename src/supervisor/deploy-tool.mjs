@@ -470,9 +470,9 @@ export function createDeployTools(config, env = process.env) {
   }
 
   let deploying = 0;
-  async function deploy(input) {
+  async function deploy({ server: tier, archive }) {
     deploying += 1;
-    try { return await importArchive(input); } finally { deploying -= 1; }
+    try { return await importArchive({ server: tier, archive }); } finally { deploying -= 1; }
   }
 
   async function importArchive({ server: tier, archive }) {
