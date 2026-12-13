@@ -65,6 +65,14 @@ test('the report route never returns a report that independent verification has 
   patch({ verification: JSON.stringify(accepted) });
   assert.equal(campaignReports(store, decl.campaignId).tasks[0].report, 'unverified worker output', 'released after the exact report passed every required check');
 
+  // A transfer accepted on the deploy tool's comparison is released too, and says so; one without its proofs is not.
+  const compared = { ...accepted, criteria: [], method: 'deploy-readback', readback: [{ code: 'a_solution', files: 3, at: 1 }] };
+  patch({ verification: JSON.stringify({ ...compared, readback: [] }) });
+  assert.equal(campaignReports(store, decl.campaignId).tasks[0].report, null);
+  patch({ verification: JSON.stringify(compared) });
+  const { report, acceptedBy } = campaignReports(store, decl.campaignId).tasks[0];
+  assert.deepEqual([report, acceptedBy], ['unverified worker output', 'deploy-readback']);
+
   patch({ state: 'pending' });
   assert.equal(campaignReports(store, decl.campaignId).tasks[0].report, null, 'a task sent back for another round is withheld again');
 });

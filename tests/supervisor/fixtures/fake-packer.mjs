@@ -26,10 +26,12 @@ if (command === 'export') {
   // value gives the Solution a form under widgets/, and a server that is not its author says settings.locked: true.
   const author = process.env.FAKE_PM_AUTHOR ? { settings: [ '1', process.env.PACKER_HOST ].includes(process.env.FAKE_PM_AUTHOR)
     ? { locked: false, isAuthor: true } : { locked: true, isAuthor: false } } : {};
+  // FAKE_PM_STATE: a file of { host: { path: text } }, what that server holds besides or instead of the files below.
+  const held = process.env.FAKE_PM_STATE ? JSON.parse(readFileSync(process.env.FAKE_PM_STATE, 'utf8'))[process.env.PACKER_HOST] ?? {} : {};
   write(out, { 'package.json': JSON.stringify({ code, ...author, solution: { code, token: `SOLUTIONtoken-${process.env.PACKER_HOST.length}-synthetic` } }),
     'objects/form.json': JSON.stringify({ from: process.env.PACKER_HOST }),
     ...(process.env.FAKE_PM_AUTHOR ? { 'widgets/entities/app/creation_form.client.ts': `// from ${process.env.PACKER_HOST}
-` } : {}) });
+` } : {}), ...held });
   process.stdout.write(`exported ${code} from ${process.env.PACKER_HOST} with ${process.env.PACKER_TOKEN}\n`);
   if (process.env.FAKE_PM_FAIL) process.exit(1); // a packer that wrote the package and then failed (a timeout, say)
 } else if (command === 'pack') {

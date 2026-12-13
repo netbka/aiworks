@@ -13,7 +13,18 @@ import { acceptanceMode, projectOf } from './project-settings.mjs';
 /** The finding that reopens a finished step at the owner's request. */
 export const OWNER_CHANGES = 'owner-changes';
 export const MAX_FEEDBACK = 2000;
+/** `verification.method` of a result accepted on the deploy tool's comparison instead of a second worker. */
+export const READBACK = 'deploy-readback';
+/** How a published result passed, in words: a transfer taken on the comparison never says that a second worker checked it. */
+export const passedWords = (task) => task?.verification?.method === READBACK
+  ? 'was accepted on the deploy tool\'s own comparison with the source, without a second worker' : 'passed independent verification';
 const SHA = /^[0-9a-f]{40}$/;
+
+/** Whether the result was accepted on the recorded comparison of exactly its head and report. It is no passed check. */
+export function readbackAccepted(task) {
+  const v = verifiedReview(task);
+  return v?.method === READBACK && Array.isArray(v.readback) && v.readback.length > 0;
+}
 
 /** The digest of the report the verifier reviewed, as it was bound in its result. */
 export const reportDigestOf = (task) => createHash('sha256').update(String(task?.result?.report ?? ''), 'utf8').digest('hex');

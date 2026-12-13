@@ -88,6 +88,38 @@ if (config.login) {
   }
 }
 
+// A hidden tab may never draw the frame its screenshot waits for: of 611 screenshots of a background tab 255 ended at the
+// protocol's 180 s limit, of 2029 with a single tab one did (12 days of runs, 2026-12-13). So the tab comes to the front
+// first, after 20 s a second capture starts beside the first, and after 40 s the worker is told. The package loads this same
+// module, so its pages use the patched prototype; this connection only reads the prototype and closes before the server
+// starts. A failure here leaves the package's own screenshots as they were.
+const SHOT_MS = 20_000;
+try {
+  const library = createRequire(import.meta.url).resolve('chrome-devtools-mcp/build/src/third_party/index.js');
+  const { puppeteer } = await import(pathToFileURL(library).href);
+  const own = await puppeteer.connect({ browserURL: `http://127.0.0.1:${port}`, defaultViewport: null });
+  const page = (await own.pages())[0];
+  const prototype = page && Object.getPrototypeOf(page);
+  const capture = prototype?._screenshot;
+  if (typeof capture === 'function') prototype._screenshot = async function (options) {
+    const shots = [];
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      await this.bringToFront().catch(() => {});
+      let timer;
+      const late = new Promise((resolve) => { timer = setTimeout(() => resolve(null), SHOT_MS); });
+      const shot = capture.call(this, options);
+      shot.catch(() => {}); // a capture nobody waits for any more may still fail later
+      shots.push(shot);
+      try {
+        const data = await Promise.race([Promise.any(shots).catch((error) => { throw error.errors[0]; }), late]);
+        if (data !== null) return data;
+      } finally { clearTimeout(timer); }
+    }
+    throw new Error('The page drew no frame for a screenshot in 40 s. Read it with take_snapshot or evaluate_script, or reload it.');
+  };
+  await own.disconnect();
+} catch (error) { process.stderr.write(`screenshots keep the package's own limit: ${String(error?.message ?? error).slice(0, 200)}\n`); }
+
 // The pinned server can discover global/ancestor config. Use only this run's empty config plus explicit options.
 const mcpConfig = join(config.tempDir, 'mcp-settings.json');
 writeFileSync(mcpConfig, '{}\n');

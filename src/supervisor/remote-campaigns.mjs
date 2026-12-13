@@ -20,7 +20,7 @@ import { readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { CampaignError, campaignStatus } from './api.mjs';
 import { specsOf } from './plan.mjs';
-import { passedCheck } from './result-review.mjs';
+import { passedCheck, READBACK, readbackAccepted } from './result-review.mjs';
 import { CODE_ROOT, revisionNotMerged, runtimeTrust } from './provenance.mjs';
 import { assertRegisteredTarget, authorityDigest, campaignLimits } from './campaign.mjs';
 import { approvalRequired, approvedStart } from './approvals.mjs';
@@ -109,7 +109,8 @@ export function campaignApiScope(caller, governanceRoot) {
 const repositoryOf = (declaration) => String(declaration?.target?.repository ?? '').toLowerCase();
 const storedRepository = (row) => repositoryOf(row?.declaration);
 
-/** Verified report text stays private until its exact head, digest and acceptance criteria pass independent review.
+/** Verified report text stays private until its exact head, digest and acceptance criteria pass independent review, or it
+ * was accepted on the deploy tool's comparison (`acceptedBy` says which).
  * A scoped token sees another project's campaign exactly as an unknown id, before any report is read. */
 export function campaignReports(store, id, { scope = null } = {}) {
   const campaign = store.campaign(id);
@@ -120,9 +121,10 @@ export function campaignReports(store, id, { scope = null } = {}) {
     const spec = specs.get(row.task_id);
     if (spec?.deliverable !== 'report') continue;
     // A verified report not yet published when the campaign was cancelled ended with it, and stays readable (#155).
-    const verified = (['verified', 'done'].includes(row.state) || row.state === 'cancelled' && campaign.control === 'cancelled') && typeof row.result?.report === 'string' && passedCheck(row, spec.acceptance);
+    const verified = (['verified', 'done'].includes(row.state) || row.state === 'cancelled' && campaign.control === 'cancelled') && typeof row.result?.report === 'string' && (passedCheck(row, spec.acceptance) || readbackAccepted(row));
     const report = verified ? row.result.report : null;
     tasks.push({ taskId: row.task_id, state: row.state, verifiedSha: verified ? row.verified_sha : null, report,
+      ...(verified && readbackAccepted(row) ? { acceptedBy: READBACK } : {}),
       reportSha256: report === null ? null : createHash('sha256').update(report, 'utf8').digest('hex') });
   }
   return { campaignId: id, control: campaign.control, reportPublication: campaign.declaration.reportPublication ?? 'issue', tasks };

@@ -160,6 +160,16 @@ Ran src/work.mjs (session ${sessionId})` });
     ok({ result: 'resolved', summary: `deployed with ${values.join(' ')}`, report: `# Report\n\nDeployed with ${values.join(', ')}.` });
     break;
   }
+  case 'report-readback': case 'report-readback-differs': { // a transfer whose deploy tool compared the target with the source
+    const server = JSON.parse(args[args.indexOf('--mcp-config') + 1]).mcpServers.aiworks_deploy;
+    const { state } = JSON.parse(readFileSync(server.args.at(-1), 'utf8'));
+    mkdirSync(state, { recursive: true });
+    const at = new Date().toISOString(), call = { phase: 'end', server: 'test', origin: 'https://dev.example.invalid', code: 'sample_solution', exitCode: 0, at };
+    appendFileSync(join(state, 'events.jsonl'), [{ ...call, id: '0'.repeat(16), tool: 'deploy', refused: false },
+      { ...call, id: '1'.repeat(16), tool: 'verify_transfer', readback: mode === 'report-readback' ? 'match' : 'differs', files: 3 }].map((item) => `${JSON.stringify(item)}\n`).join(''));
+    ok({ result: 'resolved', summary: 'transferred', report: '# Report\n\nTransferred.' });
+    break;
+  }
   case 'leak': // a coordinator induced to put a credential into its reply
     ok({ summary: 'leaked', reply: `found token ghp_${'A'.repeat(36)} in a file`, newWork: [], plan: 'none' });
     break;
