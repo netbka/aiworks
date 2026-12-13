@@ -35,7 +35,7 @@ import { MAX_CITES, productDefectsOf } from './adapters/claude.mjs';
 import { runnerIdentified, stopOwnedRun, readJsonIfExists, readTextIfExists, writeAtomic } from './proc.mjs';
 import { pendingInstructions, attachInstructions, decisionInstructions } from './instructions.mjs';
 import { answerGuidance, answersItself, autoOption, autoParts, carriedAnswers, decideGuidance, decisionId, isDecision, sendsBack, settledPoints, structuredDecision } from './decisions.mjs';
-import { deliverableWithDefects, mergedHead, OWNER_CHANGES, ownerChangesFinding, READBACK, reportDigestOf } from './result-review.mjs';
+import { deliverableWithDefects, mergedHead, OWNER_CHANGES, ownerChangesFinding, passedWords, READBACK, reportDigestOf } from './result-review.mjs';
 import { AUTO_POLICIES, autoReceipt, indicators, policyInputs, priorAttempt, receiptInputs, staticReceipt } from './router.mjs';
 import { roleCatalog } from './governance.mjs';
 import { ACCEPT_TASK, PLAN_TASK, admitAmendment, settleAmendment, specOf as storedSpecOf, specsOf as storedSpecsOf, verifyChain } from './plan.mjs';
@@ -1898,13 +1898,18 @@ export class Controller {
 
   /**
    * The proof that lets a transfer skip the second worker, or null: the task asked for it (web.review "readback"), the
-   * operator switched it on (config.json `readbackReview: true`), the campaign is not a PROD one, and the run's deploy tool
-   * calls, as journaled, end in a comparison that matched (readbackProof). Anything else goes to independent verification.
+   * operator switched it on (config.json `readbackReview: true`), the campaign is not a PROD one, this is the task's only
+   * run so far (after a rejection, a retry or a lost run the verifier looks), the run could open no page but those of the
+   * test servers its deploy tool named, and its journaled calls end in a comparison that matched (readbackProof).
    */
   readbackOf(ctx, op, spec, decl) {
     if (spec.web?.review !== 'readback' || spec.web.mode !== 'build' || spec.deliverable !== 'report' || this.config.readbackReview !== true || decl.target?.environment === 'prod') return null;
-    return readbackProof(this.store.all("SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'deploy-tool-call' ORDER BY seq", ctx.id)
-      .map((row) => row.detail).filter((item) => item?.op === op.id));
+    if (this.store.get('SELECT id FROM operations WHERE campaign_id = ? AND task_id = ? AND id <> ? LIMIT 1', ctx.id, op.task_id, op.id)) return null;
+    const calls = this.store.all("SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'deploy-tool-call' ORDER BY seq", ctx.id)
+      .map((row) => row.detail).filter((item) => item?.op === op.id);
+    const known = new Set(calls.filter((item) => ['dev2', 'test'].includes(item.server)).map((item) => item.origin));
+    if (![...spec.web.urls, ...(spec.web.resourceOrigins ?? [])].every((url) => known.has(new URL(url).origin))) return null;
+    return readbackProof(calls);
   }
 
   consume(ctx, op, run) {
@@ -4739,8 +4744,8 @@ export class Controller {
           : spec.deliverable === 'commit'
           ? `**${task.task_id}** (#${spec.issue}) passed independent verification and is published for review: ${url} at \`${task.verified_sha}\`. Not merged; merge follows ${decl.target.repository}'s release gate.`
           : decl.reportPublication === 'local'
-          ? `**${task.task_id}** (#${spec.issue}) passed independent verification; the verified report is kept on the supervisor's computer (campaign API report route), not posted here.`
-          : `**${task.task_id}** (#${spec.issue}) passed independent verification; the verified report is posted: ${url} (revision \`${task.verified_sha}\`).`) + ciNote, now);
+          ? `**${task.task_id}** (#${spec.issue}) ${passedWords(task)}; the verified report is kept on the supervisor's computer (campaign API report route), not posted here.`
+          : `**${task.task_id}** (#${spec.issue}) ${passedWords(task)}; the verified report is posted: ${url} (revision \`${task.verified_sha}\`).`) + ciNote, now);
         this.log(`published ${task.task_id}: ${url}`);
         } catch (error) { threw = true; throw error; } finally {
           // A failure rolls this pass back and retries later; an early return after the push is recorded with it.
@@ -4944,7 +4949,7 @@ export class Controller {
     if (spec.deliverable === 'commit' && defectsOf(task)) return `**${task.task_id}** (#${spec.issue}) is delivered as it is, with ${defectsOf(task).length} known defects the verifier found; its full check passed. Recorded in the work list: ${url} at \`${task.verified_sha}\`. A follow-up item lists the defects. Nothing was pushed; not merged; merge follows ${decl.target.repository}'s release gate.`;
     return spec.deliverable === 'commit'
       ? `**${task.task_id}** (#${spec.issue}) passed independent verification and is recorded for review in the work list: ${url} at \`${task.verified_sha}\` on the local branch \`${gitA.branchName(decl.campaignId, task.task_id)}\`. Nothing was pushed; not merged; merge follows ${decl.target.repository}'s release gate.`
-      : `**${task.task_id}** (#${spec.issue}) passed independent verification; the verified report is recorded in the work list: ${url} (revision \`${task.verified_sha}\`).`;
+      : `**${task.task_id}** (#${spec.issue}) ${passedWords(task)}; the verified report is recorded in the work list: ${url} (revision \`${task.verified_sha}\`).`;
   }
 
   /**
@@ -5045,13 +5050,13 @@ export class Controller {
 
   reportBody(decl, spec, task, digest, { verificationElsewhere = false } = {}) {
     return [
-      `## ${spec.id}: ${spec.title} (independently verified report)`,
+      `## ${spec.id}: ${spec.title} (${task.verification?.method === READBACK ? 'report' : 'independently verified report'})`,
       '',
       `Campaign \`${decl.campaignId}\` (#${decl.target.trackingIssue}), AIWorks supervisor (AIWorks). Revision \`${task.verified_sha}\`, report sha256 \`${digest}\`.`,
       '',
       String(task.result?.report ?? ''),
       '',
-      '### Independent verification',
+      task.verification?.method === READBACK ? '### Comparison with the source' : '### Independent verification',
       '',
       ...(verificationElsewhere ? ['Accepted. The full independent verification is posted as a separate supervisor comment on this issue (split to stay within the GitHub body limit).'] : this.verificationLines(task)),
       ...(task.signature ? ['', ...formatSignatureLines(taskSignature(this.store, task))] : []),
@@ -5129,7 +5134,9 @@ export class Controller {
         // AW-017: steps AIWorks finished by itself are said as they are, never as passed.
         const notDone = tasks.filter((task) => task.state === 'cancelled' && /^not done:/.test(task.last_error ?? '')).length;
         const defects = tasks.filter((task) => task.state === 'done' && defectsOf(task)).length;
-        const outcome = !notDone && !defects ? `all ${tasks.length} tasks passed independent verification`
+        const compared = tasks.filter((task) => task.state === 'done' && task.verification?.method === READBACK).length;
+        const outcome = compared ? `${tasks.length - notDone} of ${tasks.length} tasks finished, ${compared} accepted on the deploy tool's own comparison without a second worker${defects ? `, ${defects} delivered with known defects` : ''},`
+          : !notDone && !defects ? `all ${tasks.length} tasks passed independent verification`
           : `${tasks.length - notDone - defects} of ${tasks.length} tasks passed independent verification${defects ? `, ${defects} delivered with known defects` : ''}${notDone ? `, ${notDone} not done` : ''} (follow-up items are in the work list),`;
         if (isLocalTarget(decl)) {
           nextAction = `Review the verified results of ${this.projectWords(decl)} in AIWorks. Nothing was applied to your folder.`;

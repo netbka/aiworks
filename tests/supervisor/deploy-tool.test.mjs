@@ -226,7 +226,53 @@ test('a transfer is proved only by a fresh export of TEST that matches the sourc
   assert.deepEqual(readbackProof(events).map(({ code, files }) => ({ code, files })), [{ code: 'sample_solution', files: 1 }]);
   // A deploy after the comparison, a Solution without one, a call cut short or any write to PROD takes the proof away.
   const deploy = events.find((item) => item.tool === 'deploy'), last = events.at(-1);
-  for (const more of [deploy, { ...deploy, code: 'second_solution' }, { ...last, interrupted: true }, { ...last, server: 'prod' }]) {
-    assert.equal(readbackProof([...events, more]), null);
-  }
+  for (const more of [deploy, { ...deploy, code: 'second_solution' }, { ...deploy, code: 'second_solution', refused: true }, { ...deploy, code: null, refused: true },
+    { ...last, interrupted: true }, { ...last, server: 'prod' }]) assert.equal(readbackProof([...events, more]), null);
+  assert.equal(readbackProof([last]), null, 'a comparison without an import proves no transfer');
+});
+
+test('a comparison is no match when the first deploy was not measured, an object is gone or a new manifest is missing', async (t) => {
+  const { dir, tools: make, scratch } = setup(t);
+  const state = join(dir, 'servers.json');
+  const start = { [VALUES.ELMA_DEV2_CREDENTIAL_HOST]: { 'objects/form.json': 'new', 'objects/kept.json': 'kept', 'fresh/manifest.json': '[]', 'fresh/item.json': 'item' },
+    [VALUES.ELMA_TEST_CREDENTIAL_HOST]: { 'objects/form.json': 'old', 'objects/kept.json': 'kept' } };
+  const hold = (files) => writeFileSync(state, JSON.stringify({ ...start, [VALUES.ELMA_TEST_CREDENTIAL_HOST]: files }));
+  const tools = make({ FAKE_PM_STATE: state });
+  const verify = (code, paths) => tools.verify_transfer({ server: 'test', source: 'dev2', code, paths });
+  const send = async (dirName) => { await tools.pack({ dir: dirName, archive: `${dirName}.e365` }); await tools.deploy({ server: 'test', archive: `${dirName}.e365` }); };
+  hold(start[VALUES.ELMA_TEST_CREDENTIAL_HOST]);
+  for (const code of ['first', 'second', 'third']) await tools.export_solution({ server: 'dev2', code, dir: `source_${code}` });
+
+  // "first": deployed before TEST was ever exported; a later export and deploy do not make it measured.
+  await send('source_first');
+  hold(start[VALUES.ELMA_DEV2_CREDENTIAL_HOST]);
+  await tools.export_solution({ server: 'test', code: 'first', dir: 'late' });
+  await send('late');
+  const late = await verify('first', ['objects/form.json']);
+  assert.equal(late.matches, false);
+  assert.match(late.reason, /not exported before/);
+
+  // "second": the archive lacks an object TEST held, and the import removed it.
+  hold(start[VALUES.ELMA_TEST_CREDENTIAL_HOST]);
+  await tools.export_solution({ server: 'test', code: 'second', dir: 'target' });
+  tools.copy({ from: 'source_second/objects/form.json', to: 'target/objects/form.json' });
+  rmSync(join(scratch, 'target', 'objects', 'kept.json'));
+  await send('target');
+  hold({ 'objects/form.json': 'new' });
+  assert.deepEqual((await verify('second', ['objects/form.json'])).differsFromSource.files, ['objects/kept.json']);
+
+  // "third": a new folder went without its manifest, which the platform needs to show the object.
+  hold(start[VALUES.ELMA_TEST_CREDENTIAL_HOST]);
+  await tools.export_solution({ server: 'test', code: 'third', dir: 'partial' });
+  tools.copy({ from: 'source_third/fresh/item.json', to: 'partial/fresh/item.json' });
+  await send('partial');
+  hold({ ...start[VALUES.ELMA_TEST_CREDENTIAL_HOST], 'fresh/item.json': 'item' });
+  assert.deepEqual((await verify('third', ['fresh'])).differsFromSource.files, ['fresh/manifest.json']);
+
+  // Two files that differ only in their line ends differ, and nothing names this host's folders.
+  tools.write_file({ path: 'lf.txt', content: 'a\nb\n' });
+  tools.write_file({ path: 'crlf.txt', content: 'a\r\nb\r\n' });
+  const ends = tools.compare({ a: 'lf.txt', b: 'crlf.txt' });
+  assert.equal(ends.same, false);
+  assert.ok(!JSON.stringify(ends).includes('deploy-scratch'));
 });

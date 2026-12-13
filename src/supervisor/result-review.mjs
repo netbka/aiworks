@@ -15,6 +15,9 @@ export const OWNER_CHANGES = 'owner-changes';
 export const MAX_FEEDBACK = 2000;
 /** `verification.method` of a result accepted on the deploy tool's comparison instead of a second worker. */
 export const READBACK = 'deploy-readback';
+/** How a published result passed, in words: a transfer taken on the comparison never says that a second worker checked it. */
+export const passedWords = (task) => task?.verification?.method === READBACK
+  ? 'was accepted on the deploy tool\'s own comparison with the source, without a second worker' : 'passed independent verification';
 const SHA = /^[0-9a-f]{40}$/;
 
 /** The digest of the report the verifier reviewed, as it was bound in its result. */
@@ -62,9 +65,6 @@ export function unresolvedOf(criteria, verification) {
 export function passedCheck(task, acceptance) {
   const v = verifiedReview(task);
   if (!v) return false;
-  // A transfer the deploy tool itself compared with its source (web.review "readback"): no second worker read the criteria,
-  // and they stay shown as not checked; the result is released on the recorded comparison.
-  if (v.method === READBACK && Array.isArray(v.readback) && v.readback.length) return true;
   const unresolved = unresolvedOf(criterionEvidence(acceptance, v), v);
   return !unresolved.failed && !unresolved.notChecked && !unresolved.blocking;
 }

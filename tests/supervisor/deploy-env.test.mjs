@@ -179,18 +179,19 @@ test('a transfer skips the verifier only with the operator\'s switch, the task\'
   const { Store } = await import('../../src/supervisor/store.mjs');
   const { Controller } = await import('../../src/supervisor/controller.mjs');
   const { campaignStart } = await import('../../src/supervisor/api.mjs');
-  const governanceRoot = governanceWith(t, { buildOrigins: [DEV], deployEnv: true });
+  const governanceRoot = governanceWith(t, { buildOrigins: [DEV, 'https://live.example.invalid'], deployEnv: true });
   const envFile = join(governanceRoot, '..', 'deploy.env');
   writeFileSync(envFile, Object.entries(FAKE).map(([ref, value]) => `${ref.toUpperCase().replace(/[^A-Z0-9]/g, '_')}='${value}'`).join('\n'));
   const chrome = join(governanceRoot, '..', 'chrome');
   mkdirSync(join(chrome, '155.0.8059.39'), { recursive: true });
   writeFileSync(join(chrome, 'chrome.exe'), '');
-  const roles = async ({ implement = 'report-readback', readbackReview = true, review = 'readback' }) => {
-    const env = environment({ scenario: { implement: [implement], verify: ['accept-report-criterion'] },
+  const roles = async ({ implement = ['report-readback'], readbackReview = true, review = 'readback', verify = ['accept-report-criterion'], buildPage = null }) => {
+    const env = environment({ scenario: { implement, verify },
       config: { governanceRoot, readbackReview, browserLogin: { credentialStore: { kind: 'env-file', path: envFile }, profiles: [] },
         deployTool: { elmaWorktree: join(chrome, 'platform'), elmaTaskId: 'aiworks-deploy', packer: { command: [join(chrome, 'packer.exe')], hostEnv: 'PACKER_HOST', tokenEnv: 'PACKER_TOKEN' } } } });
     const store = new Store(join(env.dataDir, 'supervisor.db')), d = buildDeclaration();
     if (review) d.tasks[0].web.review = review;
+    if (buildPage) d.tasks[0].web.urls.push(buildPage);
     campaignStart(store, d);
     const controller = new Controller({ store, config: { ...env.config, commands: { ...env.config.commands, chrome: [join(chrome, 'chrome.exe')] } }, dataDir: env.dataDir, fault: null });
     try {
@@ -204,7 +205,11 @@ test('a transfer skips the verifier only with the operator\'s switch, the task\'
   assert.deepEqual(proved.roles, ['implement']);
   assert.equal(proved.verification.method, 'deploy-readback');
   assert.equal(proved.verification.readback[0].files, 3);
-  for (const change of [{ readbackReview: false }, { review: null }, { implement: 'report-readback-differs' }]) {
+  // Without the switch, the request or the match, or with a page the deploy tool did not name, the verifier looks.
+  for (const change of [{ readbackReview: false }, { review: null }, { implement: ['report-readback-differs'] }, { buildPage: 'https://live.example.invalid/' }]) {
     assert.deepEqual((await roles(change)).roles, ['implement', 'verify'], JSON.stringify(change));
   }
+  // A match after a rejection does not close the verifier's findings: it looks again.
+  const repaired = await roles({ implement: ['report-readback-differs', 'report-readback'], verify: ['reject', 'accept-report-criterion'] });
+  assert.deepEqual(repaired.roles, ['implement', 'verify', 'implement', 'verify']);
 });

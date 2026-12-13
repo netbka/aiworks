@@ -413,12 +413,15 @@ export function createDeployTools(config, env = process.env) {
         onlyInA: name(Object.keys(one).filter((path) => !two[path]).sort()), onlyInB: name(Object.keys(two).filter((path) => !one[path]).sort()),
         note: 'A package.json in the root of the folders is not compared.' };
     }
-    const run = spawnSync('git', ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', left, right], { cwd: state, encoding: 'utf8', windowsHide: true,
-      timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: baseEnv(env, packerSettings) });
+    if (sha256File(left) === sha256File(right)) return { a, b, same: true, diff: '', truncated: false };
+    const run = spawnSync('git', ['-c', 'core.autocrlf=false', '-c', 'core.safecrlf=false', 'diff', '--no-index', '--no-ext-diff', '--no-textconv', '--no-color', '-U3', '--', left, right],
+      { cwd: state, encoding: 'utf8', windowsHide: true, timeout: 60_000, maxBuffer: 64 * 1024 * 1024, env: baseEnv(env, packerSettings) });
     if (![0, 1].includes(run.status)) throw refusal('The files could not be compared.');
-    // The first four lines are git's header: it names the folders of this host.
-    const text = cut(run.stdout.split('\n').filter((line, index) => index > 5 || !/^(diff --git|index |--- |\+\+\+ )/.test(line)).join('\n'));
-    return { a, b, same: run.status === 0, diff: text.slice(0, 40_000), truncated: text.length > 40_000 };
+    // What stands before the first changed block is git's header, which names the folders of this host; a binary file has no block.
+    const at = run.stdout.search(/^@@ /m);
+    if (at < 0) return { a, b, same: false, diff: '', truncated: false, note: 'The files differ; they have no text difference to show.' };
+    const text = cut(run.stdout.slice(at));
+    return { a, b, same: false, diff: text.slice(0, 40_000), truncated: text.length > 40_000 };
   }
 
   const git = (args) => spawnSync('git', ['-C', elmaWorktree, ...args], { encoding: 'utf8', windowsHide: true, timeout: 120_000,
@@ -460,7 +463,13 @@ export function createDeployTools(config, env = process.env) {
     throw refusal('The platform worktree deploy lock could not be taken.');
   }
 
-  async function deploy({ server: tier, archive }) {
+  let deploying = 0;
+  async function deploy(input) {
+    deploying += 1;
+    try { return await importArchive(input); } finally { deploying -= 1; }
+  }
+
+  async function importArchive({ server: tier, archive }) {
     let target = null, sha256 = null, solution = null, commit = null, run = null, id = null, changed = null;
     try {
       if (!['test', 'prod'].includes(tier)) throw refusal('server is test or prod.');
@@ -543,13 +552,14 @@ export function createDeployTools(config, env = process.env) {
         const childEnv = { ...baseEnv(env, packerSettings), ...(home ? { USERPROFILE: home, HOME: home } : {}), ELMA_TASK_ID: elmaTaskId,
           ...(packerSettings.pathEnv && packerSettings.command.length === 1 ? { [packerSettings.pathEnv]: packerSettings.command[0] } : {}), ...tierEnv,
           [`ELMA_${target.name}_HOST`]: target.origin, [ALLOW_PROD]: prod ? 'true' : 'false' };
+        // For verify_transfer, written before the import: what this run sends, and what the server held before its first
+        // deploy. Without an export before that one it stays unknown for the run: a later export already shows the change.
+        const deploys = readDeploys();
+        deploys[key] = { files: sent, before: deploys[key] ? deploys[key].before : recorded?.files ?? null };
+        writeFileSync(deploysFile, JSON.stringify(deploys));
         id = started({ tool: 'deploy', server: tier, origin: target.origin, code: solution, archiveSha256: sha256, commit });
         run = await runChild([node, cli, 'deploy', tier, solution], { cwd: elmaWorktree, env: childEnv, timeoutMs: DEPLOY_TIMEOUT_MS });
-        // For verify_transfer: what this run sent, and which of it the server did not hold before the first deploy.
-        const deploys = readDeploys(), held = recorded?.files ?? null;
-        changed = held ? differing(sent, held).filter((path) => sent[path]) : null;
-        deploys[key] = { files: sent, exitCode: run.code, changed: changed && [...new Set([...(deploys[key]?.changed ?? []), ...changed])].sort() };
-        writeFileSync(deploysFile, JSON.stringify(deploys));
+        changed = recorded?.files ? differing(sent, recorded.files) : null;
       } finally {
         rmSync(work, { recursive: true, force: true });
         release();
@@ -566,13 +576,15 @@ export function createDeployTools(config, env = process.env) {
   /**
    * Whether the target now holds the transferred files exactly as the source does: a fresh export of the target, compared by
    * this program with the source's export of this run (both as the packer gives them back). `paths` are the files or folders
-   * of the Solution the packet transfers; every file a deploy of this run changed is added to them. A match is recorded as
+   * of the Solution the packet transfers; every file that differs from what the target held before this run's first deploy,
+   * also one that is gone, is added to them. A match is recorded as
    * the run's proof (`readback`), which no text of the worker can make.
    */
   async function verifyTransfer({ server: tier, source: from, code, paths }) {
     if (!['test', 'prod'].includes(tier)) throw refusal('server is test or prod.');
     if (!['dev2', 'test', 'prod'].includes(from) || from === tier) throw refusal('source is another server: dev2, test or prod.');
     if (!CODE.test(code ?? '')) throw refusal('code is a Solution code: letters, digits and _.');
+    if (deploying) throw refusal('A deploy is running: call verify_transfer after it ends.');
     const target = server(tier), origin = readExports()[`${from}:${code}`]?.files;
     if (!origin) throw refusal(`Export ${code} from ${from} with export_solution first: it is compared with that export.`);
     const sent = readDeploys()[`${tier}:${code}`] ?? null;
@@ -591,18 +603,18 @@ export function createDeployTools(config, env = process.env) {
       const all = [...new Set([...Object.keys(origin), ...Object.keys(now)])];
       const unknown = wanted.filter((root) => !all.some((path) => within(path, root)));
       const asked = all.filter((path) => wanted.some((root) => within(path, root)));
-      const files = [...new Set([...asked, ...(sent?.changed ?? [])])].sort();
+      const files = [...new Set([...asked, ...(sent?.before ? differing(now, sent.before) : [])])].sort();
       checked = files.length;
-      const unlike = files.filter((path) => now[path] !== origin[path] && !(isManifest(path) && sent && now[path] === sent.files[path]));
+      const unlike = files.filter((path) => now[path] !== origin[path] && !(isManifest(path) && now[path] && now[path] === sent?.files[path]));
       const lost = sent ? Object.keys(sent.files).filter((path) => now[path] !== sent.files[path]).sort() : [];
       const others = differing(now, origin).filter((path) => !files.includes(path));
       // Without the target's export before the deploy nobody can say what the import changed, so nothing is proved.
-      const unmeasured = Boolean(sent) && !sent.changed;
+      const unmeasured = Boolean(sent) && !sent.before;
       const matches = files.length > 0 && !unlike.length && !unknown.length && !lost.length && !unmeasured;
       readback = matches ? 'match' : 'differs';
       const name = (list) => ({ count: list.length, files: list.slice(0, MAX_NAMED) });
       return { server: tier, source: from, code, matches, checked: name(files), differsFromSource: name(unlike), notAsDeployed: name(lost), unknownPaths: unknown,
-        ...(unmeasured ? { reason: `${tier} was not exported before the deploy, so what the import changed is unknown.` } : {}),
+        ...(unmeasured ? { reason: `${tier} was not exported before this run's first deploy, so what the import changed is unknown. This stays so for the run: report it.` } : {}),
         otherDifferences: { ...name(others), note: 'Not transferred: name in the report any of these the packet asked for.' } };
     } finally {
       rmSync(out, { recursive: true, force: true });
@@ -640,17 +652,19 @@ export function readDeployEvents(runDir) {
 }
 
 /**
- * Whether a run's calls prove its transfer without a second worker (web.review "readback"): the last call on every Solution
- * it deployed or checked is a verify_transfer that matched, at least one did, every write went to TEST and none was cut
- * short. Returns the proofs `[{ code, files, at }]`, or null. Calls in the order they were recorded.
+ * Whether a run's calls prove its transfer without a second worker (web.review "readback"): every Solution it deployed, was
+ * refused to deploy or checked was imported with exit code 0, and the last call on it is a verify_transfer that matched;
+ * every write went to TEST, none was cut short, and no refused deploy left its Solution unnamed. Returns the proofs
+ * `[{ code, files, at }]`, or null. Calls in the order they were recorded.
  */
 export function readbackProof(events) {
-  const calls = (events ?? []).filter((item) => item.tool !== 'export_solution' && !item.refused);
+  const calls = (events ?? []).filter((item) => item.tool !== 'export_solution');
   if (!calls.length || calls.some((item) => item.server !== 'test' || item.interrupted || !item.code)) return null;
   const last = new Map();
   for (const item of calls) { last.delete(item.code); last.set(item.code, item); }
   const proofs = [...last.values()];
-  return proofs.every((item) => item.tool === 'verify_transfer' && item.readback === 'match' && item.files > 0)
+  const imported = new Set(calls.filter((item) => item.tool === 'deploy' && !item.refused && item.exitCode === 0).map((item) => item.code));
+  return proofs.every((item) => item.tool === 'verify_transfer' && item.readback === 'match' && item.files > 0 && imported.has(item.code))
     ? proofs.map((item) => ({ code: item.code, files: item.files, at: item.at })) : null;
 }
 
