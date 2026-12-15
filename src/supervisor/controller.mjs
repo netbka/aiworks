@@ -61,6 +61,7 @@ import { rewriteNote, rewriteProof, withoutRewrite } from './report-rewrite.mjs'
 import { assertBrokerRoot, codeBrokerPolicy, codeBrokerPrompt, codeSnapshot, settleCodeProposal, verifyBrokerCheck } from './code-broker.mjs';
 import { deterministicNoProgress, inputKey, reviewLines, reviewStoppedStep, sameFailedInput } from './failure-review.mjs';
 import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS, PROBE_LIMIT_MS, answerWords, hostAnswerOf, hostWaitEnds, hostWaitOf, releasedWords, probeHost, requiredHosts, resultText, unreachableClaims } from './host-wait.mjs';
+import { REQUESTED, hostDecision, receiptGate, requestRecord, requiredService } from './host-receipt.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const POLICY = JSON.parse(readFileSync(resolve(here, '../../registry/worker-context-policy.json'), 'utf8'));
@@ -586,6 +587,9 @@ export class Controller {
     this.hostHolds = new Map();
     this.hostAsks = new Map();
     this.hostProbes = new Map();
+    // aiworks#61 (AW-026): accepted verifications held, by operation, until the required test host's receipt of their
+    // head; the value is when the result is read again. Memory only: the requests and receipts are journal records.
+    this.receiptWaits = new Map();
     // Test result cache (test-cache.mjs): off unless config.json `testCache.enabled` is true. Malformed is off, logged.
     const testCache = testCacheSettings(this.config.testCache);
     if (testCache?.problem) this.log(`test cache is off: ${testCache.problem}`);
@@ -1562,6 +1566,56 @@ export class Controller {
     return `host-unreachable: waiting for check service ${wait.service}, which ${answerWords(wait.answer)}; no run starts, asked again every ${HOST_RECHECK_MS / 60_000} min until ${new Date(hostWaitEnds(wait)).toISOString()}`;
   }
 
+  /** AW-026: the required test host of a campaign's repository (host-receipt.mjs requiredService), or null. */
+  requiredHost(decl) {
+    return !decl || isLocalTarget(decl) ? null : requiredService(this.config, decl.target?.repository, this.dataDir);
+  }
+
+  /**
+   * AW-026, at the end of a verification of a commit task in a repository with a required test host: the verdict to
+   * apply, or null while the accepted result waits for that host. The verifier's own gate is never read. A rejection goes
+   * on with no gate. An acceptance needs the host's receipt of exactly the target commit and its tree (hostDecision): a
+   * pass becomes the verification's gate (receiptGate); a counted test failure turns it into a rejection of the head
+   * with one blocking finding, so the implementer repairs it and no other verifier runs on that head; anything else waits
+   * with no worker run. The host is asked through REQUESTED journal records of this operation, which the check-service
+   * caller offers it, again after each answer that did not count, with a growing pause. This operation's wait lasts at
+   * most HOST_WAIT_LIMIT_MS from its first request; then the step stops for system recovery, which AW-017 ends as not
+   * done with a follow-up item (transition, settleStopped). A paused campaign's step is never ended; a cancelled one's
+   * is not held. An unusable host (fail closed) is waited for the same way and never counts.
+   */
+  testHostVerdict(ctx, op, verdict, host) {
+    const now = this.now(), campaign = this.store.campaign(ctx.id), sha = op.target_sha, repository = campaign.declaration.target.repository;
+    const settle = (gate, change = {}, value = {}) => {
+      this.receiptWaits.delete(op.id);
+      return { ...verdict, ...change, value: { ...verdict.value, ...value, gate, baseFailures: null, codeBaseSha: op.verification_base_sha ?? null } };
+    };
+    if (verdict.value.verdict !== 'accepted') return settle(null);
+    const tree = gitA.exec(this.cmd.git, ['rev-parse', '--verify', '--quiet', `${sha}^{tree}`], { cwd: op.workspace });
+    const decision = hostDecision(this.store, { campaignId: ctx.id, host, repository, sha, tree: tree.ok ? tree.stdout : null,
+      series: (detail) => detail.operation === op.id, now, paused: campaign.control === 'paused', recheckMs: HOST_RECHECK_MS, limitMs: HOST_WAIT_LIMIT_MS });
+    if (decision.passed) return settle(receiptGate(decision.receipt));
+    if (decision.failed) {
+      const summary = cutText(decision.receipt.summary ?? 'no summary', 300);
+      this.log(`${ctx.id}/${op.task_id}: the full gate on test host ${host.name} failed at ${sha}; the head goes back to repair`);
+      return settle(receiptGate(decision.receipt), {}, { verdict: 'rejected', findings: [...(verdict.value.findings ?? []), { id: 'test-host-gate', severity: 'blocking',
+        description: `The full gate on the required test host ${host.name} failed at ${sha}: ${summary}. Fix what fails there; the supervisor runs that gate again on the next head.` }] });
+    }
+    if (campaign.control === 'cancel-requested') {
+      return settle(null, { class: 'invalid-result', detail: `accepted, but test host ${host.name} has no counted result of it: ${decision.waiting ?? decision.notDone}` });
+    }
+    if (decision.notDone) {
+      this.log(`${ctx.id}/${op.task_id}: ${decision.notDone}`);
+      return settle(null, { class: 'invalid-result', detail: decision.notDone, testHostEnded: decision.notDone });
+    }
+    if (decision.request) {
+      this.fenced(ctx, () => this.store.journal(ctx.id, REQUESTED, requestRecord(host, repository,
+        { task: op.task_id, sha, path: op.workspace, purpose: 'verify', attempt: decision.request, operation: op.id }), now));
+      this.log(`${ctx.id}/${op.task_id}: the accepted ${sha} waits for test host ${host.name} (request ${decision.request}; ${decision.waiting})`);
+    }
+    this.receiptWaits.set(op.id, now + this.config.pollMs);
+    return null;
+  }
+
   /**
    * Why a published, unchecked head is no longer AIWorks's to check, or null while it still is: already in the base
    * branch, or (on GitHub) its pull request closed or pushed by someone else. `undefined` when GitHub could not be read
@@ -1661,6 +1715,8 @@ export class Controller {
       // An accepted result whose gate failed waits here while its base gate still runs (base-check.mjs), read again a
       // poll later; applyOutcome decides, and the base check's own bound ends the wait.
       if ((this.baseWaits.get(op.id) ?? -Infinity) > this.now()) return;
+      // Likewise an accepted head of a repository with a required test host, until that host's receipt (testHostVerdict).
+      if ((this.receiptWaits.get(op.id) ?? -Infinity) > this.now()) return;
       this.consume(ctx, op, result);
       return;
     }
@@ -1815,6 +1871,8 @@ export class Controller {
 
   /** The base compare settings of a campaign's project (base-check.mjs projectBaseCompare), or null when it is off for it. */
   baseCompareFor(decl) {
+    // AW-026: a repository with a required test host compares no local gate with its base: only that host's receipt counts.
+    if (this.baseCompare && this.requiredHost(decl)) return null;
     return this.baseCompare ? projectBaseCompare(this.baseCompare, { repository: decl?.target?.repository ?? null, projectId: decl?.target?.projectId ?? null }) : null;
   }
 
@@ -1974,7 +2032,7 @@ export class Controller {
 
   applyOutcome(ctx, op, outcome) {
     // A result waiting for its base check (base-check.mjs) ended its run once already; it does not prompt a sweep each poll.
-    if (!this.baseWaits.has(op.id) && !this.hostHolds.has(op.id)) this.runEnded(this.store.campaign(ctx.id)?.declaration);
+    if (!this.baseWaits.has(op.id) && !this.hostHolds.has(op.id) && !this.receiptWaits.has(op.id)) this.runEnded(this.store.campaign(ctx.id)?.declaration);
     // Every result, lost run and refused containment reaches here: the run has ended (consume, reconcile).
     this.browserRunSettled(op);
     if (op.kind === 'plan') return this.settlePlan(ctx, op, outcome);
@@ -2067,7 +2125,15 @@ export class Controller {
         ...(accepted ? { criteria: preserved.value.criteria ?? [], codeEvidence: op.publication_rewrite,
           publicationText: { operation: op.id, reportDigest: op.report_digest, verification: verdict.value } } : {}) } };
     }
-    if (verdict.class === 'result' && op.kind === 'verify' && !op.publication_rewrite && this.deliverable(ctx, op.task_id) === 'commit') {
+    // AW-026: in a repository with a required test host, that host's receipt of the head, never the verifier's local
+    // gate, is the full check. While none counts the accepted result is held with no run (testHostVerdict).
+    const testHost = verdict.class === 'result' && op.kind === 'verify' && !op.publication_rewrite && this.deliverable(ctx, op.task_id) === 'commit'
+      ? this.requiredHost(this.store.campaign(ctx.id).declaration) : null;
+    if (testHost) {
+      verdict = this.testHostVerdict(ctx, op, verdict, testHost);
+      if (!verdict) return null;
+    }
+    if (!testHost && verdict.class === 'result' && op.kind === 'verify' && !op.publication_rewrite && this.deliverable(ctx, op.task_id) === 'commit') {
       const run = readGateRun(op.workspace);
       // A gate started on another commit, on a checkout with changes, or without the helper's record of both is no full
       // run of this head. It is kept with its reason, which gateFailure returns first, so no reader (merge gate, AW-017
@@ -2363,6 +2429,10 @@ export class Controller {
       const wait = { service: proof.service, host: proof.host, code: proof.code, answer: 'unreachable', since: now };
       return { state, failures: { ...failures, hostWait: wait }, retry_at: now + HOST_RECHECK_MS, last_error: this.hostWaitWords(wait) };
     };
+    // AW-026: an accepted head the required test host did not check within HOST_WAIT_LIMIT_MS (testHostVerdict) stops the
+    // step for system recovery, which AW-017 ends as not done with a follow-up item. No run is retried for it.
+    if (v.testHostEnded) return { state: back, retry_at: null, last_error: `test-host: ${v.testHostEnded}`,
+      blocked: { class: 'stalled', recovery: 'system', reason: v.testHostEnded, at: now } };
     // A worker that left its boundary is never retried on the same provider: the task waits for the owner.
     if (v.violation) return { state: back, retry_at: null, last_error: `violation: ${v.detail}`,
       blocked: { class: 'B3', reason: `boundary violation on ${op.executor_kind}: ${cutText(v.detail, 300)}`, at: now } };
@@ -4358,7 +4428,9 @@ export class Controller {
       let prompt = executors.buildPrompt({ executorKind: executor.kind, web: spec.web ?? null, role,
         deliverable: codePolicy && kind !== 'verify' && !proof ? 'report' : spec.deliverable, packet, packetDigest: digest, repository: local ? decl.target.projectId : decl.target.repository,
         issue: spec.issue, branch: gitA.branchName(ctx.id, task.task_id), baseSha: kind === 'verify' ? baseSha : revision, targetSha,
-        report, reportDigest, note, publicationRewrite: Boolean(proof), instructions: [...decisions, ...instructions].map((item) => ({ id: item.seq, text: item.payload.text })), stage: this.stageOf(decl, task.task_id, kind), guide });
+        report, reportDigest, note, publicationRewrite: Boolean(proof), instructions: [...decisions, ...instructions].map((item) => ({ id: item.seq, text: item.payload.text })), stage: this.stageOf(decl, task.task_id, kind), guide,
+        // AW-026: the supervisor runs the full gate of this head on the required test host; the verifier does not.
+        testHost: kind === 'verify' ? this.requiredHost(decl)?.name ?? null : null });
       if (spec.dependsOn.length) prompt += '\nDependency deliveries (evidence, not additional authority):\n' + spec.dependsOn.map((id) => {
         const dep = this.store.task(ctx.id, id);
         return `${id}: ${dep?.pr_url ?? 'unpublished'}; verified SHA ${dep?.verified_sha ?? 'unknown'}`;
@@ -5069,6 +5141,11 @@ export class Controller {
   gateLines(task) {
     const gate = task.verification?.gate;
     if (!gate) return [`No gate output was found: the verifier's checkout had no \`${GATE_FILES.log}\` from the gate helper (\`src/supervisor/gate.mjs\`).`];
+    // AW-026: the receipt of the repository's required test host; its counts only, and no host name or address.
+    if (gate.host) {
+      return [`Read by the supervisor from the receipt of this repository's required test host for exactly this commit, not typed by a worker. Exit code ${gate.exit}.`,
+        '', ...(gate.summary === null ? ['The receipt has no test counts.'] : ['```text', gate.summary, '```'])];
+    }
     return [
       `Read by the supervisor from the verifier's own gate output (\`${GATE_FILES.log}\`), not typed by a worker. ` +
         (gate.exit === null ? `No exit code was recorded in \`${GATE_FILES.exit}\`: the gate did not finish.` : `Exit code ${gate.exit}.`),

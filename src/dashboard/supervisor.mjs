@@ -252,6 +252,8 @@ const MERGE_WAIT_CODES = [
   [/is not open/, 'pr-closed'],
   [/^merged on GitHub|in the base but GitHub does not report/, 'merged-differently'],
   [/head .* is not the|base .* is not the declared/, 'branch-mismatch'],
+  // AW-026: the repository's required test host has not passed the tree to be merged yet (merge.mjs, merge-refresh.mjs).
+  [/test host /, 'test-host'],
   [/refresh|gate|base/i, 'base-moved'],
 ];
 export function mergeWaitCode(kind, text, local = false) {

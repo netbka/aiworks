@@ -1,9 +1,10 @@
 // The authorized caller of the additional check services (docs/guides/check-services.md, "Offering verified commits").
 // serve owns it beside the controller: it is never part of a controller tick and never changes a task, an operation, a
 // budget, publication, merge, release or the required local gate. It reads only the journal and finished operations,
-// and writes only its own journal records:
-//   check-service-offered  { task, service, sha, project, jobId }        the service accepted a job for the commit
-//   check-service-result   { task, service, sha, project, jobId, state, exitCode, summary }
+// and writes only its own journal records (the controller alone reads a required test host's results as proof):
+//   check-service-offered  { task, service, sha, project, jobId, attempt? }  the service accepted a job for the commit
+//   check-service-result   { task, service, sha, project, jobId, state, exitCode, summary, attempt?, profile, command,
+//                            commitSha, counts, tree, origin }
 // Each commit a verifier accepted (a finished verify operation of a commit task whose verdict is `accepted`) goes once
 // to each service that lists the task's repository and opted in with `"offer": "verified"`. The services and each
 // service's credential broker come only from the controller's own config.json (checkServiceSettings, asyncTokenReader),
@@ -14,10 +15,17 @@
 // after RETRY_MS, a recorded job is re-attached to, and only the end of the offer window records it as unavailable.
 // Every offer ends with one result record: a commit whose window ended while its service was busy, or whose recorded
 // job outlived its wait, is recorded unavailable the next time the due offers are listed.
+// A repository's required test host (AW-026, host-receipt.mjs) is offered, whatever its `offer`, each commit the
+// controller asks it for (`check-service-requested` { task, service, sha, project, path, purpose, attempt }): a held
+// verification's head or a refreshed merge commit, as a bundle from `path` when origin lacks it. Requests go before the
+// offers of verified commits. Every result record carries the receipt fields the controller judges (receiptProblem):
+// profile, command, commitSha, tree, origin and counts, plus the request's attempt. An answer that did not count is
+// asked again only when the controller records the next attempt, which is submitted as a new job.
 import { isAbsolute, resolve } from 'node:path';
 import { setTimeout as sleepFor } from 'node:timers/promises';
-import { acceptsSources, bundleOf, checkServiceSettings, fullBundleOf, offerOnService, OFFER_VERIFIED, onOrigin, originRepository,
+import { acceptsSources, bundleOf, checkServiceSettings, commitTreeOf, fullBundleOf, offerOnService, OFFER_VERIFIED, onOrigin, originRepository,
   SOURCES_FULL } from './check-services.mjs';
+import { REQUESTED, serviceOrigin } from './host-receipt.mjs';
 import { specOf } from './plan.mjs';
 import { asyncTokenReader } from './token-store.mjs';
 
@@ -38,13 +46,22 @@ const CREDENTIAL_TTL_MS = 10 * 60_000;
  * read from `base` (the supervisor data folder), as checkServicesEnvironment does for the gate helpers.
  */
 export function offeringServices(config, base = process.cwd()) {
-  return checkServiceSettings(config).services.filter((service) => service.offer === OFFER_VERIFIED)
+  return callerServices(config, base).filter((service) => service.offer === OFFER_VERIFIED);
+}
+
+/** Every service the caller asks: those that opted in to offers, and every repository's required test host. */
+export function callerServices(config, base = process.cwd()) {
+  return checkServiceSettings(config).services.filter((service) => service.offer === OFFER_VERIFIED || Object.values(service.projects).some((p) => p.required === true))
     .map((service) => (isAbsolute(service.caFile) ? service : { ...service, caFile: resolve(base, service.caFile) }));
 }
 
 const keyOf = (service, sha) => `${service}\n${sha}`;
+const attemptOf = (detail) => (Number.isSafeInteger(detail?.attempt) && detail.attempt > 0 ? detail.attempt : 1);
 
-/** The check-service records of these campaigns: per (service, sha), the offered job and whether a result is recorded. */
+/**
+ * The check-service records of these campaigns: per (service, sha), the first offered job of each attempt, whether a
+ * result is recorded, and the highest attempt a result answered (a result without an attempt answers the first).
+ */
 function offerRecords(store, campaignIds) {
   const records = new Map();
   for (const campaignId of campaignIds) {
@@ -52,13 +69,26 @@ function offerRecords(store, campaignIds) {
       const detail = row.detail;
       if (!detail || typeof detail !== 'object') continue;
       const key = keyOf(detail.service, detail.sha);
-      const record = records.get(key) ?? { campaignId, offered: null, result: false };
-      if (row.kind === RESULT) record.result = true;
-      else record.offered ??= { jobId: detail.jobId, at: row.at, campaignId, task: detail.task };
+      const record = records.get(key) ?? { campaignId, offered: new Map(), result: false, answered: 0 };
+      if (row.kind === RESULT) { record.result = true; record.answered = Math.max(record.answered, attemptOf(detail)); }
+      else if (!record.offered.has(attemptOf(detail))) record.offered.set(attemptOf(detail), { jobId: detail.jobId, at: row.at, campaignId, task: detail.task });
       records.set(key, record);
     }
   }
   return records;
+}
+
+/** The newest request per (service, sha) of the campaigns that may still verify or merge, made at or after `since`. */
+function requestRows(store, since) {
+  const latest = new Map();
+  for (const { id } of store.all("SELECT id FROM campaigns WHERE control <> 'cancelled' ORDER BY created_at")) {
+    for (const row of store.all('SELECT at, detail FROM journal WHERE campaign_id = ? AND kind = ? AND at >= ? ORDER BY seq', id, REQUESTED, since)) {
+      // A request to a host the controller found unusable (fail closed, host-receipt.mjs) only bounds its wait.
+      if (!row.detail || typeof row.detail !== 'object' || !/^[0-9a-f]{40}$/.test(row.detail.sha ?? '') || row.detail.unusable) continue;
+      latest.set(keyOf(row.detail.service, row.detail.sha), { campaignId: id, at: row.at, detail: row.detail });
+    }
+  }
+  return [...latest.values()];
 }
 
 /**
@@ -91,7 +121,9 @@ export function createCheckServiceCaller({ store, config, base = process.cwd(), 
   windowMs = OFFER_WINDOW_MS, readerFor = (service) => asyncTokenReader(service.auth.credentialStore ?? { kind: 'windows' }),
   repositoryOf = null, available = (sha, cwd) => (cwd ? onOrigin(sha, cwd) : false), bundle = (sha, cwd) => (cwd ? bundleOf(sha, cwd) : null),
   fullBundle = (sha, cwd) => (cwd ? fullBundleOf(sha, cwd) : null), sleep = null }) {
-  const services = offeringServices(config, base);
+  const services = callerServices(config, base);
+  const offering = services.filter((service) => service.offer === OFFER_VERIFIED);
+  const requiredHosts = services.filter((service) => Object.values(service.projects).some((p) => p.required === true));
   const inFlight = new Map();
   // The (service, commit) keys an offer is working on now: never closed by due() while their own offer may still record.
   const active = new Set();
@@ -140,49 +172,60 @@ export function createCheckServiceCaller({ store, config, base = process.cwd(), 
    */
   function due() {
     const at = now();
-    const ops = store.all(`SELECT campaign_id, task_id, target_sha, workspace, updated_at FROM operations WHERE kind = 'verify' AND state = 'finished'
+    const since = at - CLOSE_LOOKBACK * windowMs;
+    // The required test hosts' requests first (host-receipt.mjs): work waits on them. Then the verified commits.
+    const sources = requiredHosts.length ? requestRows(store, since).map((row) => ({ campaignId: row.campaignId, taskId: row.detail.task,
+      sha: row.detail.sha, workspace: row.detail.path ?? null, verifiedAt: row.at, attempt: attemptOf(row.detail), service: row.detail.service })) : [];
+    const ops = offering.length ? store.all(`SELECT campaign_id, task_id, target_sha, workspace, updated_at FROM operations WHERE kind = 'verify' AND state = 'finished'
       AND updated_at >= ? AND json_extract(outcome, '$.class') = 'result' AND json_extract(outcome, '$.value.verdict') = 'accepted'
-      ORDER BY updated_at, seq`, at - CLOSE_LOOKBACK * windowMs);
-    if (!ops.length) return [];
-    const records = offerRecords(store, [...new Set(ops.map((op) => op.campaign_id))]);
-    const campaigns = new Map();
-    const checkouts = new Map();
-    const items = [];
+      ORDER BY updated_at, seq`, since) : [];
     // A commit verified more than once is offered, or closed, by its newest verification only: an older one whose window
     // ended must never close a commit verified again since.
     const newest = new Map();
     for (const op of ops) newest.set(op.target_sha, op);
     for (const op of ops) {
       if (!/^[0-9a-f]{40}$/.test(op.target_sha ?? '') || newest.get(op.target_sha) !== op) continue;
-      if (!campaigns.has(op.campaign_id)) campaigns.set(op.campaign_id, store.campaign(op.campaign_id));
-      const campaign = campaigns.get(op.campaign_id);
-      if (!campaign || specOf(store, campaign.id, op.task_id, campaign.declaration)?.deliverable !== 'commit') continue;
+      sources.push({ campaignId: op.campaign_id, taskId: op.task_id, sha: op.target_sha, workspace: op.workspace, verifiedAt: op.updated_at, attempt: null, verified: true });
+    }
+    if (!sources.length) return [];
+    const records = offerRecords(store, [...new Set(sources.map((source) => source.campaignId))]);
+    const campaigns = new Map();
+    const checkouts = new Map();
+    const items = [];
+    for (const source of sources) {
+      if (!campaigns.has(source.campaignId)) campaigns.set(source.campaignId, store.campaign(source.campaignId));
+      const campaign = campaigns.get(source.campaignId);
+      if (!campaign || (source.verified && specOf(store, campaign.id, source.taskId, campaign.declaration)?.deliverable !== 'commit')) continue;
       const repo = repository(campaign);
       if (!repo) continue;
-      for (const service of services) {
-        const key = keyOf(service.name, op.target_sha);
-        const known = records.get(key);
-        if (!service.projects[repo] || known?.result || closed.has(key) || items.some((item) => item.key === key)) continue;
-        const offered = known?.offered ?? null;
-        const open = at - op.updated_at < windowMs || (offered && at < offered.at + service.queueSeconds * 1000 + service.timeoutMinutes * 60_000);
+      // A request goes only to the required test host it names, while that host is still required for the repository.
+      const candidates = source.verified ? offering : requiredHosts.filter((service) => service.name === source.service && service.projects[repo]?.required === true);
+      for (const service of candidates) {
+        // A request's attempt is its own offer: one that closed never closes the next attempt of the same commit.
+        const key = `${keyOf(service.name, source.sha)}${source.attempt ? `\n${source.attempt}` : ''}`;
+        const known = records.get(keyOf(service.name, source.sha));
+        const answered = source.verified ? known?.result : (known?.answered ?? 0) >= source.attempt;
+        if (!service.projects[repo] || answered || closed.has(key) || items.some((item) => item.service === service && item.sha === source.sha)) continue;
+        const offered = known?.offered.get(source.attempt ?? 1) ?? null;
+        const open = at - source.verifiedAt < windowMs || (offered && at < offered.at + service.queueSeconds * 1000 + service.timeoutMinutes * 60_000);
         if (!open) {
           if (active.has(key)) continue;
           closed.add(key);
           // A recorded job keeps the campaign and task it was offered for, so its result is recorded beside it.
-          const [campaignId, task] = [offered?.campaignId ?? campaign.id, offered?.task ?? op.task_id];
+          const [campaignId, task] = [offered?.campaignId ?? campaign.id, offered?.task ?? source.taskId];
           const summary = offered ? `job ${offered.jobId} gave no answer AIWorks recorded within the offer window`
             : `the service gave no usable answer about the commit within the ${windowMs / 3600_000}-hour offer window`;
-          if (record(campaignId, RESULT, { task, service: service.name, sha: op.target_sha, project: service.projects[repo].projectId,
-            jobId: offered?.jobId ?? null, state: 'unavailable', exitCode: null, summary })) {
-            log(`check service ${service.name} unavailable for ${campaignId}/${task} at ${op.target_sha}: ${summary}`);
+          if (record(campaignId, RESULT, { task, service: service.name, sha: source.sha, project: service.projects[repo].projectId,
+            jobId: offered?.jobId ?? null, state: 'unavailable', exitCode: null, summary, ...(source.attempt ? { attempt: source.attempt } : {}) })) {
+            log(`check service ${service.name} unavailable for ${campaignId}/${task} at ${source.sha}: ${summary}`);
           } else closed.delete(key);
           continue;
         }
         if (!checkouts.has(campaign.id)) checkouts.set(campaign.id, checkout(campaign));
         // A recorded job keeps the campaign and task it was offered for, so its result is recorded beside it.
-        items.push({ key, service, repository: repo, campaignId: known?.offered?.campaignId ?? campaign.id, taskId: known?.offered?.task ?? op.task_id,
-          sha: op.target_sha, workspace: op.workspace, checkout: checkouts.get(campaign.id), verifiedAt: op.updated_at,
-          jobId: known?.offered?.jobId ?? null, startedAt: known?.offered?.at ?? null });
+        items.push({ key, service, repository: repo, campaignId: offered?.campaignId ?? campaign.id, taskId: offered?.task ?? source.taskId,
+          sha: source.sha, workspace: source.workspace, checkout: checkouts.get(campaign.id), verifiedAt: source.verifiedAt,
+          jobId: offered?.jobId ?? null, startedAt: offered?.at ?? null, attempt: source.attempt });
       }
     }
     return items;
@@ -192,8 +235,14 @@ export function createCheckServiceCaller({ store, config, base = process.cwd(), 
     const { service, campaignId, taskId, sha } = item;
     const project = service.projects[item.repository].projectId;
     const closing = now() - item.verifiedAt >= windowMs - 2 * RETRY_MS;
-    const finish = (state, summary, { jobId = item.jobId, exitCode = null } = {}) => {
-      record(campaignId, RESULT, { task: taskId, service: service.name, sha, project, jobId, state, exitCode, summary });
+    const attempt = item.attempt ? { attempt: item.attempt } : {};
+    // The receipt fields (host-receipt.mjs): what was asked and checked, the tree of the commit as this computer's checkout
+    // reads it, and the origin (address and pinned CA) of the service as this config names it.
+    const finish = async (state, summary, { jobId = item.jobId, exitCode = null, receipt = null } = {}) => {
+      const tree = await commitTreeOf(sha, item.workspace) ?? await commitTreeOf(sha, item.checkout);
+      record(campaignId, RESULT, { task: taskId, service: service.name, sha, project, jobId, state, exitCode, summary, ...attempt,
+        profile: receipt?.profile ?? service.projects[item.repository].profile, command: receipt?.command ?? null, commitSha: receipt?.commitSha ?? null,
+        counts: receipt?.counts ?? null, tree, origin: serviceOrigin(service) });
       log(`check service ${service.name} ${state} for ${campaignId}/${taskId} at ${sha}${jobId ? ` (job ${jobId})` : ''}: ${summary}`);
     };
     let source = null;
@@ -205,7 +254,7 @@ export function createCheckServiceCaller({ store, config, base = process.cwd(), 
       if (!made?.bytes && !made?.tooLarge && item.checkout) made = await fullBundle(sha, item.checkout);
       if (made?.bytes) source = made;
       else if (made?.tooLarge || closing) {
-        finish('unavailable', `no self-contained bundle of the commit: ${made?.problem ?? 'no checkout holds it'}`);
+        await finish('unavailable', `no self-contained bundle of the commit: ${made?.problem ?? 'no checkout holds it'}`);
         return false;
       } else {
         notBefore.set(item.key, now() + RETRY_MS);
@@ -217,7 +266,7 @@ export function createCheckServiceCaller({ store, config, base = process.cwd(), 
       const made = acceptsSources(service) ? await bundle(sha, item.workspace) : null;
       if (made?.bytes) source = made;
       else {
-        if (closing) finish('unavailable', 'the commit reached no origin branch within the offer window, and the service took no source of it');
+        if (closing) await finish('unavailable', 'the commit reached no origin branch within the offer window, and the service took no source of it');
         else notBefore.set(item.key, now() + RETRY_MS);
         return false;
       }
@@ -225,9 +274,9 @@ export function createCheckServiceCaller({ store, config, base = process.cwd(), 
     if (stopped) return true;
     const outcome = await offerOnService({ service, repository: item.repository, sha, jobId: item.jobId, startedAt: item.startedAt ?? now(),
       reference: `${campaignId}-${taskId}`, source, broker: brokerFor(service), ...(client ? { client } : {}), signal: abort.signal,
-      stopping: () => stopped, sleep: wait, now, pollMs,
+      stopping: () => stopped, sleep: wait, now, pollMs, attempt: item.attempt ?? 1,
       onSubmitted: async (jobId) => {
-        record(campaignId, OFFERED, { task: taskId, service: service.name, sha, project, jobId });
+        record(campaignId, OFFERED, { task: taskId, service: service.name, sha, project, jobId, ...attempt });
         log(`check service ${service.name} accepted job ${jobId} for ${campaignId}/${taskId} at ${sha}`);
       } });
     if (!outcome) return true;
@@ -238,8 +287,8 @@ export function createCheckServiceCaller({ store, config, base = process.cwd(), 
       log(`check service ${service.name} unavailable for ${campaignId}/${taskId} at ${sha}, asked again in ${RETRY_MS / 60_000} min: ${outcome.summary}`);
       return true;
     }
-    finish(outcome.state, outcome.transient ? `${outcome.summary}; still so at the end of the offer window` : outcome.summary,
-      { jobId: outcome.jobId, exitCode: outcome.exitCode });
+    await finish(outcome.state, outcome.transient ? `${outcome.summary}; still so at the end of the offer window` : outcome.summary,
+      { jobId: outcome.jobId, exitCode: outcome.exitCode, receipt: outcome.receipt });
     return true;
   }
 

@@ -560,6 +560,7 @@ export const DELEGATED = {
     'mergeability-pending': { routine: true, reason: 'GitHub has not said yet whether it can be merged', next: 'AIWorks asks again on its next pass.' },
     conflict: { routine: true, reason: 'It conflicts with newer work in the project', next: 'Once the conflict is resolved, AIWorks checks again before finishing this result.' },
     'base-moved': { routine: true, reason: 'Newer work arrived in the project first', next: 'AIWorks brings it up to date and checks it again before merging.' },
+    'test-host': { routine: true, reason: 'The project’s required test computer has not passed this version yet', next: 'AIWorks merges it once that computer’s full check passes; with no answer within 24 hours the step ends as not done.' },
     unreadable: { routine: true, reason: 'AIWorks could not read its state on GitHub last time', next: 'AIWorks reads it again on its next pass.' },
     held: { routine: true, reason: 'It is held from merging on this computer', next: 'It stays unmerged until the hold is removed from AIWorks’s settings.' },
     'pr-missing': { routine: false, reason: 'GitHub reports that its pull request no longer exists', next: 'AIWorks cannot merge it by itself.' },
