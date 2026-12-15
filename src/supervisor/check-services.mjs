@@ -1,7 +1,8 @@
 // Additional check-service client and exact-revision receipt validation (docs/guides/check-services.md).
 // The managed gate helper always runs its required local contained command; it no longer submits service jobs or
 // substitutes a service result for local evidence. The authorized caller (check-service-caller.mjs) offers verified
-// commits to the services that opted in (`"offer": "verified"`) through offerOnService, as information only.
+// commits to the services that opted in (`"offer": "verified"`) through offerOnService, as information only, and asks
+// a repository's required test host (`projects[...].required`, host-receipt.mjs) for the receipt that proves it there.
 // Service configuration comes only from SERVICES_ENV, populated from the installation config by serve, never from
 // the shared gate registry. It contains addresses, certificate paths and project mappings, never secret values and
 // never an authentication contract: workers inherit and can rewrite it. A service that requires authentication is
@@ -34,6 +35,8 @@ export const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 const REPOSITORY = /^[\w.-]+\/[\w.-]+$/;
 const IDENTIFIER = /^[\w.-]{1,64}$/;
 const DEFAULT_GATE = ['run', 'check'];
+/** The last words of the full gate step's argv when a project mapping names no `gate`: `... run check`. */
+export const FULL_GATE_WORDS = Object.freeze([...DEFAULT_GATE]);
 // A project's own full gate: the last words of the step's argv that count as it (`"gate": ["npm", "test"]`).
 const GATE_WORD = /^[^\p{Cc}]{1,200}$/u;
 const validGate = (gate) => Array.isArray(gate) && gate.length >= 1 && gate.length <= 16 && gate.every((word) => typeof word === 'string' && GATE_WORD.test(word));
@@ -85,6 +88,11 @@ function serviceProblem(entry) {
     if (!REPOSITORY.test(repository)) return `has projects key ${JSON.stringify(repository)}, which is not <owner>/<repository>`;
     if (!IDENTIFIER.test(project?.projectId ?? '') || !IDENTIFIER.test(project?.profile ?? '')) return `needs projectId and profile for ${repository}`;
     if (project.gate !== undefined && !validGate(project.gate)) return `has gate for ${repository} that is not a list of 1 to 16 non-empty words`;
+    if (project.required !== undefined && typeof project.required !== 'boolean') return `has required for ${repository} that is not true or false`;
+    // A required test host (host-receipt.mjs) also checks refreshed merge commits, which are never on origin: they go as bundles.
+    if (project.required === true && !acceptsSources(entry)) {
+      return `has required for ${repository} without sources true or ${JSON.stringify(SOURCES_FULL)}: a refreshed merge commit is not on origin and can only go as a bundle`;
+    }
   }
   if (entry.sources !== undefined && typeof entry.sources !== 'boolean' && entry.sources !== SOURCES_FULL) return `has sources that is not true, false or ${JSON.stringify(SOURCES_FULL)}`;
   if (entry.offer !== undefined && entry.offer !== OFFER_VERIFIED) return `has offer that is not ${JSON.stringify(OFFER_VERIFIED)}`;
@@ -149,19 +157,28 @@ function headersFor(auth, value) {
 /**
  * The usable services of config.json `checkServices`, in the order listed, and why any entry was left out. An entry
  * with `enabled: false` is left out quietly; `offer: "verified"` lets the authorized caller offer it each commit verified
- * here. `queueSeconds` (default 120) is how long a job may wait in the service's queue before the gate runs here instead; `timeoutMinutes` (default 60, at most MAX_TIMEOUT_MINUTES, so the gate here
+ * here. `projects[...].required: true` makes it the repository's required test host (host-receipt.mjs): only with
+ * `sources` true or "full", and an entry that requires a repository another accepted entry requires already is left out. `queueSeconds` (default 120) is how long a job may wait in the service's queue before the gate runs here instead; `timeoutMinutes` (default 60, at most MAX_TIMEOUT_MINUTES, so the gate here
  * still fits a verifier's 120-minute bound) ends a run that takes longer.
  */
 export function checkServiceSettings(config) {
   const list = Array.isArray(config?.checkServices) ? config.checkServices : [];
   const services = [], problems = [];
+  // One required test host per repository (host-receipt.mjs): a later entry that requires one again is left out.
+  const required = new Map();
   list.forEach((entry, index) => {
     if (entry?.enabled === false) return;
     const problem = serviceProblem(entry);
     if (problem) { problems.push(`checkServices[${index}] ${problem}`); return; }
+    const again = Object.entries(entry.projects).find(([repository, p]) => p.required === true && required.has(repository.toLowerCase()));
+    if (again) {
+      problems.push(`checkServices[${index}] requires ${again[0]}, which check service ${required.get(again[0].toLowerCase())} already requires: one required test host per repository`);
+      return;
+    }
+    for (const [repository, p] of Object.entries(entry.projects)) if (p.required === true) required.set(repository.toLowerCase(), entry.name);
     services.push({ name: entry.name, kind: entry.kind, baseUrl: new URL(entry.baseUrl).origin, caFile: entry.caFile,
       projects: Object.fromEntries(Object.entries(entry.projects).map(([repository, p]) => [repository.toLowerCase(),
-        { projectId: p.projectId, profile: p.profile, ...(p.gate === undefined ? {} : { gate: [...p.gate] }) }])),
+        { projectId: p.projectId, profile: p.profile, ...(p.gate === undefined ? {} : { gate: [...p.gate] }), ...(p.required === true ? { required: true } : {}) }])),
       ...(entry.sources === true || entry.sources === SOURCES_FULL ? { sources: entry.sources } : {}),
       ...(entry.offer === OFFER_VERIFIED ? { offer: OFFER_VERIFIED } : {}),
       ...(entry.auth === undefined ? {} : { auth: { scheme: entry.auth.scheme, ...(entry.auth.scheme === 'header' ? { header: entry.auth.header } : {}),
@@ -399,6 +416,27 @@ export function acceptRemoteResult(result, { jobId, sha, projectId, profile, gat
 }
 
 /**
+ * The argv of the full gate step a result lists (the step acceptRemoteResult counts: for `passed`, one that exited 0),
+ * copied, or null. Recorded with the result, so a receipt names the command that counted (host-receipt.mjs).
+ */
+export function countedCommand(result, { gate = null, passed = false } = {}) {
+  const words = validGate(gate) ? gate : DEFAULT_GATE;
+  const ends = (argv) => Array.isArray(argv) && argv.length >= words.length && argv.every((word) => typeof word === 'string')
+    && words.every((word, at) => argv[argv.length - words.length + at] === word);
+  const step = Array.isArray(result?.commands) ? result.commands.find((command) => (!passed || command?.exitCode === 0)
+    && ends(command?.argv) && (validGate(gate) || String(command?.phase ?? '').endsWith('-check'))) : null;
+  return step ? step.argv.slice(0, 64).map((word) => plain(word)) : null;
+}
+
+/** The tree of commit `sha` as the checkout in `cwd` reads it, or null. Never blocks the event loop. */
+export async function commitTreeOf(sha, cwd) {
+  if (!SHA.test(sha ?? '') || !cwd) return null;
+  const out = await git(['rev-parse', '--verify', '--quiet', `${sha}^{tree}`], { cwd, timeout: 30_000 });
+  const tree = out.status === 0 ? out.stdout.trim() : '';
+  return SHA.test(tree) ? tree : null;
+}
+
+/**
  * Offers the exact commit `sha` of `repository` to each service listed for it, in order, within one budget: the largest
  * timeoutMinutes of those services, so the gate here still fits a verifier's bound when no answer counts. Returns
  * { exit, text, service, jobId } for the first answer that counts (exit 0 for a pass, 1 for a test failure, text the
@@ -495,8 +533,11 @@ export async function runOnService({ services, repository, sha, available = () =
   return null;
 }
 
-/** The idempotency key of an offer: one per service, project and exact commit, so every retry asks for the same job. */
-export const offerKey = (service, project, sha) => `aiworks-verified-${service.name}-${project.projectId}-${sha}`;
+/**
+ * The idempotency key of an offer: one per service, project and exact commit, so every retry asks for the same job. A
+ * required test host asked again after an answer that did not count (host-receipt.mjs) is asked under its attempt.
+ */
+export const offerKey = (service, project, sha, attempt = 1) => `aiworks-verified-${service.name}-${project.projectId}-${sha}${attempt > 1 ? `-${attempt}` : ''}`;
 
 /**
  * Offers the exact verified commit `sha` of `repository` to one service, as information only (check-service-caller.mjs).
@@ -507,17 +548,21 @@ export const offerKey = (service, project, sha) => `aiworks-verified-${service.n
  * `broker.get` may return a promise (token-store.mjs asyncTokenReader), so no credential lookup blocks the event loop.
  * `signal` ends a request in flight when the caller stops. `onSubmitted(jobId)` runs once the service accepted the job,
  * before any wait.
- * Returns { state, jobId, exitCode, summary, transient, refused }, state one of passed, test_failure,
+ * Returns { state, jobId, exitCode, summary, transient, refused, receipt }, state one of passed, test_failure,
  * environment_failure, not_counted, unavailable or timeout, with the service's words reduced to one plain line without
  * the credential. `transient` marks an `unavailable` that may pass (no answer, a server error, an unhealthy service, an
- * answer cut short): the caller asks again later rather than record it. `refused` marks an HTTP 401 or 403. Returns null
- * when `stopping()` ended the offer first (nothing to record: the next start re-attaches).
+ * answer cut short): the caller asks again later rather than record it. `refused` marks an HTTP 401 or 403. `receipt`
+ * is { profile, commitSha, command, counts }: the profile asked for, the commit the service checked out, the argv of the
+ * full gate step it lists (countedCommand) and its test counts, each null when there is none. `attempt` (default 1)
+ * keys a new job for a required test host asked again (offerKey). Returns null when `stopping()` ended the offer first
+ * (nothing to record: the next start re-attaches).
  */
 export async function offerOnService({ service, repository, sha, jobId = null, startedAt = Date.now(), reference = 'verified', source = null,
   broker = null, client = remoteGateHttp, signal = undefined, onSubmitted = async () => {}, stopping = () => false, sleep = sleepFor,
-  now = Date.now, pollMs = 30_000 }) {
+  now = Date.now, pollMs = 30_000, attempt = 1 }) {
   let secrets = [];
-  const outcome = (state, summary, { exitCode = null, transient = false, refused = false } = {}) => ({ state, jobId, exitCode, transient, refused,
+  let receipt = { profile: null, commitSha: null, command: null, counts: null };
+  const outcome = (state, summary, { exitCode = null, transient = false, refused = false } = {}) => ({ state, jobId, exitCode, transient, refused, receipt,
     summary: plain(secrets.reduce((cut, secret) => cut.split(secret).join('[credential]'), String(summary))) });
   const project = service?.projects?.[String(repository ?? '').toLowerCase()];
   if (!SHA.test(sha ?? '') || !project) return outcome('unavailable', 'the service is not configured for this repository');
@@ -542,7 +587,7 @@ export async function offerOnService({ service, repository, sha, jobId = null, s
         sourceId = receipt.sourceId;
       }
       if (stopping()) return null;
-      const submitted = await api.submit({ idempotencyKey: offerKey(service, project, sha), projectId: project.projectId, commitSha: sha,
+      const submitted = await api.submit({ idempotencyKey: offerKey(service, project, sha, attempt), projectId: project.projectId, commitSha: sha,
         profile: project.profile, timeoutSeconds: Math.max(300, service.timeoutMinutes * 60 - 60),
         aiworksTaskId: String(reference).replace(/[^\w.-]+/g, '-').slice(0, 120), ...(sourceId ? { sourceId } : {}) });
       if (!JOB_ID.test(submitted?.jobId ?? '') || submitted.spec?.commitSha !== sha || submitted.spec?.projectId !== project.projectId
@@ -565,6 +610,8 @@ export async function offerOnService({ service, repository, sha, jobId = null, s
     const result = await api.result(jobId);
     const exitCode = Number.isSafeInteger(result?.exitCode) ? result.exitCode : null;
     const verdict = acceptRemoteResult(result, { jobId, sha, projectId: project.projectId, profile: project.profile, gate: project.gate ?? null });
+    receipt = { profile: project.profile, commitSha: SHA.test(result?.commitSha ?? '') ? result.commitSha : null,
+      command: countedCommand(result, { gate: project.gate ?? null, passed: result?.state === 'passed' }), counts: null };
     if (verdict.counted) {
       // The output's node:test counts, when it has them, make the summary; a pass without any output does not count.
       // Output that could not be read is asked for again later, never taken for missing output. A job the service
@@ -575,7 +622,10 @@ export async function offerOnService({ service, repository, sha, jobId = null, s
         log = '';
       }
       const text = typeof log === 'string' ? log : JSON.stringify(log ?? '');
-      const counts = [...text.matchAll(/^# (tests|pass|fail) (\d+)\s*$/gm)].slice(-3).map((match) => `${match[1]} ${match[2]}`).join(', ');
+      const counted = [...text.matchAll(/^# (tests|pass|fail) (\d+)\s*$/gm)].slice(-3);
+      const counts = counted.map((match) => `${match[1]} ${match[2]}`).join(', ');
+      // Numbers only: a receipt's summary (host-receipt.mjs receiptGate) never carries the service's own words.
+      if (counted.length) receipt = { ...receipt, counts: Object.fromEntries(counted.map((match) => [match[1], Number(match[2])]).filter(([, n]) => Number.isSafeInteger(n))) };
       if (verdict.passed && !text.trim()) return outcome('not_counted', 'a pass without its output', { exitCode });
       if (verdict.passed) return outcome('passed', `the full gate passed on the exact commit${counts ? ` (${counts})` : ''}`, { exitCode });
       const failed = Array.isArray(result.commands) ? result.commands.find((command) => command?.exitCode !== 0) : null;

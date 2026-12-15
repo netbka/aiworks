@@ -262,3 +262,17 @@ A code run works in the task worktree with a run-local profile home, no MCP serv
 ## AW-025 - A TEST transfer may be accepted on the program's own comparison
 
 Accepted by the owner on 2026-12-13. A transfer to a test server may finish without the second AI worker when the deploy tool itself took a fresh export of the target after the last import and it equals the source. The task asks for it, the operator switches it on in `config.json` (`readbackReview`, off by default), and a person still accepts the change on the test server. A transfer that can reach production always keeps the independent verifier. The rules are in SUPERVISOR.md ("Transfer accepted on the comparison").
+
+## AW-026 - A required test host's receipt replaces the local gate as proof for its repository
+
+Issue #61. Some repositories' tests must run on one particular test computer (its toolchain, hardware or network), not on the AIWorks computer. An installation says so in `config.json`: `checkServices[].projects["owner/repo"].required: true`. For that repository the full check of a head, and of a refreshed merge result, is the required test host's pass receipt of exactly that commit and tree, never the local gate.
+
+- One required host per repository, and only a service with `sources` true or `"full"` (a refreshed merge commit is never on origin, so it goes as a bundle). Anything else is left out of the settings at start.
+- The device's identity is the configured service name plus its pinned CA certificate: a receipt counts only when it names that service and the digest of the service's address and CA file. Give each test host its own CA, so no other computer with a certificate from the same CA can answer for it.
+- Receipts come only from the supervisor's own check-service caller, using services read from the controller's own `config.json`, recorded in the store's journal. No worker file, worker environment or verifier claim can be one.
+- A receipt counts as a pass only when it names the required service and origin, the mapped project and profile, the requested commit checked out as that commit, the tree to be proved, a `passed` state with exit code 0, and a counted step whose argv ends in the full gate words. A counted test failure is a failed check. Anything else (no answer, an environment failure, another service, commit, tree or command) is no answer.
+- The verifier of such a repository does not run the full gate. Its acceptance is held, with no new worker run, until the receipt: a pass becomes the verification's gate, a failure refuses the acceptance with the host's summary and goes the usual way, and no answer keeps it waiting, asking the host again after each answer that did not count.
+- A refreshed merge is asked of the host instead of a local gate; a pass merges, a failure goes to the integration repair, no answer waits. The merge gate never merges a tree of such a repository without the host's pass of exactly that tree. Group merge and base compare are off there.
+- Nothing waits for ever ([AW-017](#aw-017---aiworks-decides-and-finishes-without-the-owner)): a wait lasts at most 24 hours from its first request, then the step ends as not done with a follow-up item.
+
+Everything else stays: exact-head independent verification, AW-020 (a red test stays red), run limits and idempotence. A repository without a required host keeps the local gate, and its check-service results stay information. The rules are in [check services](guides/check-services.md#required-test-host) and the code in `src/supervisor/host-receipt.mjs`.

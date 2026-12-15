@@ -1,6 +1,6 @@
 # Additional check services
 
-A check service can run an additional check of an exact published commit on another computer. Its result is information; it does not replace the required local gate. The managed gate helper always runs its local command inside the exclusive host slot and proves that command's complete process tree has stopped before publishing its exit.
+A check service can run an additional check of an exact published commit on another computer. Its result is information; it does not replace the required local gate. The one exception is a repository whose tests must run on one test host: there that host's receipt replaces the local gate as proof ([Required test host](#required-test-host), [AW-026](../DECISIONS.md#aw-026---a-required-test-hosts-receipt-replaces-the-local-gate-as-proof-for-its-repository)). The managed gate helper always runs its local command inside the exclusive host slot and proves that command's complete process tree has stopped before publishing its exit.
 
 Code: src/supervisor/check-services.mjs holds the settings, client and exact-revision result validation; src/supervisor/check-service-caller.mjs is the authorized caller that offers verified commits (see [Offering verified commits](#offering-verified-commits)). The gate helper does not offer jobs, accept a remote result as its local exit, or cancel service jobs. Existing configuration and historical receipts remain intact.
 
@@ -23,7 +23,7 @@ Then:
 | `environment_failure`, `cancelled`, `interrupted` | no accepted additional result; recorded as `environment_failure` |
 | a pass missing any of the conditions above | no accepted additional result; recorded as `not_counted` |
 
-A service result never makes a failing local gate pass. The local contained gate remains mandatory even when the additional result passed.
+A service result never makes a failing local gate pass. The local contained gate remains mandatory even when the additional result passed, except in a repository with a [required test host](#required-test-host), where that host's receipt is the full check and the local gate is not read.
 
 ## Requirements for a service
 
@@ -131,6 +131,7 @@ Add `checkServices` to the supervisor's `config.json` in its data folder (instal
 | `caFile` | The CA certificate that signed the service certificate. A relative path is read from the supervisor data folder. |
 | `projects` | Which repositories may go to this service: `"<owner>/<repository>"` as in the checkout's `origin`, mapped to the service's own `projectId` and `profile`, and optionally `gate`. Other repositories never go to it. |
 | `projects.*.gate` | Optional. For a project whose full gate is not `npm run check`: the last words of that step's `argv`, for example `["npm", "test"]` or `["npm", "run", "unit:test"]` (1 to 16 non-empty words). A pass then counts only when a step whose `argv` ends in exactly those words exited 0. Absent: the step must end in `run check` and its `phase` in `-check`. |
+| `projects.*.required` | Optional. `true` makes this service the repository's [required test host](#required-test-host): its receipt, not the local gate, proves that repository's heads and merges. Only with `sources` true or `"full"`; at most one service per repository (a later entry that requires the same repository is left out). |
 | `sources` | Optional. `true`: a commit origin does not have yet is sent as a bundle of only the commits origin lacks. `"full"`: every offered commit, also one already on origin, is sent as a self-contained bundle, for a service whose copy of the repository cannot fetch origin (a frozen seed without credentials). Absent or `false`: no bundle is ever sent. See [Unpublished commits as a bundle](#unpublished-commits-as-a-bundle). |
 | `queueSeconds` | Added to `timeoutMinutes`, the longest AIWorks waits for an offered job to answer. 10 to 3600, default 120. |
 | `timeoutMinutes` | The longest run AIWorks waits for. 5 to 75, default 60. The service is told to stop a minute earlier (`timeoutSeconds`, at least 300). |
@@ -144,7 +145,7 @@ When `serve` starts it checks the entries and puts the accepted ones, without `a
 
 ## Offering verified commits
 
-`serve` runs the caller on its own 30-second timer, outside the controller tick. It never changes a task, an operation, a budget, publication, merge, release or the required local gate: every outcome is information only.
+`serve` runs the caller on its own 30-second timer, outside the controller tick. It never changes a task, an operation, a budget, publication, merge, release or the required local gate: every outcome of an offer is information only. The controller alone reads a [required test host](#required-test-host)'s results, as receipts.
 
 1. A verify operation of a commit task finishes with an accepted verdict of the exact head commit (an acceptance the supervisor refused, for example over the verifier's gate run, does not count).
 2. The task's repository is the declaration's `target.repository` (`<owner>/<repository>`, compared case-insensitively), or, for a target that names none, its checkout's `origin`. Each service with `"offer": "verified"` that lists that repository is offered the commit once.
@@ -158,13 +159,30 @@ Each step is recorded in the journal of the task's campaign:
 | Journal kind | Detail |
 | --- | --- |
 | `check-service-offered` | `task`, `service`, `sha`, `project`, `jobId`: the service accepted the job |
-| `check-service-result` | `task`, `service`, `sha`, `project`, `jobId`, `state`, `exitCode`, `summary` |
+| `check-service-result` | `task`, `service`, `sha`, `project`, `jobId`, `state`, `exitCode`, `summary`, and the receipt fields: `profile`, `command` (the `argv` of the full gate step the result lists), `commitSha` (the commit the service checked out), `counts` (its test counts, numbers only), `tree` (the commit's tree as this computer reads it), `origin` (the digest of the service's `baseUrl` and `caFile`), and, for a required test host's request, its `attempt` |
 
 `state` is `passed` or `test_failure` (an answer that counts under [Which answers count](#which-answers-count)), `environment_failure` (also for `cancelled` and `interrupted`), `not_counted` (a terminal answer that fails those rules), `unavailable` (a credential problem, `401`/`403`, a mismatched receipt, a state outside the contract, a failure that may pass and lasted to the end of the offer window, or an offer window that ended without an answer) or `timeout`. `summary` is one plain line in which the credential, if any, is replaced by `[credential]`. `status` shows the latest record per service on each task as `checkServices`.
 
 Every offer ends with one `check-service-result`. A commit whose offer window ended without one (its service was busy with another job until then, or its recorded job outlived its wait) is recorded as `unavailable` the next time the caller lists its due offers, once; the caller looks back two windows for such commits.
 
 A restart reads the journal: a commit with a result is never offered to that service again; one with a recorded job and no result re-attaches to that job (its wait still ends at the original bound) and submits nothing; one whose job was accepted but not yet recorded is submitted again under the same key, which the service answers with the same job. Only verifications from the last 24 hours are offered, so turning `offer` on does not send older history.
+
+## Required test host
+
+Some repositories' tests must run on one particular computer. `"required": true` in a service's mapping of a repository ([AW-026](../DECISIONS.md#aw-026---a-required-test-hosts-receipt-replaces-the-local-gate-as-proof-for-its-repository)) makes that service the repository's required test host: its receipt replaces the local gate as proof. Code: `src/supervisor/host-receipt.mjs`.
+
+```json
+{ "name": "lab", "kind": "remote-gate-http", "baseUrl": "https://192.0.2.10:4319", "caFile": "check-services/lab-ca.crt", "sources": true,
+  "projects": { "example-org/sampleapp": { "projectId": "sampleapp", "profile": "full", "required": true } } }
+```
+
+- **Settings.** Only a service with `sources` true or `"full"` may be required, and only one per repository; anything else is left out at start (`check service left out: ...`). `offer` is not needed: the caller asks a required host whenever the controller asks for a receipt. `serve` logs `required test host(s) <name> check their repositories' verified heads and refreshed merges`.
+- **Identity.** A receipt counts only when it names the configured service and the digest of its `baseUrl` and the contents of its `caFile`. Device identity is the configured name plus its pinned CA: give each test host its own CA, so that no other computer holding a certificate from the same CA can answer for it. A changed address or CA makes earlier receipts no longer count.
+- **What counts.** `receiptProblem` accepts a receipt only when it names the required service and origin, the mapped project and profile, the requested commit, checked out as that commit (`commitSha`), the tree to be proved, the state `passed` with exit code 0, and a `command` whose `argv` ends in the full gate words (`run check`, or the mapping's `gate`). A `test_failure` of exactly that commit and tree is a failed check. Anything else (no answer, `environment_failure`, `not_counted`, `unavailable`, `timeout`, another service, origin, commit, tree or command) is no answer yet. Receipts come only from the caller, recorded in the journal; no worker file or environment, and no verifier claim, is one.
+- **Verification.** The verifier of a commit task in that repository is told that the supervisor runs the full gate on test host `<name>` and not to run it itself; its local gate is never read, and base compare and the test result cache are not used for it. A rejection is applied as usual. An acceptance is held, with no new worker run, while the controller records `check-service-requested` (`task`, `service`, `sha`, `project`, `path` of the verifier's checkout, `purpose: "verify"`, `attempt`) and the caller offers that head to the host, as a bundle when origin lacks it. Status shows `Verification waits for test host <name>` (wait code `test-host`). A pass becomes the verification's gate (exit, the test counts and the commit; the service's own words are never copied) and the acceptance stands. A failure refuses the acceptance with the host's one-line summary and goes the usual way. No answer keeps it held; 5 minutes after an answer that did not count the next attempt is requested, as a new job.
+- **Merge.** When the base moved, the merge refresh builds and checks out the merge commit as before but starts no local gate: the controller requests that commit (`purpose: "refresh"`, `path` of the refresh worktree), which goes as a bundle, and `merge-refresh-started` records the host. A pass of exactly that commit and tree is `merge-refresh-passed`; a failure is `merge-refresh-failed` and the integration repair; no answer waits with no run (merge wait `test-host`). The merge gate (`mergeOne`, `mergeLocal`) merges a tree of that repository only with the host's pass receipt of exactly it: the verified head's own tree from its verification, or the refreshed merge result from its refresh. Group merge and base compare are off for that repository.
+- **Bound.** Nothing waits for ever: 24 hours after the first request for a held verification, or after a refresh started, without a pass or a counted failure, the step ends as not done with a follow-up item (AW-017). A paused campaign's held verification is never ended; a cancelled one's is not held.
+- **Limit.** A head verified before its repository's host became required has no receipt, so the merge gate waits for it (`test-host`) until it is verified again.
 
 ## Setting one up
 

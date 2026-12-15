@@ -479,7 +479,7 @@ async function serve() {
   const offered = checkServicesEnvironment(config, dataDir);
   for (const problem of offered.problems) log(`check service left out: ${problem}`);
   if (offered.value) process.env[SERVICES_ENV] = offered.value; else delete process.env[SERVICES_ENV];
-  if (offered.services.length) log('additional check-service settings are available; required full gates run locally');
+  if (offered.services.length) log('additional check-service settings are available; required full gates run locally, except in a repository with a required test host');
   const controller = new Controller({ store, config, dataDir, log, codeRevision, governanceRoot, revisionCheck, probe, cpuMonitor,
     // Gate helper runs on this PC that hold a slot or wait for the browser session (gate.mjs): meanwhile no new worker
     // starts (host.mjs, the gates signal).
@@ -490,7 +490,11 @@ async function serve() {
   // the services that opted in. Its services and credential brokers come from this config.json, never from the
   // environment above. It runs on its own timer, outside every controller tick, and changes no task.
   const checkCaller = createCheckServiceCaller({ store, config, base: dataDir, log, checkoutOf: (decl) => controller.checkout(decl)?.path ?? null });
-  if (checkCaller.services.length) log(`verified commits are offered to check service(s) ${checkCaller.services.map((service) => service.name).join(', ')}`);
+  const offeredTo = checkCaller.services.filter((service) => service.offer === 'verified').map((service) => service.name);
+  const requiredOf = checkCaller.services.filter((service) => Object.values(service.projects).some((p) => p.required === true)).map((service) => service.name);
+  if (offeredTo.length) log(`verified commits are offered to check service(s) ${offeredTo.join(', ')}`);
+  // AW-026: a required test host's receipt, not the local gate, proves its repositories' heads and merges.
+  if (requiredOf.length) log(`required test host(s) ${requiredOf.join(', ')} check their repositories' verified heads and refreshed merges`);
   const checkTimer = checkCaller.services.length ? setInterval(() => {
     try { checkCaller.tick(); } catch (error) { log(`check service caller: ${error.message}`); }
   }, 30_000) : null;

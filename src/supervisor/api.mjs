@@ -18,7 +18,8 @@ import { backupStatus } from './github-backup.mjs';
 import { effectiveLimits, projectOf, protectedWriteConflicts } from './project-settings.mjs';
 import { operationGateWait } from './gate-slot.mjs';
 import { checkServiceView } from './check-service-caller.mjs';
-import { answerWords, hostWaitEnds, hostWaitOf } from './host-wait.mjs';
+import { answerWords, HOST_WAIT_LIMIT_MS, hostWaitEnds, hostWaitOf } from './host-wait.mjs';
+import { firstRequest } from './host-receipt.mjs';
 
 export class CampaignError extends Error {
   constructor(code, message) { super(message); this.name = 'CampaignError'; this.code = code; }
@@ -395,6 +396,12 @@ export function waitReason(task, { store, campaign: c, tasks, open, held = new M
   if (gateWait) return reason(gateWait.code,
     gateWait.code === 'gate-slot' ? 'Waiting for the full-check slot on this computer' : 'Full-check process ownership is being checked',
     gateWait.code === 'gate-slot' ? 'The queued command starts after the current check has stopped' : 'No further check starts until process ownership is proved');
+  // AW-026: an accepted head held until the required test host's receipt (controller testHostVerdict): no run meanwhile.
+  const asked = running?.kind === 'verify' ? firstRequest(store, c.id, task.task_id, running.target_sha) : null;
+  if (asked) {
+    return reason('test-host', `Verification waits for test host ${asked.detail?.service}`,
+      `No worker runs meanwhile; ends as not done after ${iso(asked.at + HOST_WAIT_LIMIT_MS)} unless the host has passed it`, asked.at + HOST_WAIT_LIMIT_MS);
+  }
   if (running) return reason('running', running.kind === 'verify' ? 'Being checked' : 'Being implemented', 'The result is recorded when the run ends');
   if (c.control === 'paused') return reason('paused', 'Paused by you', 'None until you resume it');
   if (c.control === 'cancel-requested' || c.control === 'cancelled') return reason('cancelled', 'Cancelled by you', 'None');

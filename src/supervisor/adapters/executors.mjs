@@ -50,10 +50,14 @@ export const GATE_RULES = [
 export const VERIFIER_CHECK_RULE = 'A check that behaves as intended is reported as pass, including a mutation or base comparison whose expected failure was observed, and a full-suite run whose only failure is an unrelated timing test that passes on a re-run (name the test, the run and the re-run summary in its detail). Report fail only for an outcome that shows a defect in the change. Never return accepted with a check marked fail.';
 // The check rule shares the tally rule's line, so the verifier rules stay one line after the gate rules.
 export const VERIFIER_TALLY_RULE = `A test tally or other count in the report for a command you also ran at the same head that does not match your own run is a blocking finding: a wrong number is a false claim. The implementer runs only the tests its change can reach; your full gate decides. ${VERIFIER_CHECK_RULE}`;
+// AW-026: a verifier of a repository with a required test host. The supervisor runs the full gate of the exact head on
+// that host and counts only its receipt, so a local run here would only occupy this computer's full-check slot.
+export const testHostRule = (name) => `The supervisor runs the target repository's full gate on test host ${name} at the exact target commit; do not run it here, and never start the gate helper for it. Judge the change from the diff, the packet's criteria and the narrower checks it needs, and run only those. The acceptance stands only when that host's full gate passes on this commit. Keep the verifier checkout clean at the target commit.`;
 // The rules follow the role header, before the packet, so every existing prompt line stays as it was.
-function withGateRules(prompt, role, deliverable, publicationRewrite = false) {
+function withGateRules(prompt, role, deliverable, publicationRewrite = false, testHost = null) {
   const at = prompt.indexOf('\n\nTask packet (sha256 ');
-  const tests = deliverable !== 'commit' || publicationRewrite ? [] : [role === 'verification' ? FULL_GATE_RULE : IMPLEMENTER_TEST_RULE];
+  const tests = deliverable !== 'commit' || publicationRewrite ? []
+    : [role === 'verification' ? testHost ? testHostRule(testHost) : FULL_GATE_RULE : IMPLEMENTER_TEST_RULE];
   const rules = [GATE_RULES[0], ...tests, ...(role === 'verification' && !publicationRewrite ? [VERIFIER_TALLY_RULE] : [])];
   return `${prompt.slice(0, at)}\n${rules.join('\n')}${prompt.slice(at)}`;
 }
@@ -132,7 +136,7 @@ function withStageRule(prompt, role, stage) {
 // A browser worker works on pages, not a checkout, so a web task gets the browser prompt whichever worker runs it; a build
 // task (web.mode build) gets its own implementer and verifier prompt (agy.mjs buildModePrompt).
 export const buildPrompt = (args) => DEVELOPMENT_RESOURCE_RULE + '\n\n' + (args.web ? agy.buildPrompt(args)
-  : withStageRule(withReadingRule(withGateRules(claude.buildPrompt(args), args.role, args.deliverable, args.publicationRewrite), args.role), args.role, args.stage ?? null));
+  : withStageRule(withReadingRule(withGateRules(claude.buildPrompt(args), args.role, args.deliverable, args.publicationRewrite, args.testHost ?? null), args.role), args.role, args.stage ?? null));
 const nativeKind = (kind) => kind ?? 'claude-cli';
 // Codex/Cursor do not report Claude turn counts: unknown is not a free refusal.
 export const refusedBeforeWork = (verdict) => nativeKind(verdict?.executorKind) === 'claude-cli' && claude.refusedBeforeWork(verdict);

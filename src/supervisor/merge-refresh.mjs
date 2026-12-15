@@ -15,11 +15,18 @@
 // gate process), then `merge-refresh-passed` or `merge-refresh-failed`. A running gate keeps the command its start
 // recorded; a pass counts only while the repository's refresh command is still that command, else a new refresh runs.
 // A gate is never killed. Worktrees are left in place, like every supervisor worktree (adapters/git.mjs).
+// In a repository with a required test host (AW-026, host-receipt.mjs) no local gate starts: the merge commit is asked of
+// that host (a `check-service-requested` record the check-service caller sends as a bundle from the refresh worktree),
+// and only its pass receipt bound to that exact commit and tree is `merge-refresh-passed`. A counted failure goes to the
+// integration repair; no answer waits with no run, asked again after each answer that did not count, for at most
+// HOST_WAIT_LIMIT_MS from the refresh's start, and then the step ends as not done with a follow-up (`next: 'not-done'`).
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as gitA from './adapters/git.mjs';
 import { GATE_FILES, gateFailure, readGateRun } from './gate.mjs';
+import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS } from './host-wait.mjs';
+import { REQUESTED, expectedReceipt, latestReceipt, nextRequest, receiptOutcome, requestsOf } from './host-receipt.mjs';
 import { CACHE_ENV, recordGateResults } from './test-cache.mjs';
 
 const GATE = fileURLToPath(new URL('./gate.mjs', import.meta.url));
@@ -101,14 +108,16 @@ const sameCommand = (a, b) => Array.isArray(a) && Array.isArray(b) && JSON.strin
 /**
  * The refresh records that still count under the repository's current refresh `command`: a pass whose gate ran another
  * command (its started row recorded it) no longer counts once the command changed, so it is dropped with everything
- * before it, and a new refresh runs with the current command. Without `command`, all records.
+ * before it, and a new refresh runs with the current command. Without `command`, all records. With `host` (the name of
+ * the repository's required test host, or null), a pass counts only when it was checked there, or, without one, only
+ * when it was checked here (AW-026).
  */
-function counting(rows, command) {
+function counting(rows, command, host = undefined) {
   if (command === undefined) return rows;
   for (let i = rows.length - 1; i >= 0; i--) {
     if (rows[i].kind !== 'merge-refresh-passed') continue;
     const started = rows.slice(0, i).findLast((row) => row.kind === 'merge-refresh-started');
-    if (!sameCommand(started?.detail.command, command)) return rows.slice(i + 1);
+    if (!sameCommand(started?.detail.command, command) || (host !== undefined && (started?.detail.host ?? null) !== host)) return rows.slice(i + 1);
   }
   return rows;
 }
@@ -126,18 +135,24 @@ export function passedTree(store, campaignId, taskId, sha, base, command = undef
 
 /**
  * One step of the refresh of `item` against `baseSha`, inside the merge pass and holding the campaign lease (`ctx`).
- * Returns { tree, next: 'merge' } when the exact merge result, `tree`, passed the gate, { next: 'wait', reason } while the gate runs, or
- * { next: 'repair', detail } when the integration repair must run instead (`detail` goes into its finding).
+ * Returns { tree, next: 'merge' } when the exact merge result, `tree`, passed the gate (with a required test host also
+ * `commit`, the local merge commit that host passed), { next: 'wait', reason } while the gate runs, { next: 'repair', detail } when the integration repair must
+ * run instead (`detail` goes into its finding), or, only with a required test host, { next: 'not-done', reason } when
+ * that host gave no counted answer within HOST_WAIT_LIMIT_MS.
  */
 export async function refreshStep(controller, ctx, item, repoPath, baseSha, settings) {
   const { store } = controller, git = controller.cmd.git, { campaignId, decl, task } = item;
   const sha = task.verified_sha, key = { task: task.task_id, sha, base: baseSha }, now = controller.now();
   const journal = (kind, detail) => controller.fenced(ctx, () => store.journal(campaignId, kind, { ...key, ...detail }, now));
   const all = records(store, campaignId, task.task_id, sha, baseSha);
-  // A pass under another command than the repository's current one no longer counts: a new refresh runs (counting).
-  const seen = counting(all, settings.command);
+  // AW-026: the repository's required test host, which then checks the merge result instead of a local gate.
+  const host = controller.requiredHost?.(decl) ?? null;
+  // A pass under another command than the repository's current one, or checked elsewhere than the repository's required
+  // test host now asks, no longer counts: a new refresh runs (counting).
+  const seen = counting(all, settings.command, host?.name ?? null);
   const done = seen.find((row) => row.kind !== 'merge-refresh-started');
-  if (done?.kind === 'merge-refresh-passed') return { tree: done.detail.tree, next: 'merge' };
+  const commitOf = (row) => row?.detail.commit ?? seen.find((entry) => entry.kind === 'merge-refresh-started')?.detail.commit ?? null;
+  if (done?.kind === 'merge-refresh-passed') return { tree: done.detail.tree, ...(host ? { commit: commitOf(done) } : {}), next: 'merge' };
   if (done) return { next: 'repair', detail: done.detail.reason };
   const fail = (reason, extra = {}) => {
     journal('merge-refresh-failed', { reason, ...extra });
@@ -153,20 +168,27 @@ export async function refreshStep(controller, ctx, item, repoPath, baseSha, sett
     // A refresh after one whose pass no longer counts gets a worktree of its own; the first keeps the usual name.
     const attempt = all.filter((row) => row.kind === 'merge-refresh-started').length;
     const path = join(controller.repo(decl).worktreeRoot, `${gitA.workspaceName(campaignId, task.task_id)}-refresh-${sha.slice(0, 12)}-${baseSha.slice(0, 12)}${attempt ? `-${attempt + 1}` : ''}`);
+    let detail;
     try {
       const commit = gitA.exec(git, [...IDENTITY, 'commit-tree', plan.tree, '-p', baseSha, '-p', sha, '-m', `AIWorks refresh: ${sha} merged with ${baseSha} (local only)`], { cwd: repoPath });
       if (!commit.ok) throw new Error(`commit-tree failed: ${commit.stderr || `exit ${commit.status}`}`);
       await checkout(git, repoPath, path, commit.stdout, controller.repo(decl).worktreeRoot);
       // Recorded before the gate starts: after a crash here the next pass finds the worktree and starts the gate.
-      journal('merge-refresh-started', { tree: plan.tree, commit: commit.stdout, path, command: settings.command });
-      startGate(path, settings.command);
+      detail = { tree: plan.tree, commit: commit.stdout, path, command: settings.command, ...(host ? { host: host.name } : {}) };
+      journal('merge-refresh-started', detail);
+      if (!host) startGate(path, settings.command);
     } catch (error) {
       return fail(`the refresh could not start: ${error.message}`);
     }
+    // With a required test host, the merge commit is asked of that host at once (hostStep); no gate runs here.
+    if (host) return hostStep(controller, ctx, item, host, { at: now, detail }, { fail, journal, baseSha });
     controller.log(`refresh of ${campaignId}/${task.task_id}: gate started on the merge with ${baseSha} in ${path}`);
     return { next: 'wait', reason: `the base moved without touching this pull request; the gate runs on the merge result (${baseSha.slice(0, 12)})` };
   }
 
+  // The required test host changed while this refresh waited: its result proves nothing the repository now asks for.
+  if ((started.detail.host ?? null) !== (host?.name ?? null)) return fail('the required test host of this repository changed while the refresh waited');
+  if (host) return hostStep(controller, ctx, item, host, started, { fail, journal, baseSha });
   const { path } = started.detail;
   const run = readGateRun(path);
   if (run?.exit === null || run === null) {
@@ -202,4 +224,34 @@ export async function refreshStep(controller, ctx, item, repoPath, baseSha, sett
     return { next: 'wait', reason: `the refresh command changed while its gate ran; the merge result (${baseSha.slice(0, 12)}) is gated again` };
   }
   return { tree: started.detail.tree, next: 'merge' };
+}
+
+/**
+ * The refresh of a repository with a required test host (AW-026), once its merge commit and worktree exist (`started`):
+ * the host's receipt of exactly that commit and tree decides. A pass is recorded as `merge-refresh-passed` and merges;
+ * a counted failure is a failed refresh (integration repair); otherwise the step waits with no run, asking the host
+ * through a `check-service-requested` record (sent as a bundle from the refresh worktree) and again HOST_RECHECK_MS after
+ * each answer that did not count. After HOST_WAIT_LIMIT_MS from the refresh's start it ends as not done.
+ */
+function hostStep(controller, ctx, item, host, started, { fail, journal, baseSha }) {
+  const { store } = controller, { campaignId, decl, task } = item, now = controller.now();
+  const { commit, tree, path } = started.detail, repository = decl.target.repository;
+  const receipt = latestReceipt(store, campaignId, host.name, commit);
+  const outcome = receiptOutcome(receipt, expectedReceipt(host, repository, { sha: commit, tree }));
+  if (outcome.passed) {
+    journal('merge-refresh-passed', { tree, commit, host: host.name, summary: receipt.summary ?? null });
+    controller.log(`refresh of ${campaignId}/${task.task_id}: the merge with ${baseSha} passed on test host ${host.name}`);
+    return { tree, commit, next: 'merge' };
+  }
+  if (outcome.failed) return fail(`the gate on the merge result failed on test host ${host.name}: ${receipt.summary ?? 'no summary'}`, { summary: receipt.summary ?? null });
+  if (now - started.at > HOST_WAIT_LIMIT_MS) {
+    return { next: 'not-done', reason: `no progress: waited ${HOST_WAIT_LIMIT_MS / 3600_000} hours for the required test host ${host.name} to check the merge result; last: ${outcome.waiting}` };
+  }
+  const next = nextRequest(requestsOf(store, campaignId, host.name, commit), receipt, now, HOST_RECHECK_MS);
+  if (next) {
+    controller.fenced(ctx, () => store.journal(campaignId, REQUESTED, { task: task.task_id, service: host.name, sha: commit,
+      project: host.projects[repository.toLowerCase()].projectId, path, purpose: 'refresh', attempt: next.attempt }, now));
+    controller.log(`refresh of ${campaignId}/${task.task_id}: the merge with ${baseSha} is asked of test host ${host.name} (request ${next.attempt})`);
+  }
+  return { next: 'wait', reason: `the merge result (${baseSha.slice(0, 12)}) waits for test host ${host.name}` };
 }

@@ -32,6 +32,7 @@ import { specsOf } from './plan.mjs';
 import { resolveCheckout } from './project-connect.mjs';
 import { passedTree, refreshSettings, refreshStep } from './merge-refresh.mjs';
 import { batchStep, groupTree } from './merge-batch.mjs';
+import { mergeReceiptProblem } from './host-receipt.mjs';
 import { ConflictError, FencedError } from './store.mjs';
 import { awaitingAcceptance, mergeRefusal, pendingChanges } from './result-review.mjs';
 import { authorityChange } from './release/authority-path.mjs';
@@ -244,8 +245,10 @@ export async function mergePass(controller) {
   }
   for (const items of byRepository.values()) {
     const decl = items[0].decl;
-    // The refresh and group merge of this repository: its own merges.refreshByRepository entry, else merges.refresh.
-    const scoped = repositorySettings(settings, decl.target.repository);
+    // The refresh and group merge of this repository: its own merges.refreshByRepository entry, else merges.refresh. A
+    // repository with a required test host (AW-026) merges one at a time: a group's combined result has no receipt.
+    const own = repositorySettings(settings, decl.target.repository);
+    const scoped = own.batch && controller.requiredHost?.(decl) ? { ...own, batch: false } : own;
     if (resolveCheckout(controller.store, controller.config, decl.target.repository)?.conflict) { controller.log(`merge pass for ${decl.target.repository} skipped: CONFIG_CONFLICT`); continue; }
     let repoPath;
     try { repoPath = controller.repo(decl).path; } catch (error) { controller.log(`merge pass for ${decl.target.repository} skipped: ${error.message}`); continue; }
@@ -673,21 +676,50 @@ async function mergeOne(controller, item, settings, repoPath, baseSha) {
   // The verified head must contain the current base, or the merge result is a tree no verifier ran: integration repair,
   // unless the refresh (merges.refresh) ran the gate on that exact merge result itself. While its gate runs, the
   // repository waits, so the next pull request is judged against the base this one leaves.
-  let gated = null;
+  let gated = null, gatedCommit = null;
   if (!gitA.isAncestor({ git, path: repoPath, ancestor: baseSha, descendant: sha })) {
     const ctx = lease(controller, item.campaignId);
     if (!ctx) return priority ? priorityBusy(controller, item) : false;
     const step = settings.refresh ? await refreshStep(controller, ctx, item, repoPath, baseSha, settings.refresh) : { next: 'repair' };
     if (step.next === 'wait') { wait(controller, item, step.reason); return true; }
+    if (step.next === 'not-done') return controller.fenced(ctx, () => notDone(controller, ctx, item, step.reason));
     if (step.next === 'repair') return controller.fenced(ctx, () => repair(controller, ctx, item, repoPath, baseSha, step.detail));
     // The merge carries the gated merge result, which the shape check expects (checkMergeShape).
-    if (SHA.test(step.tree ?? '')) gated = step.tree;
+    if (SHA.test(step.tree ?? '')) { gated = step.tree; gatedCommit = step.commit ?? null; }
   }
+  // AW-026: never a tree the repository's required test host has not passed.
+  const unproved = hostUnproved(controller, item, repoPath, gated, gatedCommit);
+  if (unproved) return wait(controller, item, unproved);
   const blocker = mergeBlocker(controller, item, pr);
   if (blocker) return wait(controller, item, blocker);
   const owed = refusalWait(controller, item);
   if (owed) return wait(controller, item, owed.reason);
   return mergeNow(controller, item, baseSha, repoPath, gated, priority);
+}
+
+/**
+ * AW-026: why a merge must wait in a repository with a required test host, or null (always null without one). The tree
+ * to be merged is the verified head's own, proved by the receipt its verification waited for, or a refreshed merge
+ * result `gated`, proved by the receipt of its merge commit `gatedCommit` (merge-refresh.mjs hostStep). A group step has
+ * no receipt of its own (merge batch is off there), so it never merges. The reason names the test host (`test-host` wait).
+ */
+function hostUnproved(controller, { campaignId, decl, task }, repoPath, gated, gatedCommit, group = false) {
+  if (!controller.requiredHost?.(decl)) return null;
+  const target = group ? { sha: null, tree: gated } : gated ? { sha: gatedCommit, tree: gated }
+    : { sha: task.verified_sha, tree: commitTree(controller.cmd.git, repoPath, task.verified_sha) };
+  return mergeReceiptProblem(controller.store, controller.config, controller.dataDir, { campaignId, repository: decl.target.repository, ...target });
+}
+
+/**
+ * AW-026: a refresh whose required test host gave no counted answer within its bound ends the step as not done, with a
+ * follow-up item (controller settleStopped, AW-017); nothing of it is merged. Inside fenced(). Returns true when ended.
+ */
+function notDone(controller, ctx, { campaignId, task }, reason) {
+  const fresh = controller.store.task(campaignId, task.task_id);
+  if (fresh.version !== task.version || fresh.state !== 'done' || fresh.verified_sha !== task.verified_sha || !controller.takesRepair(campaignId)) return false;
+  controller.settleStopped(ctx, fresh, reason, controller.now());
+  controller.log(`merge of ${campaignId}/${task.task_id} ended as not done: ${reason}`);
+  return true;
 }
 
 function authorityBlocked(controller, item, repoPath, baseSha) {
@@ -907,7 +939,7 @@ export async function mergeLocal(controller, item, settings, repoPath, step = nu
   // The verified head must contain the trusted tip, or the merge result is a tree no verifier ran: integration repair,
   // unless the refresh (merges.refresh, merge-refresh.mjs) ran the gate on that exact merge result itself. Then the merge
   // commit carries that gated tree. While its gate runs, the repository waits.
-  let gated = null;
+  let gated = null, gatedCommit = null;
   if (step) {
     if (tip.tip !== step.base || !SHA.test(step.tree ?? '')) return wait(controller, item, 'main is not at the checked step of its group');
     gated = step.tree;
@@ -916,9 +948,14 @@ export async function mergeLocal(controller, item, settings, repoPath, step = nu
     if (!ctx) return priority ? priorityBusy(controller, item) : false;
     const step = settings.refresh ? await refreshStep(controller, ctx, item, repoPath, tip.tip, settings.refresh) : { next: 'repair' };
     if (step.next === 'wait') { wait(controller, item, step.reason); return true; }
+    if (step.next === 'not-done') return controller.fenced(ctx, () => notDone(controller, ctx, item, step.reason));
     if (step.next !== 'merge' || !SHA.test(step.tree ?? '')) return controller.fenced(ctx, () => repair(controller, ctx, item, repoPath, tip.tip, step.detail ?? null));
     gated = step.tree;
+    gatedCommit = step.commit ?? null;
   }
+  // AW-026: never a tree the repository's required test host has not passed.
+  const unproved = hostUnproved(controller, item, repoPath, gated, gatedCommit, Boolean(step));
+  if (unproved) return wait(controller, item, unproved);
   if (tip.unrecordedCount) return wait(controller, item, `main has ${tip.unrecordedCount} commits AIWorks did not put there`);
   checkout = mainCheckout(git, repoPath);
   if (checkout?.unreadable) return wait(controller, item, 'the checkout that has main checked out cannot be read');
