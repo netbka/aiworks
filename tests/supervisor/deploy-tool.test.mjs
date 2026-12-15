@@ -191,6 +191,17 @@ test('the target decides, not the archive: an archive from the author source dep
   assert.equal(elma().length, 1);
 });
 
+test('a concurrent scratch write cannot add files to the server snapshot used for transfer verification', async (t) => {
+  const { tools: make } = setup(t);
+  const tools = make();
+  const pending = tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  tools.write_file({ path: 'source/objects/extra.json', content: 'worker edit' });
+  await assert.rejects(pending, (error) => error.refusal === true);
+  assert.equal(tools.read_file({ path: 'source/objects/extra.json' }).text, 'worker edit');
+  const result = await tools.verify_transfer({ server: 'test', source: 'dev2', code: 'sample_solution', paths: ['objects/extra.json'] });
+  assert.deepEqual(result.unknownPaths, ['objects/extra.json']);
+});
+
 test('a transfer is proved only by a fresh export of TEST that matches the source after the last deploy, never on PROD', async (t) => {
   const { dir, runDir, tools: make } = setup(t);
   const state = join(dir, 'servers.json');
@@ -229,6 +240,10 @@ test('a transfer is proved only by a fresh export of TEST that matches the sourc
   for (const more of [deploy, { ...deploy, code: 'second_solution' }, { ...deploy, code: 'second_solution', refused: true }, { ...deploy, code: null, refused: true },
     { ...last, interrupted: true }, { ...last, server: 'prod' }]) assert.equal(readbackProof([...events, more]), null);
   assert.equal(readbackProof([last]), null, 'a comparison without an import proves no transfer');
+  for (const attempt of [{ ...deploy, exitCode: 1 }, { ...deploy, exitCode: null }, { ...deploy, refused: true }]) {
+    assert.equal(readbackProof([...events, attempt, last]), null, 'a match cannot reuse a previous import success');
+    assert.deepEqual(readbackProof([attempt, deploy, last]), readbackProof(events), 'a later successful import can be checked');
+  }
 });
 
 test('a comparison is no match when the first deploy was not measured, an object is gone or a new manifest is missing', async (t) => {

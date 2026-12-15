@@ -231,7 +231,7 @@ export function createDeployTools(config, env = process.env) {
     data.solution.token = `[solution-token:${id}]`;
     writeFileSync(manifest, JSON.stringify(data, null, 1));
   };
-  // After every packer run that wrote into the scratch folder, whatever its exit code: the token first, then no links.
+  // Before sharing packer output with the worker, whatever the exit code: the token first, then no links.
   const secure = (dir) => {
     try { hideToken(dir); walk(dir); }
     catch (error) { rmSync(dir, { recursive: true, force: true }); throw error; }
@@ -262,6 +262,20 @@ export function createDeployTools(config, env = process.env) {
     if (existsSync(dir) && readdirSync(dir).length) throw refusal(`${rel} already exists and is not empty.`);
     mkdirSync(dir, { recursive: true });
     return dir;
+  };
+  // MCP calls can overlap. Keep raw packages and the bytes used for server snapshots outside worker-writable
+  // scratch. Recheck the destination after the awaits so a concurrent edit is never silently overwritten.
+  const packageOutput = async (dir, produce, record) => {
+    newDir(dir);
+    const out = join(state, `unpack-${randomBytes(6).toString('hex')}`);
+    mkdirSync(out);
+    try {
+      const run = await produce(out);
+      secure(out);
+      if (run.code === 0 && record) await record(out);
+      cpSync(out, newDir(dir), { recursive: true });
+      return run;
+    } finally { rmSync(out, { recursive: true, force: true }); }
   };
   // Archives live outside the scratch folder (they hold the real solution token), by name; only archives this run's
   // pack made, unchanged since, are unpacked or deployed.
@@ -324,16 +338,12 @@ export function createDeployTools(config, env = process.env) {
     if (!['dev2', 'test', 'prod'].includes(tier)) throw refusal('server is dev2, test or prod.');
     if (!CODE.test(code ?? '')) throw refusal('code is a Solution code: letters, digits and _.');
     const source = server(tier);
-    const out = newDir(dir);
     const id = started({ tool: 'export_solution', server: tier, origin: source.origin, code });
     let run = null;
     try {
       // Read-only: the packer's export only. Its host and token reach this child alone, by its own variables.
-      run = await packer(['export', 'solution', `--code=${code}`, `--out=${out}`, '--allow-deps', '--dts=false'],
-        { [packerSettings.hostEnv]: source.origin, [packerSettings.tokenEnv]: source.token });
-      secure(out);
-      // What the server holds now, for the deploy's author check below (Wiki package 34, 04.12.2026).
-      if (run.code === 0) await recordExport(tier, code, out);
+      run = await packageOutput(dir, (out) => packer(['export', 'solution', `--code=${code}`, `--out=${out}`, '--allow-deps', '--dts=false'],
+        { [packerSettings.hostEnv]: source.origin, [packerSettings.tokenEnv]: source.token }), (out) => recordExport(tier, code, out));
     } finally {
       event({ id, phase: 'end', tool: 'export_solution', server: tier, origin: source.origin, code, exitCode: run?.code ?? null });
     }
@@ -341,12 +351,10 @@ export function createDeployTools(config, env = process.env) {
   }
 
   async function unpack({ archive, dir }) {
-    const out = newDir(dir);
     const work = join(state, `unpack-${randomBytes(6).toString('hex')}.e365`);
     try {
       packedCopy(archive, work);
-      const run = await packer(['unpack', `--src=${work}`, `--out=${out}`]);
-      secure(out);
+      const run = await packageOutput(dir, (out) => packer(['unpack', `--src=${work}`, `--out=${out}`]));
       return { archive, dir, exitCode: run.code, output: tail(run.output) };
     } finally { rmSync(work, { force: true }); }
   }
@@ -658,18 +666,24 @@ export function readDeployEvents(runDir) {
 }
 
 /**
- * Whether a run's calls prove its transfer without a second worker (web.review "readback"): every Solution it deployed, was
- * refused to deploy or checked was imported with exit code 0, and the last call on it is a verify_transfer that matched;
+ * Whether a run's calls prove its transfer without a second worker (web.review "readback"): for every Solution the
+ * latest deploy succeeded and the last call on it is a verify_transfer that matched;
  * every write went to TEST, none was cut short, and no refused deploy left its Solution unnamed. Returns the proofs
  * `[{ code, files, at }]`, or null. Calls in the order they were recorded.
  */
 export function readbackProof(events) {
   const calls = (events ?? []).filter((item) => item.tool !== 'export_solution');
   if (!calls.length || calls.some((item) => item.server !== 'test' || item.interrupted || !item.code)) return null;
-  const last = new Map();
-  for (const item of calls) { last.delete(item.code); last.set(item.code, item); }
+  const last = new Map(), imported = new Set();
+  for (const item of calls) {
+    if (item.tool === 'deploy') {
+      if (!item.refused && item.exitCode === 0) imported.add(item.code);
+      else imported.delete(item.code);
+    }
+    last.delete(item.code);
+    last.set(item.code, item);
+  }
   const proofs = [...last.values()];
-  const imported = new Set(calls.filter((item) => item.tool === 'deploy' && !item.refused && item.exitCode === 0).map((item) => item.code));
   return proofs.every((item) => item.tool === 'verify_transfer' && item.readback === 'match' && item.files > 0 && imported.has(item.code))
     ? proofs.map((item) => ({ code: item.code, files: item.files, at: item.at })) : null;
 }
