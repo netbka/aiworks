@@ -26,7 +26,7 @@ import { fileURLToPath } from 'node:url';
 import * as gitA from './adapters/git.mjs';
 import { GATE_FILES, gateFailure, readGateRun } from './gate.mjs';
 import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS } from './host-wait.mjs';
-import { REQUESTED, expectedReceipt, latestReceipt, nextRequest, receiptOutcome, requestsOf } from './host-receipt.mjs';
+import { REQUESTED, hostDecision, requestRecord } from './host-receipt.mjs';
 import { CACHE_ENV, recordGateResults } from './test-cache.mjs';
 
 const GATE = fileURLToPath(new URL('./gate.mjs', import.meta.url));
@@ -236,22 +236,21 @@ export async function refreshStep(controller, ctx, item, repoPath, baseSha, sett
 function hostStep(controller, ctx, item, host, started, { fail, journal, baseSha }) {
   const { store } = controller, { campaignId, decl, task } = item, now = controller.now();
   const { commit, tree, path } = started.detail, repository = decl.target.repository;
-  const receipt = latestReceipt(store, campaignId, host.name, commit);
-  const outcome = receiptOutcome(receipt, expectedReceipt(host, repository, { sha: commit, tree }));
-  if (outcome.passed) {
-    journal('merge-refresh-passed', { tree, commit, host: host.name, summary: receipt.summary ?? null });
+  const decision = hostDecision(store, { campaignId, host, repository, sha: commit, tree, series: (detail) => detail.purpose === 'refresh',
+    since: started.at, now, recheckMs: HOST_RECHECK_MS, limitMs: HOST_WAIT_LIMIT_MS });
+  if (decision.passed) {
+    journal('merge-refresh-passed', { tree, commit, host: host.name, summary: decision.receipt.summary ?? null });
     controller.log(`refresh of ${campaignId}/${task.task_id}: the merge with ${baseSha} passed on test host ${host.name}`);
     return { tree, commit, next: 'merge' };
   }
-  if (outcome.failed) return fail(`the gate on the merge result failed on test host ${host.name}: ${receipt.summary ?? 'no summary'}`, { summary: receipt.summary ?? null });
-  if (now - started.at > HOST_WAIT_LIMIT_MS) {
-    return { next: 'not-done', reason: `no progress: waited ${HOST_WAIT_LIMIT_MS / 3600_000} hours for the required test host ${host.name} to check the merge result; last: ${outcome.waiting}` };
+  if (decision.failed) {
+    return fail(`the gate on the merge result failed on test host ${host.name}: ${decision.receipt.summary ?? 'no summary'}`, { summary: decision.receipt.summary ?? null });
   }
-  const next = nextRequest(requestsOf(store, campaignId, host.name, commit), receipt, now, HOST_RECHECK_MS);
-  if (next) {
-    controller.fenced(ctx, () => store.journal(campaignId, REQUESTED, { task: task.task_id, service: host.name, sha: commit,
-      project: host.projects[repository.toLowerCase()].projectId, path, purpose: 'refresh', attempt: next.attempt }, now));
-    controller.log(`refresh of ${campaignId}/${task.task_id}: the merge with ${baseSha} is asked of test host ${host.name} (request ${next.attempt})`);
+  if (decision.notDone) return { next: 'not-done', reason: decision.notDone };
+  if (decision.request) {
+    controller.fenced(ctx, () => store.journal(campaignId, REQUESTED, requestRecord(host, repository,
+      { task: task.task_id, sha: commit, path, purpose: 'refresh', attempt: decision.request }), now));
+    controller.log(`refresh of ${campaignId}/${task.task_id}: the merge with ${baseSha} is asked of test host ${host.name} (request ${decision.request})`);
   }
-  return { next: 'wait', reason: `the merge result (${baseSha.slice(0, 12)}) waits for test host ${host.name}` };
+  return { next: 'wait', reason: `the merge result (${baseSha.slice(0, 12)}) waits for test host ${host.name}: ${decision.waiting}` };
 }

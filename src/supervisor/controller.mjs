@@ -61,7 +61,7 @@ import { rewriteNote, rewriteProof, withoutRewrite } from './report-rewrite.mjs'
 import { assertBrokerRoot, codeBrokerPolicy, codeBrokerPrompt, codeSnapshot, settleCodeProposal, verifyBrokerCheck } from './code-broker.mjs';
 import { deterministicNoProgress, inputKey, reviewLines, reviewStoppedStep, sameFailedInput } from './failure-review.mjs';
 import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS, PROBE_LIMIT_MS, answerWords, hostAnswerOf, hostWaitEnds, hostWaitOf, releasedWords, probeHost, requiredHosts, resultText, unreachableClaims } from './host-wait.mjs';
-import { REQUESTED, expectedReceipt, latestReceipt, nextRequest, receiptGate, receiptOutcome, requestsOf, requiredService } from './host-receipt.mjs';
+import { REQUESTED, hostDecision, receiptGate, requestRecord, requiredService } from './host-receipt.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const POLICY = JSON.parse(readFileSync(resolve(here, '../../registry/worker-context-policy.json'), 'utf8'));
@@ -1574,42 +1574,43 @@ export class Controller {
   /**
    * AW-026, at the end of a verification of a commit task in a repository with a required test host: the verdict to
    * apply, or null while the accepted result waits for that host. The verifier's own gate is never read. A rejection goes
-   * on with no gate. An acceptance needs the host's receipt of exactly the target commit and its tree (receiptOutcome): a
-   * pass becomes the verification's gate (receiptGate), a counted test failure refuses the acceptance with the host's
-   * summary, and anything else waits with no worker run. The host is asked through a REQUESTED journal record, which the
-   * check-service caller offers it, and again HOST_RECHECK_MS after an answer that did not count. A wait lasts at most
-   * HOST_WAIT_LIMIT_MS from the first request; then the step stops for system recovery, which AW-017 ends as not done
-   * with a follow-up item (transition, settleStopped). A paused campaign's step is never ended; a cancelled one's is not
-   * held.
+   * on with no gate. An acceptance needs the host's receipt of exactly the target commit and its tree (hostDecision): a
+   * pass becomes the verification's gate (receiptGate); a counted test failure turns it into a rejection of the head
+   * with one blocking finding, so the implementer repairs it and no other verifier runs on that head; anything else waits
+   * with no worker run. The host is asked through REQUESTED journal records of this operation, which the check-service
+   * caller offers it, again after each answer that did not count, with a growing pause. This operation's wait lasts at
+   * most HOST_WAIT_LIMIT_MS from its first request; then the step stops for system recovery, which AW-017 ends as not
+   * done with a follow-up item (transition, settleStopped). A paused campaign's step is never ended; a cancelled one's
+   * is not held. An unusable host (fail closed) is waited for the same way and never counts.
    */
   testHostVerdict(ctx, op, verdict, host) {
     const now = this.now(), campaign = this.store.campaign(ctx.id), sha = op.target_sha, repository = campaign.declaration.target.repository;
-    const settle = (gate, change = {}) => {
+    const settle = (gate, change = {}, value = {}) => {
       this.receiptWaits.delete(op.id);
-      return { ...verdict, ...change, value: { ...verdict.value, gate, baseFailures: null, codeBaseSha: op.verification_base_sha ?? null } };
+      return { ...verdict, ...change, value: { ...verdict.value, ...value, gate, baseFailures: null, codeBaseSha: op.verification_base_sha ?? null } };
     };
     if (verdict.value.verdict !== 'accepted') return settle(null);
     const tree = gitA.exec(this.cmd.git, ['rev-parse', '--verify', '--quiet', `${sha}^{tree}`], { cwd: op.workspace });
-    const receipt = latestReceipt(this.store, ctx.id, host.name, sha);
-    const outcome = receiptOutcome(receipt, expectedReceipt(host, repository, { sha, tree: tree.ok ? tree.stdout : null }));
-    if (outcome.passed) return settle(receiptGate(receipt));
-    if (outcome.failed) {
-      return settle(receiptGate(receipt), { class: 'invalid-result', detail: `accepted, but the full gate on test host ${host.name} failed: ${receipt.summary ?? 'no summary'}` });
+    const decision = hostDecision(this.store, { campaignId: ctx.id, host, repository, sha, tree: tree.ok ? tree.stdout : null,
+      series: (detail) => detail.operation === op.id, now, paused: campaign.control === 'paused', recheckMs: HOST_RECHECK_MS, limitMs: HOST_WAIT_LIMIT_MS });
+    if (decision.passed) return settle(receiptGate(decision.receipt));
+    if (decision.failed) {
+      const summary = cutText(decision.receipt.summary ?? 'no summary', 300);
+      this.log(`${ctx.id}/${op.task_id}: the full gate on test host ${host.name} failed at ${sha}; the head goes back to repair`);
+      return settle(receiptGate(decision.receipt), {}, { verdict: 'rejected', findings: [...(verdict.value.findings ?? []), { id: 'test-host-gate', severity: 'blocking',
+        description: `The full gate on the required test host ${host.name} failed at ${sha}: ${summary}. Fix what fails there; the supervisor runs that gate again on the next head.` }] });
     }
     if (campaign.control === 'cancel-requested') {
-      return settle(null, { class: 'invalid-result', detail: `accepted, but test host ${host.name} has no counted result of it: ${outcome.waiting}` });
+      return settle(null, { class: 'invalid-result', detail: `accepted, but test host ${host.name} has no counted result of it: ${decision.waiting ?? decision.notDone}` });
     }
-    const requests = requestsOf(this.store, ctx.id, host.name, sha);
-    if (requests.length && now >= requests[0].at + HOST_WAIT_LIMIT_MS && campaign.control !== 'paused') {
-      const reason = `no progress: waited ${HOST_WAIT_LIMIT_MS / 3600_000} hours for the required test host ${host.name} to check the accepted head; last: ${outcome.waiting}`;
-      this.log(`${ctx.id}/${op.task_id}: ${reason}`);
-      return settle(null, { class: 'invalid-result', detail: reason, testHostEnded: reason });
+    if (decision.notDone) {
+      this.log(`${ctx.id}/${op.task_id}: ${decision.notDone}`);
+      return settle(null, { class: 'invalid-result', detail: decision.notDone, testHostEnded: decision.notDone });
     }
-    const next = nextRequest(requests, receipt, now, HOST_RECHECK_MS);
-    if (next) {
-      this.fenced(ctx, () => this.store.journal(ctx.id, REQUESTED, { task: op.task_id, service: host.name, sha,
-        project: host.projects[repository.toLowerCase()].projectId, path: op.workspace, purpose: 'verify', attempt: next.attempt }, now));
-      this.log(`${ctx.id}/${op.task_id}: the accepted ${sha} waits for test host ${host.name} (request ${next.attempt}${receipt ? `; last: ${outcome.waiting}` : ''})`);
+    if (decision.request) {
+      this.fenced(ctx, () => this.store.journal(ctx.id, REQUESTED, requestRecord(host, repository,
+        { task: op.task_id, sha, path: op.workspace, purpose: 'verify', attempt: decision.request, operation: op.id }), now));
+      this.log(`${ctx.id}/${op.task_id}: the accepted ${sha} waits for test host ${host.name} (request ${decision.request}; ${decision.waiting})`);
     }
     this.receiptWaits.set(op.id, now + this.config.pollMs);
     return null;

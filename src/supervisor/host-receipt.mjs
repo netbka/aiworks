@@ -8,10 +8,13 @@
 // records its answer as `check-service-result` with the receipt fields: profile, command (the argv of the step that
 // counted), commitSha, tree, and origin (the digest of the service's address and pinned CA certificate). Device identity
 // is the configured service name plus that CA. receiptProblem judges a receipt against exactly what is to be proved.
+// hostDecision says what a step waiting on the host does now; every wait is bounded (AW-017).
+// Fail closed: a repository an entry marks as required stays required when that entry is switched off, malformed or
+// shared with another entry; its host is then unusable, nothing counts, and its steps end as not done after the bound.
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { checkServiceSettings, FULL_GATE_WORDS } from './check-services.mjs';
+import { FULL_GATE_WORDS, requiredRepositories } from './check-services.mjs';
 
 /** The controller's request for a receipt of one commit from the required test host. */
 export const REQUESTED = 'check-service-requested';
@@ -20,15 +23,17 @@ const RESULT = 'check-service-result';
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
 /**
- * The one service config.json requires for `repository` (`<owner>/<repository>`), with a relative caFile read from
- * `base` (the supervisor data folder), or null. checkServiceSettings leaves out a second required service.
+ * The test host config.json requires for `repository` (`<owner>/<repository>`), or null when none does: the service,
+ * with a relative caFile read from `base` (the supervisor data folder), or, when the entry that requires it cannot be
+ * used (check-services.mjs requiredRepositories), { name, unusable, projects: {} }, whose steps wait and end as not done.
  */
 export function requiredService(config, repository, base = process.cwd()) {
   const repo = String(repository ?? '').toLowerCase();
   if (!repo) return null;
-  const service = checkServiceSettings(config).services.find((entry) => entry.projects[repo]?.required === true);
-  if (!service) return null;
-  return isAbsolute(service.caFile) ? service : { ...service, caFile: resolve(base, service.caFile) };
+  const mark = requiredRepositories(config).get(repo);
+  if (!mark) return null;
+  if (!mark.service) return { name: mark.name, unusable: mark.problem, projects: {} };
+  return isAbsolute(mark.service.caFile) ? mark.service : { ...mark.service, caFile: resolve(base, mark.service.caFile) };
 }
 
 /** The digest of a service's address and pinned CA certificate, or null when that certificate cannot be read. */
@@ -98,22 +103,55 @@ export function requestsOf(store, campaignId, service, sha) {
     AND json_extract(detail, '$.sha') = ? ORDER BY seq`, campaignId, REQUESTED, service, sha);
 }
 
-/** The first request for a task's head, for status: { at, detail } or null. */
-export function firstRequest(store, campaignId, taskId, sha) {
-  return store.get(`SELECT at, detail FROM journal WHERE campaign_id = ? AND kind = ? AND json_extract(detail, '$.task') = ?
-    AND json_extract(detail, '$.sha') = ? ORDER BY seq LIMIT 1`, campaignId, REQUESTED, taskId, sha) ?? null;
+/** The first request of one verify operation, for status: { at, detail } or null. */
+export function firstRequest(store, campaignId, operation) {
+  return store.get(`SELECT at, detail FROM journal WHERE campaign_id = ? AND kind = ? AND json_extract(detail, '$.operation') = ?
+    ORDER BY seq LIMIT 1`, campaignId, REQUESTED, operation) ?? null;
 }
 
+/** The longest pause between two attempts that got an answer which did not count. */
+export const HOST_BACKOFF_MAX_MS = 60 * 60_000;
+/** The pause after an answer to `attempt` that did not count: `recheckMs`, doubling per attempt, at most HOST_BACKOFF_MAX_MS. */
+export const backoffMs = (attempt, recheckMs) => Math.min(recheckMs * 2 ** Math.min(Math.max(attempt - 1, 0), 20), HOST_BACKOFF_MAX_MS);
+const attemptOf = (detail) => (Number.isSafeInteger(detail?.attempt) && detail.attempt > 0 ? detail.attempt : 1);
+
 /**
- * The next request to record for `sha`, or null while the last one waits for its answer: the first, and, once an
- * answer to the last one did not count and is `recheckMs` old, the next attempt.
+ * What one step waiting on the required test host `host` does now, for commit `sha` with `tree` (AW-026):
+ * { passed, receipt } on its pass receipt; { failed, receipt } on a counted test failure of exactly that commit and tree;
+ * { notDone } once its own wait is `limitMs` old without either and the campaign is not paused; otherwise
+ * { waiting, request }, `request` being the attempt to record now as a REQUESTED record, or null.
+ * The step's own wait is its series of requests (`series(detail)`: one verify operation, one merge of a head, one
+ * refresh), which starts at `since` or else at its first request. A step that has asked nothing yet asks at once: a new
+ * attempt, or the attempt still in flight when the last one has no answer yet, so no second job runs beside it. Later
+ * attempts follow only an answer that did not count, after backoffMs, so a whole wait asks at most about 30 times.
+ * Attempts are numbered per service and commit (the caller keys each job by its attempt). An unusable host is asked
+ * nothing it could answer (its requests carry `unusable`, which the caller skips) and nothing of it counts. Reads only.
  */
-export function nextRequest(requests, receipt, now, recheckMs) {
+export function hostDecision(store, { campaignId, host, repository, sha, tree, series = () => true, since = null, now, paused = false, recheckMs, limitMs }) {
+  const receipt = host.unusable ? null : latestReceipt(store, campaignId, host.name, sha);
+  const outcome = host.unusable ? { waiting: `the required test host ${host.name} cannot be used: ${host.unusable}` }
+    : receiptOutcome(receipt, expectedReceipt(host, repository, { sha, tree }));
+  if (outcome.passed) return { passed: true, receipt };
+  if (outcome.failed) return { failed: outcome.failed, receipt };
+  const requests = requestsOf(store, campaignId, host.name, sha);
+  const own = requests.filter((row) => series(row.detail ?? {}) && (since === null || row.at >= since));
+  const start = since ?? own[0]?.at ?? null;
+  if (start !== null && now - start >= limitMs && !paused) {
+    return { notDone: `no progress: waited ${limitMs / 3600_000} hours for the required test host ${host.name}; last: ${outcome.waiting}` };
+  }
   const last = requests.at(-1);
-  if (!last) return { attempt: 1 };
-  const attempt = Number.isSafeInteger(last.detail?.attempt) ? last.detail.attempt : 1;
-  const answered = receipt && (Number.isSafeInteger(receipt.attempt) ? receipt.attempt : 1) >= attempt;
-  return answered && now >= receipt.at + recheckMs ? { attempt: attempt + 1 } : null;
+  const asked = last ? attemptOf(last.detail) : 0, told = receipt ? attemptOf(receipt) : 0;
+  const answered = told > 0 && told >= asked;
+  let request = null;
+  if (!own.length) request = !last || answered ? Math.max(asked, told) + 1 : asked;
+  else if (answered && now >= receipt.at + backoffMs(asked, recheckMs)) request = Math.max(asked, told) + 1;
+  return { waiting: outcome.waiting, request };
+}
+
+/** The REQUESTED record of one attempt (hostDecision), as the check-service caller reads it. */
+export function requestRecord(host, repository, { task, sha, path, purpose, attempt, operation = null }) {
+  return { task, service: host.name, sha, project: host.projects?.[String(repository).toLowerCase()]?.projectId ?? null, path: path ?? null,
+    purpose, attempt, ...(operation ? { operation } : {}), ...(host.unusable ? { unusable: host.unusable } : {}) };
 }
 
 /**
@@ -138,6 +176,7 @@ export function receiptGate(receipt) {
 export function mergeReceiptProblem(store, config, base, { campaignId, repository, sha, tree }) {
   const service = requiredService(config, repository, base);
   if (!service) return null;
+  if (service.unusable) return `test host ${service.name} cannot be used: ${service.unusable}`;
   const problem = receiptProblem(latestReceipt(store, campaignId, service.name, sha ?? ''), expectedReceipt(service, repository, { sha, tree }));
   return problem ? `test host ${service.name} has not passed the exact tree to be merged: ${problem}` : null;
 }

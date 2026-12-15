@@ -58,7 +58,9 @@ function withGateRules(prompt, role, deliverable, publicationRewrite = false, te
   const at = prompt.indexOf('\n\nTask packet (sha256 ');
   const tests = deliverable !== 'commit' || publicationRewrite ? []
     : [role === 'verification' ? testHost ? testHostRule(testHost) : FULL_GATE_RULE : IMPLEMENTER_TEST_RULE];
-  const rules = [GATE_RULES[0], ...tests, ...(role === 'verification' && !publicationRewrite ? [VERIFIER_TALLY_RULE] : [])];
+  // With a required test host, that host's full gate decides, not the verifier's own (AW-026).
+  const tally = testHost && deliverable === 'commit' ? VERIFIER_TALLY_RULE.replace('your full gate decides', `the full gate on test host ${testHost} decides`) : VERIFIER_TALLY_RULE;
+  const rules = [GATE_RULES[0], ...tests, ...(role === 'verification' && !publicationRewrite ? [tally] : [])];
   return `${prompt.slice(0, at)}\n${rules.join('\n')}${prompt.slice(at)}`;
 }
 // Reading cost for commit and report tasks (#14): over 96 worker sessions measured on 2026-10-16, verifiers' whole-file

@@ -83,7 +83,8 @@ function requestRows(store, since) {
   const latest = new Map();
   for (const { id } of store.all("SELECT id FROM campaigns WHERE control <> 'cancelled' ORDER BY created_at")) {
     for (const row of store.all('SELECT at, detail FROM journal WHERE campaign_id = ? AND kind = ? AND at >= ? ORDER BY seq', id, REQUESTED, since)) {
-      if (!row.detail || typeof row.detail !== 'object' || !/^[0-9a-f]{40}$/.test(row.detail.sha ?? '')) continue;
+      // A request to a host the controller found unusable (fail closed, host-receipt.mjs) only bounds its wait.
+      if (!row.detail || typeof row.detail !== 'object' || !/^[0-9a-f]{40}$/.test(row.detail.sha ?? '') || row.detail.unusable) continue;
       latest.set(keyOf(row.detail.service, row.detail.sha), { campaignId: id, at: row.at, detail: row.detail });
     }
   }

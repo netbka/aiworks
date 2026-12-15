@@ -416,6 +416,44 @@ export function acceptRemoteResult(result, { jobId, sha, projectId, profile, gat
 }
 
 /**
+ * AW-026, fail closed: every repository a `checkServices` entry marks as required (`projects[...].required` set to
+ * anything but false), whether that entry is usable or not: lowercase repository -> { name, service } when exactly one
+ * entry requires it and checkServiceSettings accepted that entry, else { name, problem }: the entry is switched off or
+ * left out, or more than one entry requires the repository. Such a repository never falls back to the local gate; its
+ * verifications and merges wait for the host and end as not done after the bound (host-receipt.mjs hostDecision). The
+ * problem names entries and repositories only, never an address.
+ */
+export function requiredRepositories(config) {
+  const list = Array.isArray(config?.checkServices) ? config.checkServices : [];
+  const settings = checkServiceSettings(config);
+  const marks = new Map();
+  list.forEach((entry, index) => {
+    const projects = entry?.projects && typeof entry.projects === 'object' && !Array.isArray(entry.projects) ? entry.projects : {};
+    const name = typeof entry?.name === 'string' && IDENTIFIER.test(entry.name) ? entry.name : `checkServices[${index}]`;
+    for (const [repository, project] of Object.entries(projects)) {
+      if (!project || typeof project !== 'object' || project.required === undefined || project.required === false) continue;
+      const repo = repository.toLowerCase();
+      marks.set(repo, [...(marks.get(repo) ?? []), { index, name, entry }]);
+    }
+  });
+  const required = new Map();
+  for (const [repo, entries] of marks) {
+    const [{ index, name, entry }] = entries;
+    if (entries.length > 1) {
+      required.set(repo, { name, problem: `check services ${entries.map((item) => item.name).join(' and ')} both require ${repo}; one required test host per repository` });
+      continue;
+    }
+    const service = entry?.enabled === false ? null
+      : settings.services.find((candidate) => candidate.name === entry?.name && candidate.projects[repo]?.required === true) ?? null;
+    if (service) { required.set(repo, { name, service }); continue; }
+    const left = settings.problems.find((problem) => problem.startsWith(`checkServices[${index}] `));
+    required.set(repo, { name, problem: entry?.enabled === false ? `check service ${name} is switched off (enabled: false)`
+      : `check service ${name} is left out of config.json checkServices: ${left ? left.slice(`checkServices[${index}] `.length) : 'it is not usable'}` });
+  }
+  return required;
+}
+
+/**
  * The argv of the full gate step a result lists (the step acceptRemoteResult counts: for `passed`, one that exited 0),
  * copied, or null. Recorded with the result, so a receipt names the command that counted (host-receipt.mjs).
  */

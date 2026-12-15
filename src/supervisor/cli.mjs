@@ -18,7 +18,7 @@ import { createHostProbe } from './host.mjs';
 import { GATE_PIPE, gateListening, gateSettings, pipeHost, serveGate } from './docker-gate.mjs';
 import { heldSlotCount } from './gate.mjs';
 import { startGateRecovery } from './gate-slot.mjs';
-import { checkServicesEnvironment, SERVICES_ENV } from './check-services.mjs';
+import { checkServicesEnvironment, requiredRepositories, SERVICES_ENV } from './check-services.mjs';
 import { createCheckServiceCaller } from './check-service-caller.mjs';
 import { cpuSettings, createCpuMonitor } from './worker-cpu.mjs';
 import { configuredGovernanceRoot, projectContracts, requireGovernanceRoot } from './governance.mjs';
@@ -31,6 +31,7 @@ import { maintenanceAudit } from './maintenance.mjs';
 import { safeSync, syncSettings } from './maintenance-sync.mjs';
 import { comments as workItemComments, item as workItem, items as workItems } from './work-list.mjs';
 import { importIssues } from './work-list-import.mjs';
+import { HOST_WAIT_LIMIT_MS } from './host-wait.mjs';
 import { approveProgram, programFromFile, programStatus, stopPrograms } from './program.mjs';
 import { destinationState, RELEASE_STOP, REVIEW_ONLY, releaseNarrowings, resolveIncident, setReviewOnly } from './release/state.mjs';
 import { modelPreferences, setRoleModelPreference, clearRoleModelPreferences, configuredAccounts, addDashboardAccount, removeDashboardAccount, exportDashboardAccounts, importDashboardAccounts } from './accounts.mjs';
@@ -495,6 +496,10 @@ async function serve() {
   if (offeredTo.length) log(`verified commits are offered to check service(s) ${offeredTo.join(', ')}`);
   // AW-026: a required test host's receipt, not the local gate, proves its repositories' heads and merges.
   if (requiredOf.length) log(`required test host(s) ${requiredOf.join(', ')} check their repositories' verified heads and refreshed merges`);
+  // AW-026, fail closed: a repository whose required host cannot be used never falls back to the local gate.
+  for (const [repository, mark] of requiredRepositories(config)) {
+    if (mark.problem) log(`WARNING: the required test host of ${repository} cannot be used: ${mark.problem}. Its verifications and merges wait and end as not done after ${HOST_WAIT_LIMIT_MS / 3600_000} hours; the local gate never stands in for it`);
+  }
   const checkTimer = checkCaller.services.length ? setInterval(() => {
     try { checkCaller.tick(); } catch (error) { log(`check service caller: ${error.message}`); }
   }, 30_000) : null;
