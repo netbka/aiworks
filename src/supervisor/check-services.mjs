@@ -20,7 +20,10 @@ import { setTimeout as sleepFor } from 'node:timers/promises';
 import { readToken, validTokenRef } from './token-store.mjs';
 
 export const SERVICES_ENV = 'AIWORKS_CHECK_SERVICES';
+// A run the gate helper waits for inside a verification must fit the verifier's 120-minute bound. The caller waits
+// outside any verification (an offer, or a required test host's request), so a slower host may get up to four hours.
 export const MAX_TIMEOUT_MINUTES = 75;
+export const MAX_CALLER_TIMEOUT_MINUTES = 240;
 export const SERVICE_KINDS = Object.freeze(['remote-gate-http']);
 const TERMINAL = new Set(['passed', 'test_failure', 'environment_failure', 'cancelled', 'interrupted']);
 const KNOWN = new Set([...TERMINAL, 'pending', 'running']);
@@ -158,8 +161,8 @@ function headersFor(auth, value) {
  * The usable services of config.json `checkServices`, in the order listed, and why any entry was left out. An entry
  * with `enabled: false` is left out quietly; `offer: "verified"` lets the authorized caller offer it each commit verified
  * here. `projects[...].required: true` makes it the repository's required test host (host-receipt.mjs): only with
- * `sources` true or "full", and an entry that requires a repository another accepted entry requires already is left out. `queueSeconds` (default 120) is how long a job may wait in the service's queue before the gate runs here instead; `timeoutMinutes` (default 60, at most MAX_TIMEOUT_MINUTES, so the gate here
- * still fits a verifier's 120-minute bound) ends a run that takes longer.
+ * `sources` true or "full", and an entry that requires a repository another accepted entry requires already is left out. `queueSeconds` (default 120) is how long a job may wait in the service's queue before the gate runs here instead; `timeoutMinutes` (default 60, at most MAX_CALLER_TIMEOUT_MINUTES) ends a run that takes longer; the
+ * gate helper inside a verification waits at most MAX_TIMEOUT_MINUTES of it, so it still fits a verifier's 120-minute bound.
  */
 export function checkServiceSettings(config) {
   const list = Array.isArray(config?.checkServices) ? config.checkServices : [];
@@ -183,7 +186,7 @@ export function checkServiceSettings(config) {
       ...(entry.offer === OFFER_VERIFIED ? { offer: OFFER_VERIFIED } : {}),
       ...(entry.auth === undefined ? {} : { auth: { scheme: entry.auth.scheme, ...(entry.auth.scheme === 'header' ? { header: entry.auth.header } : {}),
         tokenRef: entry.auth.tokenRef, ...(entry.auth.credentialStore ? { credentialStore: entry.auth.credentialStore } : {}) } }),
-      queueSeconds: bounded(entry.queueSeconds, 10, 3600, 120), timeoutMinutes: bounded(entry.timeoutMinutes, 5, MAX_TIMEOUT_MINUTES, 60) });
+      queueSeconds: bounded(entry.queueSeconds, 10, 3600, 120), timeoutMinutes: bounded(entry.timeoutMinutes, 5, MAX_CALLER_TIMEOUT_MINUTES, 60) });
   });
   return { services, problems };
 }
