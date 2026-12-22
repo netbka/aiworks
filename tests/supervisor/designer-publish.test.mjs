@@ -22,6 +22,7 @@ function exportFolder(t, { widgets = {}, templates = {} }) {
     const { clientScripts, serverScripts, ...rest } = value.descriptor;
     // The JSON copy of the scripts lags on purpose: the .ts files are the source.
     put(`widgets/entities/${namespace}/${code}`, JSON.stringify({ namespace, code, __name: code, version: 1, hidden: false, runtime: { version: 1, clientScripts: 'compiled' },
+      dataNamespace: value.dataNamespace, dataCode: value.dataCode,
       descriptor: { ...rest, clientScripts: 'stale copy', serverScripts: 'stale copy' } }, null, 2));
     put(`widgets/entities/${namespace}/${code}.client.ts`, clientScripts);
     put(`widgets/entities/${namespace}/${code}.server.ts`, serverScripts);
@@ -36,6 +37,31 @@ function exportFolder(t, { widgets = {}, templates = {} }) {
 }
 
 const signedIn = async (elma) => designerSession({ origin: 'https://test.example.invalid', email: elma.email, password: elma.password, fetchImpl: elma.fetch });
+
+test('a bound form is compiled and published with the same exported fields, never a guessed context', async (t) => {
+  const app = [{ code: 'amount' }], context = [{ code: 'decision' }];
+  const bound = (dataNamespace, dataCode) => ({ dataNamespace, dataCode, descriptor: descriptor('new') });
+  const dir = exportFolder(t, { widgets: {
+    [`${NS}/create`]: bound('sample', 'items'),
+    [`${NS}/task`]: bound(NS, '_process_review'),
+    [`${NS}/moved`]: bound('old', '_process_review'),
+    [`${NS}/other`]: bound('old', '_process_review'),
+    [`${NS}/missing`]: bound('sample', 'absent'),
+    [`${NS}/unsafe`]: bound('../outside', 'items')
+  }, templates: { [`${NS}/review`]: { context, forms: [{ code: 'task' }, { code: 'moved' }] } } });
+  const folder = join(dir, 'appViews', 'entities', 'sample');
+  mkdirSync(folder, { recursive: true });
+  writeFileSync(join(folder, 'items.json'), JSON.stringify({ namespace: 'sample', code: 'items', fields: app }));
+  const source = (code) => sourceWidget(dir, { namespace: NS, code });
+  for (const code of ['missing', 'other', 'unsafe']) assert.throws(() => source(code), /field definition/);
+  for (const [code, fields] of [['create', app], ['task', context], ['moved', context]]) {
+    const elma = fakeElma();
+    const result = await publishWidget(await signedIn(elma), source(code), { comment: 'bound' });
+    assert.equal(result.readback, 'match');
+    const calls = elma.requests.filter((r) => r.path === '/api/widgets/compile' || r.method === 'PUT');
+    assert.deepEqual(calls.map((r) => r.body.dataFields), [fields, fields]);
+  }
+});
 
 test('names, source files and sign-in: the .ts files are the scripts, the password goes only to the sign-in', async (t) => {
   assert.deepEqual(objectName(`${NS}/form_e00a8f8e-afe1-4f4a-a877-c26b4c1c6784`), { namespace: NS, code: 'form_e00a8f8e-afe1-4f4a-a877-c26b4c1c6784' });

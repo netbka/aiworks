@@ -51,7 +51,34 @@ export function sourceWidget(dir, name) {
   const descriptor = { ...entity.descriptor };
   if (isFile(clientPath)) descriptor.clientScripts = readFileSync(clientPath, 'utf8');
   if (isFile(serverPath)) descriptor.serverScripts = readFileSync(serverPath, 'utf8');
-  return { ...name, entity, descriptor };
+  return { ...name, entity, descriptor, dataFields: boundFields(dir, entity) };
+}
+
+// The Designer types a bound form against the app's fields or the task's process context.
+// Resolve these from the same frozen export as the scripts, before any target call.
+function boundFields(dir, entity) {
+  const { dataNamespace, dataCode } = entity;
+  if (!dataCode && !dataNamespace) return [];
+  const invalid = () => refusal(`${entity.namespace}/${entity.code}: the export lacks a valid field definition for the bound form.`);
+  if (typeof dataNamespace !== 'string' || !NAMESPACE.test(dataNamespace) ||
+      typeof dataCode !== 'string' || !OBJECT_CODE.test(dataCode)) throw invalid();
+  const task = dataCode.startsWith('_process_');
+  const code = task ? dataCode.slice('_process_'.length) : dataCode;
+  if (!OBJECT_CODE.test(code)) throw invalid();
+  let namespace = dataNamespace;
+  const file = () => task ? join(dir, templatePath({ namespace, code })) :
+    join(dir, 'appViews', 'entities', namespace, `${code}.json`);
+  // A moved task may still name its old namespace. Only follow its own namespace
+  // when the process there explicitly includes this form.
+  if (task && !isFile(file()) && NAMESPACE.test(entity.namespace)) namespace = entity.namespace;
+  let owner;
+  try { owner = readJson(file()); } catch { throw invalid(); }
+  if (owner?.namespace !== namespace || owner.code !== code) throw invalid();
+  if (namespace !== dataNamespace && (!Array.isArray(owner.forms) ||
+      !owner.forms.some((form) => form?.code === entity.code && !form.widget?.deleted))) throw invalid();
+  const fields = task ? (Array.isArray(owner.context) ? owner.context : owner.context?.fields) : owner.fields;
+  if (!Array.isArray(fields)) throw invalid();
+  return fields;
 }
 
 /** A process template of an exported Solution, its scripts from the `.ts` file beside it when there is one; or null. */
@@ -171,13 +198,14 @@ export async function publishWidget(session, source, { comment, note = {} }) {
   note.before = created ? null : current.version;
   if (!created && current.draft === true) return failed(name, 'widget', `the target holds an unpublished draft of it (version ${current.version}): someone edits it, or an earlier call created it and stopped; nothing was written`);
   if (!created && digest(current.descriptor) === want) return { object: `${name.namespace}/${name.code}`, kind: 'widget', status: 'same', version: current.version };
-  const compiled = await session.call('POST', '/api/widgets/compile', { namespace: name.namespace, id: current.__id, descriptor: source.descriptor, dataFields: [], withWarnings: true });
+  const { dataFields } = source;
+  const compiled = await session.call('POST', '/api/widgets/compile', { namespace: name.namespace, id: current.__id, descriptor: source.descriptor, dataFields, withWarnings: true });
   if (compiled.status !== 200 || !compiled.json || typeof compiled.json !== 'object') return failed(name, 'widget', `compiling it on the target failed (${brief(compiled)}); nothing was written.${leftDraft}`, { created });
   const errors = compileErrors(compiled.json, source.descriptor);
   if (errors.length) return failed(name, 'widget', `it does not compile on the target; nothing was written.${leftDraft}`, { created, errors: errors.slice(0, 20) });
   note.writing = true;
   const held = await underLock(session, `/api/widgets/${current.__id}`, (hash) => session.call('PUT', `/api/widgets/${current.__id}`, { draft: false, descriptor: source.descriptor, comment,
-    hidden: source.entity.hidden ?? current.hidden ?? false, dataFields: [], withWarnings: true, unpublishOldVersions: false }, { 'Lock-Hash': hash }));
+    hidden: source.entity.hidden ?? current.hidden ?? false, dataFields, withWarnings: true, unpublishOldVersions: false }, { 'Lock-Hash': hash }));
   if (!held.locked || held.unreadable) return failed(name, 'widget', `${lockFailure(held)}.${leftDraft}`, { created });
   if (!ok(held.response)) return failed(name, 'widget', `publishing it failed (${brief(held.response)})${held.unlocked ? '' : `; ${NOT_RELEASED}`}`, { created, before: note.before });
   const after = await session.call('GET', path);
