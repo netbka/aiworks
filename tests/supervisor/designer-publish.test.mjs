@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
-import { designerSession, digest, objectName, publishTemplate, publishWidget, semanticHashes, sourceTemplate, sourceWidget } from '../../src/supervisor/designer-publish.mjs';
+import { designerSession, digest, objectName, publishTemplate, publishWidget, semanticHashes, sourceTemplate, sourceWidget, templateForms } from '../../src/supervisor/designer-publish.mjs';
 import { fakeElma } from './fixtures/fake-elma-designer.mjs';
 
 const NS = 'contract_management.contracts';
@@ -111,11 +111,11 @@ test('a process is published with its forms pinned to the target\'s versions, an
   const session = await signedIn(elma);
   const template = sourceTemplate(dir, objectName(`${NS}/contract_processing`));
   // The director's form still differs on the target: the process is not written.
-  const early = await publishTemplate(session, template, { comment: 'W-477', sourceDir: dir });
+  const early = await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template) });
   assert.match(early.reason, /form contract_management\.contracts\/form_1 on the target differs from the source's: publish the form first; nothing was written/);
   assert.equal(elma.state.templates[`${NS}/contract_processing`].version, 24);
   assert.equal((await publishWidget(session, sourceWidget(dir, objectName(`${NS}/form_1`)), { comment: 'W-477' })).version, 9);
-  const result = await publishTemplate(session, template, { comment: 'W-477', sourceDir: dir });
+  const result = await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template) });
   assert.deepEqual({ status: result.status, before: result.before, version: result.version, readback: result.readback, pins: result.pins },
     { status: 'published', before: 24, version: 25, readback: 'match', pins: { form_1: 9, form_2: 3 } }, 'DEV2 pinned 11 and 2; the target holds 9 and 3');
   const stored = elma.state.templates[`${NS}/contract_processing`];
@@ -124,7 +124,7 @@ test('a process is published with its forms pinned to the target\'s versions, an
   const put = elma.requests.find((request) => request.method === 'PUT' && /templates\/t-/.test(request.path));
   assert.ok(put.lockHash && put.body.draft === false && put.body.comment === 'W-477' && put.body.protocol.version === 1);
   assert.equal(Object.keys(elma.state.locks).length, 0);
-  assert.equal((await publishTemplate(session, template, { comment: 'W-477', sourceDir: dir })).status, 'same', 'a second call writes nothing');
+  assert.equal((await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template) })).status, 'same', 'a second call writes nothing');
 });
 
 test('a process is not written when the target has none, holds a draft or its check fails', async (t) => {
@@ -136,7 +136,7 @@ test('a process is not written when the target has none, holds a draft or its ch
     templates: { [`${NS}/drafted`]: { ...held, draft: true }, [`${NS}/checked`]: held } });
   elma.state.validateErrors = [{ level: 'error', message: 'exit without target' }];
   const session = await signedIn(elma);
-  const run = (code) => publishTemplate(session, sourceTemplate(dir, objectName(`${NS}/${code}`)), { comment: 'W-477', sourceDir: dir });
+  const run = (code) => { const template = sourceTemplate(dir, objectName(`${NS}/${code}`)); return publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template) }); };
   assert.match((await run('new_process')).reason, /no such published process: import it first/);
   assert.match((await run('drafted')).reason, /unpublished draft/);
   const checked = await run('checked');

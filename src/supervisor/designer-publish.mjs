@@ -101,6 +101,32 @@ const lockHash = (response) => {
   return !response.json && /^[A-Za-z0-9_.:-]{8,200}$/.test(response.text?.trim() ?? '') ? response.text.trim() : null;
 };
 const failed = (name, kind, reason, extra = {}) => ({ object: `${name.namespace}/${name.code}`, kind, status: 'failed', reason, ...extra });
+const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/**
+ * Locks `base` (its `/lock`), runs `write(hash)` and releases the lock, also when the write throws. The lock hash never
+ * leaves here, not even in an answer's text. { locked: false } when the lock was refused; `unreadable` when the server
+ * locked but its answer gave no hash (the object may stay locked); else the write's response and whether the release worked.
+ */
+async function underLock(session, base, write) {
+  const lock = await session.call('POST', `${base}/lock`);
+  if (!ok(lock)) return { locked: false, status: lock.status };
+  const hash = lockHash(lock);
+  if (!hash) return { locked: true, unreadable: true, status: lock.status };
+  let response = null, unlocked = false;
+  try {
+    response = await write(hash);
+    if (typeof response?.text === 'string' && response.text.includes(hash)) response = { ...response, text: response.text.split(hash).join('[lock]') };
+  } finally {
+    const released = await session.call('DELETE', `${base}/lock`, undefined, { 'Lock-Hash': hash }).catch(() => null);
+    unlocked = Boolean(released && ok(released));
+  }
+  return { locked: true, response, unlocked };
+}
+const lockFailure = (held) => held.unreadable
+  ? `the target locked it (HTTP ${held.status}) but its answer named no lock this tool can read: it may stay locked until released in the Designer; nothing was written`
+  : `the target did not lock it (HTTP ${held.status}): someone may hold it open in the Designer; nothing was written`;
+const NOT_RELEASED = 'the target did not confirm the release of its lock: release it in the Designer';
 
 // What a compile reports that would also fail on the server: not warnings, and not a server function the new server
 // script defines (the compile types Server.rpc from the functions the target stores, which the new script adds).
@@ -109,54 +135,56 @@ function compileErrors(body, descriptor) {
   const server = typeof descriptor.serverScripts === 'string' ? descriptor.serverScripts : '';
   return list.filter((error) => error?.level !== 'warning').filter((error) => {
     const fn = /^Property '([A-Za-z_$][\w$]*)' does not exist on type 'RPCMethodList\$server'\.?$/.exec(error?.desc ?? '')?.[1];
-    return !(fn && new RegExp(`(function\\s+${fn}\\s*\\(|\\b${fn}\\s*=\\s*(async\\s*)?\\()`).test(server));
+    if (!fn) return true;
+    const name = escape(fn);
+    return !new RegExp(`(function\\s+${name}\\s*\\(|(^|[^\\w$])${name}\\s*=\\s*(async\\s*)?\\()`, 'm').test(server);
   }).map((error) => `${error?.path ?? ''} ${error?.desc ?? ''}`.trim().slice(0, 300));
 }
 
 /**
  * Publishes one widget of the source export on the target as the Designer does. Creates it first when the target has
  * none. Refuses a target widget with an unpublished draft (someone edits it). Returns the result with the versions
- * before and after and whether the target's descriptor now equals the source's (`readback`).
+ * before and after and whether the target's descriptor now equals the source's (`readback`). `note` is filled as it
+ * goes ({ before, writing }), so a caller that catches a throw can still name the version to roll back to.
  */
-export async function publishWidget(session, source, { comment }) {
+export async function publishWidget(session, source, { comment, note = {} }) {
   const name = { namespace: source.namespace, code: source.code };
   const path = `/api/widgets/get/${encodeURIComponent(name.namespace)}/${encodeURIComponent(name.code)}`;
   const want = digest(source.descriptor);
   let before = await session.call('GET', path), created = false;
   if (before.status === 404) {
     const { runtime, version, __deletedAt, ...seed } = source.entity;
+    note.writing = true;
     const made = await session.call('POST', '/api/widgets/create', { ...seed, draft: true,
       descriptor: { ...source.descriptor, clientScripts: '/* Client scripts module */\n', serverScripts: '/* Server scripts module */\n' } });
     if (!ok(made)) return failed(name, 'widget', `the target has no such widget and creating it failed (${brief(made)})`);
     created = true;
+    note.created = true;
     before = await session.call('GET', path);
   }
   const current = before.json;
-  if (before.status !== 200 || typeof current?.__id !== 'string') return failed(name, 'widget', `reading it on the target failed (${brief(before)})`);
-  if (!created && current.draft === true) return failed(name, 'widget', `the target holds an unpublished draft of it (version ${current.version}): someone edits it; nothing was written`);
+  // A widget this call created stays an empty draft when a later step fails, and the next call takes it for someone's.
+  const leftDraft = created ? ' The widget was created as an empty draft: delete it in the Designer or publish it there before a retry.' : '';
+  if (before.status !== 200 || typeof current?.__id !== 'string') return failed(name, 'widget', `reading it on the target failed (${brief(before)})${leftDraft}`);
+  note.before = created ? null : current.version;
+  if (!created && current.draft === true) return failed(name, 'widget', `the target holds an unpublished draft of it (version ${current.version}): someone edits it, or an earlier call created it and stopped; nothing was written`);
   if (!created && digest(current.descriptor) === want) return { object: `${name.namespace}/${name.code}`, kind: 'widget', status: 'same', version: current.version };
   const compiled = await session.call('POST', '/api/widgets/compile', { namespace: name.namespace, id: current.__id, descriptor: source.descriptor, dataFields: [], withWarnings: true });
-  if (compiled.status !== 200 || !compiled.json || typeof compiled.json !== 'object') return failed(name, 'widget', `compiling it on the target failed (${brief(compiled)}); nothing was written`, { created });
+  if (compiled.status !== 200 || !compiled.json || typeof compiled.json !== 'object') return failed(name, 'widget', `compiling it on the target failed (${brief(compiled)}); nothing was written.${leftDraft}`, { created });
   const errors = compileErrors(compiled.json, source.descriptor);
-  if (errors.length) return failed(name, 'widget', 'it does not compile on the target; nothing was written', { created, errors: errors.slice(0, 20) });
-  const lock = await session.call('POST', `/api/widgets/${current.__id}/lock`);
-  const hash = ok(lock) ? lockHash(lock) : null;
-  if (!hash) return failed(name, 'widget', `the target did not lock it (${brief(lock)}): someone may hold it open in the Designer; nothing was written`, { created });
-  let put;
-  try {
-    put = await session.call('PUT', `/api/widgets/${current.__id}`, { draft: false, descriptor: source.descriptor, comment, hidden: source.entity.hidden ?? current.hidden ?? false,
-      dataFields: [], withWarnings: true, unpublishOldVersions: false }, { 'Lock-Hash': hash });
-  } finally {
-    await session.call('DELETE', `/api/widgets/${current.__id}/lock`, undefined, { 'Lock-Hash': hash }).catch(() => null);
-  }
-  if (!ok(put)) return failed(name, 'widget', `publishing it failed (${brief(put)})`, { created, before: created ? null : current.version });
+  if (errors.length) return failed(name, 'widget', `it does not compile on the target; nothing was written.${leftDraft}`, { created, errors: errors.slice(0, 20) });
+  note.writing = true;
+  const held = await underLock(session, `/api/widgets/${current.__id}`, (hash) => session.call('PUT', `/api/widgets/${current.__id}`, { draft: false, descriptor: source.descriptor, comment,
+    hidden: source.entity.hidden ?? current.hidden ?? false, dataFields: [], withWarnings: true, unpublishOldVersions: false }, { 'Lock-Hash': hash }));
+  if (!held.locked || held.unreadable) return failed(name, 'widget', `${lockFailure(held)}.${leftDraft}`, { created });
+  if (!ok(held.response)) return failed(name, 'widget', `publishing it failed (${brief(held.response)})${held.unlocked ? '' : `; ${NOT_RELEASED}`}`, { created, before: note.before });
   const after = await session.call('GET', path);
   const now = after.json;
-  const readback = after.status === 200 && now?.__id === current.__id && now.draft === false && (created || now.version > current.version) && digest(now.descriptor) === want;
+  const readback = held.unlocked && after.status === 200 && now?.__id === current.__id && now.draft === false && (created || now.version > current.version) && digest(now.descriptor) === want;
   const differs = after.status === 200 && now?.descriptor ? Object.keys({ ...now.descriptor, ...source.descriptor })
     .filter((key) => digest(now.descriptor[key]) !== digest(source.descriptor[key])).sort() : null;
-  return { object: `${name.namespace}/${name.code}`, kind: 'widget', status: 'published', created, before: created ? null : current.version,
-    version: now?.version ?? null, readback: readback ? 'match' : 'differs', ...(readback ? {} : { differs }) };
+  return { object: `${name.namespace}/${name.code}`, kind: 'widget', status: 'published', created, before: note.before,
+    version: now?.version ?? null, readback: readback ? 'match' : 'differs', ...(readback ? {} : { differs, ...(held.unlocked ? {} : { reason: NOT_RELEASED }) }) };
 }
 
 const PARTS = ['process', 'context', 'scripts', 'settings', 'manualRun', 'hideInList'];
@@ -164,12 +192,29 @@ const parts = (template) => Object.fromEntries(PARTS.map((key) => [key, template
 const pins = (forms) => Object.fromEntries((forms ?? []).map((form) => [form.code, form.widget?.version ?? null]));
 
 /**
+ * The source widgets of a process template's task forms, read from the export at once, before any call reaches a
+ * server (the worker cannot change them in between). Deleted forms are left out. Refuses a form the export lacks.
+ */
+export function templateForms(dir, source) {
+  const out = {};
+  for (const form of source.template.forms ?? []) {
+    if (form?.widget?.deleted === true) continue;
+    if (!OBJECT_CODE.test(form?.code ?? '')) throw refusal(`${source.namespace}/${source.code}: a form of it has no valid code.`);
+    const widget = sourceWidget(dir, { namespace: source.namespace, code: form.code });
+    if (!widget) throw refusal(`${source.namespace}/${source.code}: its form ${source.namespace}/${form.code} is not in the source export.`);
+    out[form.code] = widget;
+  }
+  return out;
+}
+
+/**
  * Publishes one process template of the source export on the target: the same scheme, context, scripts and settings,
  * each task form pinned to the version the target holds now. Every form must already equal the source's form on the
  * target (published by publishWidget or never changed); a form that differs is named and nothing is written. The
  * template must exist on the target (a new one comes by import first, then is published here to pin its forms).
+ * `forms` is templateForms(); `note` as for publishWidget.
  */
-export async function publishTemplate(session, source, { comment, sourceDir }) {
+export async function publishTemplate(session, source, { comment, forms: sources, note = {} }) {
   const name = { namespace: source.namespace, code: source.code };
   // The Designer finds a published process by its code; a list by namespace pages its answer.
   const found = await session.call('GET', `/api/bpm/templates/public/byCode/${encodeURIComponent(name.namespace)}/${encodeURIComponent(name.code)}`);
@@ -181,20 +226,19 @@ export async function publishTemplate(session, source, { comment, sourceDir }) {
   const before = await session.call('GET', `/api/bpm/templates/${id}`);
   const current = before.json;
   if (before.status !== 200 || current?.__id !== id) return failed(name, 'process', `reading it on the target failed (${brief(before)})`);
+  note.before = current.version;
   if (current.draft === true) return failed(name, 'process', `the target holds an unpublished draft of it (version ${current.version}): someone edits it; nothing was written`);
   const forms = [];
   for (const form of source.template.forms ?? []) {
     if (form?.widget?.deleted === true) { forms.push(form); continue; }
-    const formName = { namespace: name.namespace, code: form?.code };
-    if (!OBJECT_CODE.test(formName.code ?? '')) return failed(name, 'process', 'a form of it has no valid code');
-    const wanted = sourceWidget(sourceDir, formName);
-    if (!wanted) return failed(name, 'process', `its form ${formName.namespace}/${formName.code} is not in the source export`);
-    const held = await session.call('GET', `/api/widgets/get/${encodeURIComponent(formName.namespace)}/${encodeURIComponent(formName.code)}`);
+    const wanted = sources?.[form.code];
+    if (!wanted) return failed(name, 'process', `its form ${name.namespace}/${form.code} was not read from the source export`);
+    const held = await session.call('GET', `/api/widgets/get/${encodeURIComponent(name.namespace)}/${encodeURIComponent(form.code)}`);
     if (held.status !== 200 || held.json?.draft !== false || !Number.isInteger(held.json?.version)) {
-      return failed(name, 'process', `its form ${formName.namespace}/${formName.code} is not published on the target (${held.status === 200 ? 'a draft' : brief(held)}): publish the form first`);
+      return failed(name, 'process', `its form ${name.namespace}/${form.code} is not published on the target (${held.status === 200 ? 'a draft' : brief(held)}): publish the form first`);
     }
     if (digest(held.json.descriptor) !== digest(wanted.descriptor)) {
-      return failed(name, 'process', `its form ${formName.namespace}/${formName.code} on the target differs from the source's: publish the form first; nothing was written`);
+      return failed(name, 'process', `its form ${name.namespace}/${form.code} on the target differs from the source's: publish the form first; nothing was written`);
     }
     forms.push({ ...form, widget: { ...form.widget, draft: false, version: held.json.version } });
   }
@@ -207,30 +251,48 @@ export async function publishTemplate(session, source, { comment, sourceDir }) {
   const problems = (Array.isArray(checked.json) ? checked.json : Array.isArray(checked.json?.errors) ? checked.json.errors : [])
     .filter((error) => error?.level !== 'warning').map((error) => JSON.stringify(error).slice(0, 300));
   if (!ok(checked) || problems.length) return failed(name, 'process', `the target's check of the scheme failed (${ok(checked) ? `${problems.length} error(s)` : brief(checked)}); nothing was written`, { errors: problems.slice(0, 20) });
-  const lock = await session.call('POST', `/api/bpm/templates/${id}/lock`);
-  const hash = ok(lock) ? lockHash(lock) : null;
-  if (!hash) return failed(name, 'process', `the target did not lock it (${brief(lock)}): someone may hold it open in the Designer; nothing was written`);
-  let put;
-  try {
-    put = await session.call('PUT', `/api/bpm/templates/${id}`, { draft: false, ...body, comment, protocol: { version: 1 } }, { 'Lock-Hash': hash });
-  } finally {
-    await session.call('DELETE', `/api/bpm/templates/${id}/lock`, undefined, { 'Lock-Hash': hash }).catch(() => null);
-  }
-  if (!ok(put)) return failed(name, 'process', `publishing it failed (${brief(put)})`, { before: current.version });
+  note.writing = true;
+  const held = await underLock(session, `/api/bpm/templates/${id}`, (hash) => session.call('PUT', `/api/bpm/templates/${id}`, { draft: false, ...body, comment, protocol: { version: 1 } }, { 'Lock-Hash': hash }));
+  if (!held.locked || held.unreadable) return failed(name, 'process', lockFailure(held));
+  if (!ok(held.response)) return failed(name, 'process', `publishing it failed (${brief(held.response)})${held.unlocked ? '' : `; ${NOT_RELEASED}`}`, { before: current.version });
   const after = await session.call('GET', `/api/bpm/templates/${id}`);
   const now = after.json;
   const published = Number.isInteger(now?.version) ? await session.call('GET', `/api/bpm/templates/public/${id}/${now.version}`) : null;
   const same = (template) => Boolean(template) && digest(parts(template)) === digest(parts(body)) && digest(pins(template.forms)) === digest(pins(forms));
-  const readback = after.status === 200 && now?.draft === false && now.version > current.version && same(now) && published?.status === 200 && same(published.json);
+  const readback = held.unlocked && after.status === 200 && now?.draft === false && now.version > current.version && same(now) && published?.status === 200 && same(published.json);
   return { object: `${name.namespace}/${name.code}`, kind: 'process', status: 'published', before: current.version, version: now?.version ?? null,
-    pins: pins(forms), readback: readback ? 'match' : 'differs' };
+    pins: pins(forms), readback: readback ? 'match' : 'differs', ...(held.unlocked ? {} : { reason: NOT_RELEASED }) };
+}
+
+/**
+ * For verify_transfer on an author target: the processes among `names` whose published version on the target pins a
+ * task form to anything but that form's current published version (an import keeps the source's numbers). Each problem
+ * names the process and the form; an empty list means every pin is the target's own.
+ */
+export async function pinProblems(session, names) {
+  const problems = [];
+  for (const name of names) {
+    const found = await session.call('GET', `/api/bpm/templates/public/byCode/${encodeURIComponent(name.namespace)}/${encodeURIComponent(name.code)}`);
+    if (found.status === 404) continue;
+    if (found.status !== 200 || !Array.isArray(found.json?.forms ?? [])) { problems.push(`${name.namespace}/${name.code}: could not be read (HTTP ${found.status})`); continue; }
+    for (const form of found.json.forms ?? []) {
+      if (form?.widget?.deleted === true) continue;
+      const held = await session.call('GET', `/api/widgets/get/${encodeURIComponent(name.namespace)}/${encodeURIComponent(form?.code ?? '')}`);
+      const version = held.status === 200 && held.json?.draft === false ? held.json.version : null;
+      if (version === null || form.widget?.version !== version) {
+        problems.push(`${name.namespace}/${name.code}: form ${form?.code} pinned at ${form.widget?.version ?? 'none'}, the target publishes ${version ?? 'no version of it'}`);
+      }
+    }
+  }
+  return problems;
 }
 
 /**
  * Hashes of an exported Solution's files as a Designer publication leaves them comparable with the source: a widget's
- * entity file without `runtime` (each server compiles its own) and `version`; a process template without its forms'
- * pinned versions (each server numbers its own); the widget manifest without history marks. Path -> sha256; a file that
- * is not JSON is left out (it is then compared as it is).
+ * entity file without `runtime` (each server compiles its own), `version` and the copy of its scripts; a process template
+ * without its forms' pinned versions (each server numbers its own; verify_transfer checks them on the target) and the copy
+ * of its scripts; the widget manifest without history marks. The scripts themselves are the `.ts` files beside them,
+ * compared as they are. Path -> sha256; a file that is not JSON is left out (it is then compared as it is).
  */
 export function semanticHashes(dir, files) {
   const out = {};
@@ -241,7 +303,11 @@ export function semanticHashes(dir, files) {
     let data;
     try { data = readJson(join(dir, ...path.split('/'))); } catch { continue; }
     if (!data || typeof data !== 'object') continue;
-    if (entity) { const { runtime, version, ...rest } = data; data = rest; }
+    if (entity) {
+      const { runtime, version, ...rest } = data; data = rest;
+      if (data.descriptor && typeof data.descriptor === 'object') { const { clientScripts, serverScripts, ...descriptor } = data.descriptor; data = { ...data, descriptor }; }
+    }
+    if (template) { const { scripts, ...rest } = data; data = rest; }
     if (template) data = { ...data, forms: (data.forms ?? []).map((form) => ({ ...form, widget: form?.widget ? { ...form.widget, version: null } : form?.widget })) };
     if (manifest) data = { ...data, entities: (data.entities ?? []).map(({ history, ...rest }) => rest) };
     out[path] = digest(data);

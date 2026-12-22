@@ -18,8 +18,8 @@ import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, clo
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ALLOW_PROD, cutSecrets, DEPLOY_ENV_KEY, hostOrigin, secretsOf } from './deploy-env.mjs';
-import { designerSession, objectName, publishTemplate, publishWidget, semanticHashes, sourceTemplate, sourceWidget, templatePaths,
-  widgetPaths } from './designer-publish.mjs';
+import { designerSession, objectName, pinProblems, publishTemplate, publishWidget, semanticHashes, sourceTemplate, sourceWidget, templateForms,
+  templatePaths, widgetPaths } from './designer-publish.mjs';
 
 export const DEPLOY_SERVER = 'aiworks_deploy';
 export const DEPLOY_TOOLS = ['export_solution', 'unpack', 'pack', 'list_files', 'read_file', 'write_file', 'copy', 'compare', 'deploy', 'designer_publish', 'verify_transfer'];
@@ -313,8 +313,9 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     } catch { return null; }
     finally { for (const path of [copy, work, archive].filter(Boolean)) rmSync(path, { recursive: true, force: true }); }
   };
-  // The real packer writes the flag under `solution.settings` (wiki package 164, 22.12.2026: TEST, PROD and DEV2 all say
-  // locked: false there), an older form at the root's `settings`; reading only the root left every server unknown.
+  // The real packer writes the flag under `solution.settings`, an older form at the root's `settings`; reading only the
+  // root left every server unknown. It is not the same everywhere (22.12.2026): the Solution a server authors says false
+  // there (contract_management on DEV2, TEST and PROD), one it only installed says true (the 1C integration on PROD).
   const recordExport = async (tier, code, out, dir) => {
     let locked = null;
     try {
@@ -604,7 +605,9 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
       ...(changed ? { changedOnServer: { count: changed.length, files: changed.slice(0, MAX_NAMED) } } : {}), output: tail(run.output) };
   }
 
-  // Per `${tier}:${code}`: the export paths of what designer_publish wrote or found equal, for verify_transfer.
+  // Per `${tier}:${code}`, for verify_transfer: `before`, the files of the target at this run's first export, frozen at the
+  // first designer_publish (always taken before its first write); `paths`, the export paths of what it published and read
+  // back equal, or found equal; `attempted`, those of every object it began to write, read back equal or not.
   const designerFile = join(state, 'designer.json');
   const readDesigner = () => { try { return JSON.parse(readFileSync(designerFile, 'utf8')); } catch { return {}; } };
   let designing = 0;
@@ -628,40 +631,61 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     const folder = confined(scratch, dir);
     const edited = existsSync(folder) ? differing(treeHashes(folder), recorded.raw) : ['(the folder is gone)'];
     if (edited.length) throw refusal(`${dir} changed after export_solution wrote it (${edited.slice(0, 5).join(', ')}): export ${from} again into a new folder.`);
+    // Everything the call publishes is read here, before any await: the worker cannot change it while the call runs.
     const sources = widgetNames.map((name) => sourceWidget(folder, name) ?? (() => { throw refusal(`${name.namespace}/${name.code} is not a widget of the ${from} export.`); })());
     const templates = processNames.map((name) => sourceTemplate(folder, name) ?? (() => { throw refusal(`${name.namespace}/${name.code} is not a process of the ${from} export.`); })());
+    const forms = templates.map((item) => templateForms(folder, item));
+    const key = `${tier}:${code}`, first = readFirst()[key] ?? null, targetExport = readExports()[key] ?? null;
+    // Only on the Solution's author, and only measured: the target exported before this call, so verify_transfer can tell
+    // what the writes changed.
+    if (!first || !targetExport) throw refusal(`Export ${code} from ${tier} with export_solution before the first designer_publish: verify_transfer compares the target with that export.`);
+    if (targetExport.locked !== false) throw refusal(`${tier.toUpperCase()} does not hold ${code} as its author (settings.locked is ${JSON.stringify(targetExport.locked)} in its last export): designer_publish is for an author target; transfer it by deploy.`);
     const target = server(tier);
     const email = env[`ELMA_${target.name}_ADMIN_EMAIL`], password = env[`ELMA_${target.name}_ADMIN_PASSWORD`];
     if (typeof email !== 'string' || !email || typeof password !== 'string' || !password) throw refusal(`This run has no ${target.name} administrator sign-in (ELMA_${target.name}_ADMIN_EMAIL and ELMA_${target.name}_ADMIN_PASSWORD).`);
     if (designing || deploying) throw refusal('Another designer_publish or a deploy is running: call it after that ends.');
     designing += 1;
+    let release = null;
+    try { release = lock(); } catch (error) { designing -= 1; throw error; }
+    // Frozen before the first write of the run and never moved by a later call.
+    const record = readDesigner();
+    record[key] = { before: record[key]?.before ?? first, paths: record[key]?.paths ?? [], attempted: record[key]?.attempted ?? [] };
+    writeFileSync(designerFile, JSON.stringify(record));
     const id = started({ tool: 'designer_publish', server: tier, origin: target.origin, code, objects: sources.length + templates.length });
-    const results = [];
+    const results = [], wrote = [];
     let session = null;
+    // One object: a throw keeps its name and the version before it, and whether a write may have reached the target.
+    const one = async (item, kind, publish) => {
+      const note = {};
+      let result;
+      try { result = await publish(note); } catch (error) {
+        result = { object: `${item.namespace}/${item.code}`, kind, status: 'failed', before: note.before ?? null,
+          reason: `${error?.refusal ? error.message : `the call failed: ${String(error?.message ?? error).slice(0, 300)}`}${note.writing ? '; a write may have reached the target: read it in the Designer' : ''}` };
+      }
+      if (note.writing) wrote.push(item);
+      results.push(result);
+      return result.status !== 'failed';
+    };
     try {
       session = await designerSession({ origin: target.origin, email, password, fetchImpl });
-      for (const item of sources) {
-        results.push(await publishWidget(session, item, { comment }));
-        if (results.at(-1).status === 'failed') break;
-      }
-      if (!results.some((item) => item.status === 'failed')) {
-        for (const item of templates) {
-          results.push(await publishTemplate(session, item, { comment, sourceDir: folder }));
-          if (results.at(-1).status === 'failed') break;
-        }
-      }
+      let going = true;
+      for (const item of sources) if (going) going = await one(item, 'widget', (note) => publishWidget(session, item, { comment, note }));
+      for (const [at, item] of templates.entries()) if (going) going = await one(item, 'process', (note) => publishTemplate(session, item, { comment, forms: forms[at], note }));
     } catch (error) {
       results.push({ status: 'failed', reason: error?.refusal ? error.message : `the call failed: ${String(error?.message ?? error).slice(0, 300)}` });
     } finally {
-      await session?.close();
+      await session?.close().catch(() => null);
+      release();
       designing -= 1;
       const good = (item) => item.status === 'same' || (item.status === 'published' && item.readback === 'match');
-      const done = results.filter(good);
-      // What verify_transfer then compares as the Designer leaves it (see semanticHashes), whatever later calls add.
-      const paths = [...sources.filter((item) => done.some((r) => r.object === `${item.namespace}/${item.code}`)).flatMap((item) => [...widgetPaths(item), 'widgets/manifest.json']),
-        ...templates.filter((item) => done.some((r) => r.object === `${item.namespace}/${item.code}`)).flatMap((item) => templatePaths(item))];
-      const all = readDesigner(), key = `${tier}:${code}`;
-      all[key] = [...new Set([...(all[key] ?? []), ...paths])].sort();
+      const named = (list) => list.map((item) => `${item.namespace}/${item.code}`);
+      const done = new Set(results.filter(good).map((item) => item.object));
+      const pathsOf = (item) => sources.includes(item) ? [...widgetPaths(item), 'widgets/manifest.json'] : templatePaths(item);
+      // What verify_transfer compares as the Designer leaves it (see semanticHashes), whatever later calls add; and what a
+      // call began to write, which it always checks.
+      const all = readDesigner();
+      all[key].paths = [...new Set([...all[key].paths, ...[...sources, ...templates].filter((item) => done.has(named([item])[0])).flatMap(pathsOf)])].sort();
+      all[key].attempted = [...new Set([...all[key].attempted, ...wrote.flatMap(pathsOf).filter((path) => path !== 'widgets/manifest.json')])].sort();
       writeFileSync(designerFile, JSON.stringify(all));
       const readback = results.length === sources.length + templates.length && results.every(good) ? 'match' : results.some((item) => item.status === 'failed') ? 'failed' : 'differs';
       event({ id, phase: 'end', tool: 'designer_publish', server: tier, origin: target.origin, code, readback,
@@ -708,21 +732,44 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
       const asked = all.filter((path) => wanted.some((root) => within(path, root)));
       // What designer_publish wrote is compared as the Designer leaves it (semanticHashes): each server compiles its own
       // scripts, numbers its own versions and keeps its own history marks.
-      const designed = new Set(readDesigner()[`${tier}:${code}`] ?? []);
-      const before = sent ? sent.before : designed.size ? readFirst()[`${tier}:${code}`] ?? null : null;
+      const design = readDesigner()[`${tier}:${code}`] ?? null;
+      const designed = new Set(design?.paths ?? []);
+      // The baselines this run's writes froze, each before its first write: one that is missing leaves the run unmeasured.
+      const bases = [...(sent ? [sent.before] : []), ...(design ? [design.before] : [])];
+      const before = bases.length && bases.every(Boolean) ? bases[0] : null;
       const same = (path) => now[path] === origin[path] || (designed.has(path) && Boolean(back.semantic[path]) && back.semantic[path] === exported.semantic?.[path]);
-      const files = [...new Set([...asked, ...(before ? differing(now, before) : [])])].sort();
+      // What designer_publish wrote is always checked; the manifest only when asked or changed, as for a deploy.
+      const files = [...new Set([...asked, ...[...designed].filter((path) => path !== 'widgets/manifest.json'), ...(design?.attempted ?? []), ...(before ? differing(now, before) : [])])].filter((path) => now[path] || origin[path]).sort();
       checked = files.length;
       const unlike = files.filter((path) => !same(path) && !(isManifest(path) && now[path] && now[path] === sent?.files[path]));
       const lost = sent ? Object.keys(sent.files).filter((path) => now[path] !== sent.files[path] && !designed.has(path)).sort() : [];
       const others = differing(now, origin).filter((path) => !files.includes(path) && !same(path));
       // Without the target's export before the first write nobody can say what the writes changed, so nothing is proved.
-      const unmeasured = (Boolean(sent) || designed.size > 0) && !before;
-      const matches = files.length > 0 && !unlike.length && !unknown.length && !lost.length && !unmeasured;
+      const unmeasured = bases.length > 0 && !before;
+      // On the Solution's author an imported process keeps the source's form version numbers, which there name other
+      // forms (wiki package 164): every checked process must pin each form to the version the target publishes. An export
+      // numbers every widget 1, so the target's Designer is asked.
+      let locked = null;
+      try { locked = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8').replace(/^\uFEFF/, '')); locked = locked?.settings?.locked ?? locked?.solution?.settings?.locked ?? null; } catch { locked = null; }
+      const checkedTemplates = files.filter((path) => /^processor\/entities\/[^/]+\/template\/[^/]+\.json$/.test(path) && now[path])
+        .map((path) => ({ namespace: path.split('/')[2], code: path.split('/').at(-1).replace(/\.json$/, '') }));
+      let pins = [];
+      if (locked === false && checkedTemplates.length) {
+        const email = env[`ELMA_${target.name}_ADMIN_EMAIL`], password = env[`ELMA_${target.name}_ADMIN_PASSWORD`];
+        if (typeof email !== 'string' || !email || typeof password !== 'string' || !password) pins = [`no ${target.name} administrator sign-in in this run, so the form versions of ${checkedTemplates.length} process(es) were not checked`];
+        else {
+          let session = null;
+          try { session = await designerSession({ origin: target.origin, email, password, fetchImpl }); pins = await pinProblems(session, checkedTemplates); }
+          catch (error) { pins = [`the form versions could not be checked: ${error?.refusal ? error.message : String(error?.message ?? error).slice(0, 200)}`]; }
+          finally { await session?.close().catch(() => null); }
+        }
+      }
+      const matches = files.length > 0 && !unlike.length && !unknown.length && !lost.length && !unmeasured && !pins.length;
       readback = matches ? 'match' : 'differs';
       const name = (list) => ({ count: list.length, files: list.slice(0, MAX_NAMED) });
       return { server: tier, source: from, code, matches, checked: name(files), differsFromSource: name(unlike), notAsDeployed: name(lost), unknownPaths: unknown,
         ...(unmeasured ? { reason: `${tier} was not exported before this run's first deploy or designer_publish, so what they changed is unknown. This stays so for the run: report it.` } : {}),
+        ...(pins.length ? { formVersions: { count: pins.length, problems: pins.slice(0, MAX_NAMED), note: 'A process pins a form to a version the target does not publish: publish the process with designer_publish.' } } : {}),
         otherDifferences: { ...name(others), note: 'Not transferred: name in the report any of these the packet asked for.' } };
     } finally {
       rmSync(out, { recursive: true, force: true });
