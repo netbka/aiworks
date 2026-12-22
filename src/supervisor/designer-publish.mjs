@@ -170,6 +170,38 @@ function compileErrors(body, descriptor) {
   }).map((error) => `${error?.path ?? ''} ${error?.desc ?? ''}`.trim().slice(0, 300));
 }
 
+// A task's group filter exports a stable catalogue code. The Designer stores the local group id instead.
+// Only recognise an unchanged filter. Never send catalogue placeholders to the Designer or copy a source id.
+const GROUP_PREFIX = '$_system_catalogs$';
+const GROUP_UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const groupIds = (field) => field?.data?.filter?.value?.tf?.groupIds?.const;
+async function compareForm(session, source, target) {
+  const refs = [];
+  for (const [index, field] of (Array.isArray(source?.fields) ? source.fields : []).entries()) {
+    const ids = groupIds(field);
+    if (!Array.isArray(ids)) continue;
+    for (const [slot, value] of ids.entries()) {
+      if (typeof value === 'string' && value.startsWith(GROUP_PREFIX)) {
+        refs.push({ index, slot, code: value.slice(GROUP_PREFIX.length) });
+      }
+    }
+  }
+  if (!refs.length) return { same: digest(source) === digest(target) };
+  const blocked = { same: false, blocked: true };
+  if (!Array.isArray(target?.fields)) return blocked;
+  const copy = structuredClone(source);
+  for (const { index, slot, code } of refs) {
+    const local = groupIds(target.fields[index]);
+    const id = Array.isArray(local) && local[slot];
+    if (!GROUP_UUID.test(code) || typeof id !== 'string' || !GROUP_UUID.test(id)) return blocked;
+    const { status, json } = await session.call('GET', `/api/groups/${id}`);
+    if (status !== 200 || json?.__id !== id || json.__deletedAt !== null ||
+        json.namespace !== '_system_catalogs' || json.code !== code) return blocked;
+    groupIds(copy.fields[index])[slot] = id;
+  }
+  return digest(copy) === digest(target) ? { same: true } : blocked;
+}
+
 /**
  * Publishes one widget of the source export on the target as the Designer does. Checks a missing widget before
  * creating it. Refuses a target widget with an unpublished draft (someone edits it). Returns the result with the versions
@@ -181,6 +213,12 @@ export async function publishWidget(session, source, { comment, note = {} }) {
   const path = `/api/widgets/get/${encodeURIComponent(name.namespace)}/${encodeURIComponent(name.code)}`;
   const want = digest(source.descriptor);
   let before = await session.call('GET', path), created = false;
+  if (before.status === 200 && before.json?.draft === true) {
+    note.before = before.json.version;
+    return failed(name, 'widget', `the target holds an unpublished draft of it (version ${before.json.version}): someone edits it, or an earlier call created it and stopped; nothing was written`);
+  }
+  const compared = await compareForm(session, source.descriptor, before.status === 200 ? before.json?.descriptor : null);
+  if (compared.blocked) return failed(name, 'widget', 'the form has a catalogue group filter and could not be verified unchanged on the target; nothing was written');
   const { dataFields } = source;
   async function check(id, suffix) {
     const compiled = await session.call('POST', '/api/widgets/compile', { namespace: name.namespace,
@@ -212,8 +250,7 @@ export async function publishWidget(session, source, { comment, note = {} }) {
   const leftDraft = created ? ' The widget was created as an empty draft: delete it in the Designer or publish it there before a retry.' : '';
   if (before.status !== 200 || typeof current?.__id !== 'string') return failed(name, 'widget', `reading it on the target failed (${brief(before)})${leftDraft}`);
   note.before = created ? null : current.version;
-  if (!created && current.draft === true) return failed(name, 'widget', `the target holds an unpublished draft of it (version ${current.version}): someone edits it, or an earlier call created it and stopped; nothing was written`);
-  if (!created && digest(current.descriptor) === want) return { object: `${name.namespace}/${name.code}`, kind: 'widget', status: 'same', version: current.version };
+  if (!created && compared.same) return { object: `${name.namespace}/${name.code}`, kind: 'widget', status: 'same', version: current.version };
   // Check again with the real ID: the server also resolves dependencies against the stored widget.
   const problem = await check(current.__id, created ? `nothing was published.${leftDraft}` : 'nothing was written.');
   if (problem) return problem;
@@ -281,7 +318,9 @@ export async function publishTemplate(session, source, { comment, forms: sources
     if (held.status !== 200 || held.json?.draft !== false || !Number.isInteger(held.json?.version)) {
       return failed(name, 'process', `its form ${name.namespace}/${form.code} is not published on the target (${held.status === 200 ? 'a draft' : brief(held)}): publish the form first`);
     }
-    if (digest(held.json.descriptor) !== digest(wanted.descriptor)) {
+    const compared = await compareForm(session, wanted.descriptor, held.json.descriptor);
+    if (compared.blocked) return failed(name, 'process', `its form ${name.namespace}/${form.code} has a catalogue group filter and could not be verified unchanged on the target; nothing was written`);
+    if (!compared.same) {
       return failed(name, 'process', `its form ${name.namespace}/${form.code} on the target differs from the source's: publish the form first; nothing was written`);
     }
     forms.push({ ...form, widget: { ...form.widget, draft: false, version: held.json.version } });

@@ -140,6 +140,47 @@ test('a widget is not written over a draft, a compile error or a lock someone ho
   assert.deepEqual({ status: changed.status, readback: changed.readback, differs: changed.differs }, { status: 'published', readback: 'differs', differs: ['fields'] });
 });
 
+test('a portable group filter can only reuse a proven, unchanged local group and form', async () => {
+  const code = '00000000-1111-4222-8333-444444444444', id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const field = (ref) => ({ data: { filter: { value: { tf: { groupIds: { const: [ref] } } } } } });
+  const original = { ...descriptor('legal'), fields: [field('$_system_catalogs$' + code)] };
+  const form = { namespace: NS, code: 'legal', descriptor: original };
+  const group = { __id: id, namespace: '_system_catalogs', code, __deletedAt: null };
+  const published = { __id: 'widget', draft: false, version: 7, descriptor: { ...original, fields: [field(id)] } };
+  const process = { namespace: NS, code: 'review', template: { forms: [{ code: 'legal', widget: { version: 1, draft: false } }] } };
+  const routes = {
+    [`/api/bpm/templates/public/byCode/${NS}/review`]: { __id: 'process', namespace: NS, code: 'review' },
+    '/api/bpm/templates/process': { __id: 'process', draft: false, version: 4, scripts: '',
+      forms: [{ code: 'legal', widget: { version: 7, draft: false } }] },
+    [`/api/widgets/get/${NS}/legal`]: published,
+    [`/api/groups/${id}`]: group,
+  };
+  const session = { async call(method, path) {
+    assert.equal(method, 'GET');
+    assert.ok(Object.hasOwn(routes, path));
+    return routes[path] ? { status: 200, json: routes[path] } : { status: 404 };
+  } };
+  const check = async (expected) => {
+    assert.equal((await publishWidget(session, form, {})).status, expected);
+    assert.equal((await publishTemplate(session, process, { forms: { legal: form } })).status, expected);
+    assert.deepEqual(original.fields, [field('$_system_catalogs$' + code)]);
+  };
+  await check('same');
+  for (const patch of [{ code: id }, { namespace: 'elsewhere' }, { __id: code }, { __deletedAt: 'yesterday' }]) {
+    routes[`/api/groups/${id}`] = { ...group, ...patch };
+    await check('failed');
+  }
+  routes[`/api/groups/${id}`] = null;
+  await check('failed');
+  routes[`/api/groups/${id}`] = group;
+  published.descriptor.clientScripts = 'changed';
+  await check('failed');
+  published.descriptor.fields = [field('../wrong')];
+  await check('failed');
+  routes[`/api/widgets/get/${NS}/legal`] = null;
+  await check('failed');
+});
+
 test('a process is published with its forms pinned to the target\'s versions, and only when every form equals the source\'s there', async (t) => {
   const forms = [{ code: 'form_1', name: 'Согласовать', content: { x: 1 }, widget: { draft: false, deleted: false, version: 11 } },
     { code: 'form_2', name: 'Исправить', content: { x: 2 }, widget: { draft: false, deleted: false, version: 2 } }];
