@@ -28,7 +28,9 @@ function exportFolder(t, { widgets = {}, templates = {} }) {
   }
   for (const [key, value] of Object.entries(templates)) {
     const { namespace, code } = objectName(key);
-    put(`processor/entities/${namespace}/template/${code}.json`, JSON.stringify({ namespace, code, ...value }, null, 2));
+    const { ts, ...template } = value;
+    put(`processor/entities/${namespace}/template/${code}.json`, JSON.stringify({ namespace, code, ...template }, null, 2));
+    if (ts !== undefined) put(`processor/entities/${namespace}/template/${code}.ts`, ts);
   }
   return dir;
 }
@@ -101,7 +103,8 @@ test('a process is published with its forms pinned to the target\'s versions, an
     { code: 'form_2', name: 'Исправить', content: { x: 2 }, widget: { draft: false, deleted: false, version: 2 } }];
   const source = { process: { items: { a: 1 } }, context: { amount: { type: 'MONEY' } }, scripts: 'async function next() {}', settings: { logged: true }, manualRun: false, hideInList: false, forms };
   const dir = exportFolder(t, { widgets: { [`${NS}/form_1`]: { descriptor: descriptor('director, required') }, [`${NS}/form_2`]: { descriptor: descriptor('fix') } },
-    templates: { [`${NS}/contract_processing`]: source } });
+    // The JSON copy of the scripts lags on purpose: the .ts file is the source.
+    templates: { [`${NS}/contract_processing`]: { ...source, scripts: 'stale copy', ts: source.scripts } } });
   const targetForms = [{ ...forms[0], widget: { draft: false, deleted: false, version: 8 } }, { ...forms[1], widget: { draft: false, deleted: false, version: 3 } }];
   const elma = fakeElma({ widgets: { [`${NS}/form_1`]: { version: 8, descriptor: descriptor('director, by kind') }, [`${NS}/form_2`]: { version: 3, descriptor: descriptor('fix') } },
     templates: { [`${NS}/contract_processing`]: { version: 24, process: { items: {} }, context: {}, scripts: '', settings: {}, manualRun: false, hideInList: false, forms: targetForms } } });

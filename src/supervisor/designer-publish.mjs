@@ -34,6 +34,7 @@ const isFile = (file) => existsSync(file) && statSync(file).isFile();
 export const widgetPaths = ({ namespace, code }) => [`widgets/entities/${namespace}/${code}`,
   `widgets/entities/${namespace}/${code}.client.ts`, `widgets/entities/${namespace}/${code}.server.ts`];
 export const templatePath = ({ namespace, code }) => `processor/entities/${namespace}/template/${code}.json`;
+export const templatePaths = (name) => [templatePath(name), templatePath(name).replace(/\.json$/, '.ts')];
 
 /**
  * A widget of an exported Solution: its entity file with the descriptor, whose scripts are the `.client.ts` and
@@ -53,15 +54,16 @@ export function sourceWidget(dir, name) {
   return { ...name, entity, descriptor };
 }
 
-/** A process template of an exported Solution, or null. */
+/** A process template of an exported Solution, its scripts from the `.ts` file beside it when there is one; or null. */
 export function sourceTemplate(dir, name) {
-  const file = join(dir, ...templatePath(name).split('/'));
+  const [file, scriptFile] = templatePaths(name).map((path) => join(dir, ...path.split('/')));
   if (!isFile(file)) return null;
   let template;
   try { template = readJson(file); } catch { throw refusal(`${name.namespace}/${name.code}: the export's process file is not JSON.`); }
   if (template?.code !== name.code || template?.namespace !== name.namespace || !template.process || !Array.isArray(template.forms ?? [])) {
     throw refusal(`${name.namespace}/${name.code}: the export's process file names another process or has no scheme.`);
   }
+  if (isFile(scriptFile)) template.scripts = readFileSync(scriptFile, 'utf8');
   return { ...name, template };
 }
 

@@ -18,7 +18,7 @@ import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, clo
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ALLOW_PROD, cutSecrets, DEPLOY_ENV_KEY, hostOrigin, secretsOf } from './deploy-env.mjs';
-import { designerSession, objectName, publishTemplate, publishWidget, semanticHashes, sourceTemplate, sourceWidget, templatePath,
+import { designerSession, objectName, publishTemplate, publishWidget, semanticHashes, sourceTemplate, sourceWidget, templatePaths,
   widgetPaths } from './designer-publish.mjs';
 
 export const DEPLOY_SERVER = 'aiworks_deploy';
@@ -538,7 +538,7 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
           const changed = [...new Set([...Object.keys(now), ...Object.keys(before)])].filter((path) => now[path] !== before[path]).sort();
           // Wiki package 164 (22.12.2026): an imported process keeps the source server's form version numbers, which on the
           // author name another (older) form or none; a process the target already holds is published with designer_publish.
-          const templates = Object.keys(sent).filter((path) => /^processor\/entities\/[^/]+\/template\/[^/]+\.json$/.test(path)
+          const templates = Object.keys(sent).filter((path) => /^processor\/entities\/[^/]+\/template\/[^/]+\.(json|ts)$/.test(path)
             && recorded.files?.[path] && sent[path] !== recorded.files[path]).sort();
           if (changed.length || templates.length) {
             // After a change in the Designer the record is out of date: the next deploy needs a fresh export of the target.
@@ -659,7 +659,7 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
       const done = results.filter(good);
       // What verify_transfer then compares as the Designer leaves it (see semanticHashes), whatever later calls add.
       const paths = [...sources.filter((item) => done.some((r) => r.object === `${item.namespace}/${item.code}`)).flatMap((item) => [...widgetPaths(item), 'widgets/manifest.json']),
-        ...templates.filter((item) => done.some((r) => r.object === `${item.namespace}/${item.code}`)).map((item) => templatePath(item))];
+        ...templates.filter((item) => done.some((r) => r.object === `${item.namespace}/${item.code}`)).flatMap((item) => templatePaths(item))];
       const all = readDesigner(), key = `${tier}:${code}`;
       all[key] = [...new Set([...(all[key] ?? []), ...paths])].sort();
       writeFileSync(designerFile, JSON.stringify(all));
