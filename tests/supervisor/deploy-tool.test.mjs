@@ -370,6 +370,31 @@ test('designer_publish takes only an unedited export of the source, the target\'
   assert.equal(elma.requests.length, 0, 'no call reached the server');
 });
 
+test('verify_transfer compares each form of a checked process with the source, and a process the Designer cannot find is no match', async (t) => {
+  const { tools, elma, hold } = designerRig(t);
+  // TEST's Designer already publishes the source's form (version 8), but TEST's export says otherwise; it never changes in
+  // the run, so only the process brings it into the comparison.
+  elma.state.widgets[`${NS}/create_form`].descriptor = { template: { values: { label: 'new' } }, clientScripts: '// new\n', serverScripts: '/* Server scripts module */\n' };
+  hold({ ...widgetFiles('stale', { version: 1, history: 'h-test' }), ...templateFile('old()', 8) });
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  const result = await tools.designer_publish({ ...publishArgs, widgets: [] });
+  assert.equal(result.readback, 'match', JSON.stringify(result));
+  hold({ ...widgetFiles('stale', { version: 1, history: 'h-test' }), ...templateFile('run()', 8) });
+  const paths = [`processor/entities/${NS}/template/handling.json`];
+  const coincident = await tools.verify_transfer({ server: 'test', source: 'dev2', code: 'sample_solution', paths });
+  assert.equal(coincident.matches, false, 'the pin is right by number, the form is not the source\'s');
+  assert.ok(coincident.differsFromSource.files.includes(`widgets/entities/${NS}/create_form`), JSON.stringify(coincident));
+  // The form as the source has it (the history mark stays: nobody published it in this run).
+  hold({ ...widgetFiles('new', { version: 1, runtime: 'test compiled', history: 'h-test' }), ...templateFile('run()', 8) });
+  const fixed = await tools.verify_transfer({ server: "test", source: "dev2", code: "sample_solution", paths });
+  assert.equal(fixed.matches, true, JSON.stringify(fixed));
+  delete elma.state.templates[`${NS}/handling`];
+  const missing = await tools.verify_transfer({ server: 'test', source: 'dev2', code: 'sample_solution', paths });
+  assert.equal(missing.matches, false);
+  assert.match(missing.formVersions.problems[0], /handling: in the export, but the target's Designer publishes no version of it/);
+});
+
 test('designer_publish refuses a target that only installed the Solution', async (t) => {
   const { tools, elma, hold } = designerRig(t);
   hold({ 'package.json': JSON.stringify({ code: 'sample_solution', solution: { code: 'sample_solution', settings: { isAuthor: false, locked: true } } }), ...widgetFiles('old', { version: 1 }) });

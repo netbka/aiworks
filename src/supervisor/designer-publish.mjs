@@ -113,14 +113,16 @@ async function underLock(session, base, write) {
   if (!ok(lock)) return { locked: false, status: lock.status };
   const hash = lockHash(lock);
   if (!hash) return { locked: true, unreadable: true, status: lock.status };
-  let response = null, unlocked = false;
+  let response = null, unlocked = false, thrown = null;
   try {
     response = await write(hash);
     if (typeof response?.text === 'string' && response.text.includes(hash)) response = { ...response, text: response.text.split(hash).join('[lock]') };
-  } finally {
+  } catch (error) { thrown = error; } finally {
     const released = await session.call('DELETE', `${base}/lock`, undefined, { 'Lock-Hash': hash }).catch(() => null);
     unlocked = Boolean(released && ok(released));
   }
+  // A write that threw is reported with whether the lock was released, and without the hash.
+  if (thrown) throw new Error(`${String(thrown?.message ?? thrown).split(hash).join('[lock]')}${unlocked ? '' : `; ${NOT_RELEASED}`}`);
   return { locked: true, response, unlocked };
 }
 const lockFailure = (held) => held.unreadable
@@ -272,9 +274,12 @@ export async function publishTemplate(session, source, { comment, forms: sources
 export async function pinProblems(session, names) {
   const problems = [];
   for (const name of names) {
+    // The process is in the target's export: a Designer that publishes no version of it is a problem, not a pass.
     const found = await session.call('GET', `/api/bpm/templates/public/byCode/${encodeURIComponent(name.namespace)}/${encodeURIComponent(name.code)}`);
-    if (found.status === 404) continue;
-    if (found.status !== 200 || !Array.isArray(found.json?.forms ?? [])) { problems.push(`${name.namespace}/${name.code}: could not be read (HTTP ${found.status})`); continue; }
+    if (found.status === 404) { problems.push(`${name.namespace}/${name.code}: in the export, but the target's Designer publishes no version of it`); continue; }
+    if (found.status !== 200 || found.json?.code !== name.code || found.json?.namespace !== name.namespace || !Array.isArray(found.json?.forms ?? [])) {
+      problems.push(`${name.namespace}/${name.code}: could not be read (HTTP ${found.status})`); continue;
+    }
     for (const form of found.json.forms ?? []) {
       if (form?.widget?.deleted === true) continue;
       const held = await session.call('GET', `/api/widgets/get/${encodeURIComponent(name.namespace)}/${encodeURIComponent(form?.code ?? '')}`);
@@ -303,11 +308,18 @@ export function semanticHashes(dir, files) {
     let data;
     try { data = readJson(join(dir, ...path.split('/'))); } catch { continue; }
     if (!data || typeof data !== 'object') continue;
+    // A copy of the scripts is dropped only when its `.ts` file is there to be compared instead.
+    const beside = (suffix) => isFile(join(dir, ...`${path}${suffix}`.split('/')));
     if (entity) {
       const { runtime, version, ...rest } = data; data = rest;
-      if (data.descriptor && typeof data.descriptor === 'object') { const { clientScripts, serverScripts, ...descriptor } = data.descriptor; data = { ...data, descriptor }; }
+      if (data.descriptor && typeof data.descriptor === 'object') {
+        const descriptor = { ...data.descriptor };
+        if (beside('.client.ts')) delete descriptor.clientScripts;
+        if (beside('.server.ts')) delete descriptor.serverScripts;
+        data = { ...data, descriptor };
+      }
     }
-    if (template) { const { scripts, ...rest } = data; data = rest; }
+    if (template && isFile(join(dir, ...path.replace(/\.json$/, '.ts').split('/')))) { const { scripts, ...rest } = data; data = rest; }
     if (template) data = { ...data, forms: (data.forms ?? []).map((form) => ({ ...form, widget: form?.widget ? { ...form.widget, version: null } : form?.widget })) };
     if (manifest) data = { ...data, entities: (data.entities ?? []).map(({ history, ...rest }) => rest) };
     out[path] = digest(data);

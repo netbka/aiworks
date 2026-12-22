@@ -610,7 +610,7 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
   // back equal, or found equal; `attempted`, those of every object it began to write, read back equal or not.
   const designerFile = join(state, 'designer.json');
   const readDesigner = () => { try { return JSON.parse(readFileSync(designerFile, 'utf8')); } catch { return {}; } };
-  let designing = 0;
+  let designing = 0, verifying = 0;
 
   /**
    * Publishes forms, screens and process templates of this run's export of the source server on the target the way the
@@ -644,6 +644,7 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     const email = env[`ELMA_${target.name}_ADMIN_EMAIL`], password = env[`ELMA_${target.name}_ADMIN_PASSWORD`];
     if (typeof email !== 'string' || !email || typeof password !== 'string' || !password) throw refusal(`This run has no ${target.name} administrator sign-in (ELMA_${target.name}_ADMIN_EMAIL and ELMA_${target.name}_ADMIN_PASSWORD).`);
     if (designing || deploying) throw refusal('Another designer_publish or a deploy is running: call it after that ends.');
+    if (verifying) throw refusal('A verify_transfer is running: call designer_publish after it ends.');
     designing += 1;
     let release = null;
     try { release = lock(); } catch (error) { designing -= 1; throw error; }
@@ -710,6 +711,11 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     if (!['dev2', 'test', 'prod'].includes(from) || from === tier) throw refusal('source is another server: dev2, test or prod.');
     if (!CODE.test(code ?? '')) throw refusal('code is a Solution code: letters, digits and _.');
     if (deploying || designing) throw refusal('A deploy or designer_publish is running: call verify_transfer after it ends.');
+    verifying += 1;
+    try { return await verifyOnce({ server: tier, source: from, code, paths }); } finally { verifying -= 1; }
+  }
+
+  async function verifyOnce({ server: tier, source: from, code, paths }) {
     const exported = readExports()[`${from}:${code}`];
     const target = server(tier), origin = exported?.files;
     if (!origin) throw refusal(`Export ${code} from ${from} with export_solution first: it is compared with that export.`);
@@ -737,9 +743,20 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
       // The baselines this run's writes froze, each before its first write: one that is missing leaves the run unmeasured.
       const bases = [...(sent ? [sent.before] : []), ...(design ? [design.before] : [])];
       const before = bases.length && bases.every(Boolean) ? bases[0] : null;
-      const same = (path) => now[path] === origin[path] || (designed.has(path) && Boolean(back.semantic[path]) && back.semantic[path] === exported.semantic?.[path]);
       // What designer_publish wrote is always checked; the manifest only when asked or changed, as for a deploy.
-      const files = [...new Set([...asked, ...[...designed].filter((path) => path !== 'widgets/manifest.json'), ...(design?.attempted ?? []), ...(before ? differing(now, before) : [])])].filter((path) => now[path] || origin[path]).sort();
+      const written = [...new Set([...asked, ...[...designed].filter((path) => path !== 'widgets/manifest.json'), ...(design?.attempted ?? []), ...(before ? differing(now, before) : [])])];
+      // Each task form of a checked process is checked with it, as the Designer leaves it: a pin names a version by number,
+      // and the number alone does not say that the form there is the source's.
+      const formPaths = new Set(written.filter((path) => /^processor\/entities\/[^/]+\/template\/[^/]+\.json$/.test(path) && now[path]).flatMap((path) => {
+        let template = null;
+        try { template = JSON.parse(readFileSync(join(out, ...path.split('/')), 'utf8').replace(/^\uFEFF/, '')); } catch { return []; }
+        const namespace = path.split('/')[2];
+        return (Array.isArray(template?.forms) ? template.forms : []).filter((form) => form?.widget?.deleted !== true && typeof form?.code === 'string')
+          .flatMap((form) => widgetPaths({ namespace, code: form.code }));
+      }));
+      const semantic = new Set([...designed, ...formPaths]);
+      const same = (path) => now[path] === origin[path] || (semantic.has(path) && Boolean(back.semantic[path]) && back.semantic[path] === exported.semantic?.[path]);
+      const files = [...new Set([...written, ...formPaths])].filter((path) => now[path] || origin[path]).sort();
       checked = files.length;
       const unlike = files.filter((path) => !same(path) && !(isManifest(path) && now[path] && now[path] === sent?.files[path]));
       const lost = sent ? Object.keys(sent.files).filter((path) => now[path] !== sent.files[path] && !designed.has(path)).sort() : [];
@@ -748,13 +765,13 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
       const unmeasured = bases.length > 0 && !before;
       // On the Solution's author an imported process keeps the source's form version numbers, which there name other
       // forms (wiki package 164): every checked process must pin each form to the version the target publishes. An export
-      // numbers every widget 1, so the target's Designer is asked.
+      // numbers every widget 1, so the target's Designer is asked; also when the export says nothing of its author.
       let locked = null;
       try { locked = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8').replace(/^\uFEFF/, '')); locked = locked?.settings?.locked ?? locked?.solution?.settings?.locked ?? null; } catch { locked = null; }
       const checkedTemplates = files.filter((path) => /^processor\/entities\/[^/]+\/template\/[^/]+\.json$/.test(path) && now[path])
         .map((path) => ({ namespace: path.split('/')[2], code: path.split('/').at(-1).replace(/\.json$/, '') }));
       let pins = [];
-      if (locked === false && checkedTemplates.length) {
+      if (locked !== true && checkedTemplates.length) {
         const email = env[`ELMA_${target.name}_ADMIN_EMAIL`], password = env[`ELMA_${target.name}_ADMIN_PASSWORD`];
         if (typeof email !== 'string' || !email || typeof password !== 'string' || !password) pins = [`no ${target.name} administrator sign-in in this run, so the form versions of ${checkedTemplates.length} process(es) were not checked`];
         else {
