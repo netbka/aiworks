@@ -59,7 +59,9 @@ test('a bound form is compiled and published with the same exported fields, neve
     const result = await publishWidget(await signedIn(elma), source(code), { comment: 'bound' });
     assert.equal(result.readback, 'match');
     const calls = elma.requests.filter((r) => r.path === '/api/widgets/compile' || r.method === 'PUT');
-    assert.deepEqual(calls.map((r) => r.body.dataFields), [fields, fields]);
+    assert.deepEqual(calls.map((r) => r.body.dataFields), [fields, fields, fields]);
+    assert.equal(Object.hasOwn(calls[0].body, 'id'), false);
+    assert.equal(calls[1].body.id, elma.state.widgets[`${NS}/${code}`].__id);
   }
 });
 
@@ -117,6 +119,20 @@ test('a widget is not written over a draft, a compile error or a lock someone ho
   const rpc = await run('d');
   assert.deepEqual(rpc.errors, ["/client.ts Property 'missing' does not exist on type 'RPCMethodList$server'."]);
   assert.equal(elma.requests.filter((request) => request.method === 'PUT').length, 0, 'nothing written');
+  // A new form used to leave a draft behind on a compile error and block the next transfer.
+  const requestsBefore = elma.requests.length;
+  const note = {};
+  const rejected = await publishWidget({
+    async call(method, path, ...args) {
+      if (path === '/api/widgets/compile') return { status: 200, json: { errors: null, serverErrors: [{ desc: 'missing field' }] } };
+      return session.call(method, path, ...args);
+    }
+  }, sourceWidget(dir, objectName(`${NS}/e`)), { comment: 'preflight', note });
+  assert.equal(rejected.status, 'failed');
+  assert.equal(rejected.created, false);
+  assert.equal(note.writing, undefined);
+  assert.deepEqual(elma.requests.slice(requestsBefore).map(({ method }) => method), ['GET']);
+  assert.equal(elma.state.widgets[`${NS}/e`], undefined);
   const created = await run('e');
   assert.deepEqual({ status: created.status, created: created.created, readback: created.readback }, { status: 'published', created: true, readback: 'match' });
   elma.state.mutate = (kind, key, stored) => { stored.descriptor = { ...stored.descriptor, fields: [{ code: 'added' }] }; };

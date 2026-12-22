@@ -171,8 +171,8 @@ function compileErrors(body, descriptor) {
 }
 
 /**
- * Publishes one widget of the source export on the target as the Designer does. Creates it first when the target has
- * none. Refuses a target widget with an unpublished draft (someone edits it). Returns the result with the versions
+ * Publishes one widget of the source export on the target as the Designer does. Checks a missing widget before
+ * creating it. Refuses a target widget with an unpublished draft (someone edits it). Returns the result with the versions
  * before and after and whether the target's descriptor now equals the source's (`readback`). `note` is filled as it
  * goes ({ before, writing }), so a caller that catches a throw can still name the version to roll back to.
  */
@@ -181,7 +181,23 @@ export async function publishWidget(session, source, { comment, note = {} }) {
   const path = `/api/widgets/get/${encodeURIComponent(name.namespace)}/${encodeURIComponent(name.code)}`;
   const want = digest(source.descriptor);
   let before = await session.call('GET', path), created = false;
+  const { dataFields } = source;
+  async function check(id, suffix) {
+    const compiled = await session.call('POST', '/api/widgets/compile', { namespace: name.namespace,
+      ...(id === undefined ? {} : { id }), descriptor: source.descriptor, dataFields, withWarnings: true });
+    const body = compiled.json;
+    const diagnostics = (value) => value === null || Array.isArray(value);
+    if (compiled.status !== 200 || !diagnostics(body?.errors) || !diagnostics(body?.serverErrors)) {
+      return failed(name, 'widget', `compiling it on the target failed (HTTP ${compiled.status}); ${suffix}`, { created });
+    }
+    const errors = compileErrors(body, source.descriptor);
+    if (errors.length) return failed(name, 'widget', `it does not compile on the target; ${suffix}`, { created, errors: errors.slice(0, 20) });
+    return null;
+  }
   if (before.status === 404) {
+    // Create persists an empty draft. Reject broken scripts and missing bindings before that first write.
+    const problem = await check(undefined, 'nothing was written.');
+    if (problem) return problem;
     const { runtime, version, __deletedAt, ...seed } = source.entity;
     note.writing = true;
     const made = await session.call('POST', '/api/widgets/create', { ...seed, draft: true,
@@ -198,11 +214,9 @@ export async function publishWidget(session, source, { comment, note = {} }) {
   note.before = created ? null : current.version;
   if (!created && current.draft === true) return failed(name, 'widget', `the target holds an unpublished draft of it (version ${current.version}): someone edits it, or an earlier call created it and stopped; nothing was written`);
   if (!created && digest(current.descriptor) === want) return { object: `${name.namespace}/${name.code}`, kind: 'widget', status: 'same', version: current.version };
-  const { dataFields } = source;
-  const compiled = await session.call('POST', '/api/widgets/compile', { namespace: name.namespace, id: current.__id, descriptor: source.descriptor, dataFields, withWarnings: true });
-  if (compiled.status !== 200 || !compiled.json || typeof compiled.json !== 'object') return failed(name, 'widget', `compiling it on the target failed (${brief(compiled)}); nothing was written.${leftDraft}`, { created });
-  const errors = compileErrors(compiled.json, source.descriptor);
-  if (errors.length) return failed(name, 'widget', `it does not compile on the target; nothing was written.${leftDraft}`, { created, errors: errors.slice(0, 20) });
+  // Check again with the real ID: the server also resolves dependencies against the stored widget.
+  const problem = await check(current.__id, created ? `nothing was published.${leftDraft}` : 'nothing was written.');
+  if (problem) return problem;
   note.writing = true;
   const held = await underLock(session, `/api/widgets/${current.__id}`, (hash) => session.call('PUT', `/api/widgets/${current.__id}`, { draft: false, descriptor: source.descriptor, comment,
     hidden: source.entity.hidden ?? current.hidden ?? false, dataFields, withWarnings: true, unpublishOldVersions: false }, { 'Lock-Hash': hash }));
