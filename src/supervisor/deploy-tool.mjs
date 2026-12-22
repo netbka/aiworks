@@ -18,9 +18,11 @@ import { appendFileSync, cpSync, existsSync, lstatSync, mkdirSync, openSync, clo
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { ALLOW_PROD, cutSecrets, DEPLOY_ENV_KEY, hostOrigin, secretsOf } from './deploy-env.mjs';
+import { designerSession, objectName, publishTemplate, publishWidget, semanticHashes, sourceTemplate, sourceWidget, templatePath,
+  widgetPaths } from './designer-publish.mjs';
 
 export const DEPLOY_SERVER = 'aiworks_deploy';
-export const DEPLOY_TOOLS = ['export_solution', 'unpack', 'pack', 'list_files', 'read_file', 'write_file', 'copy', 'compare', 'deploy', 'verify_transfer'];
+export const DEPLOY_TOOLS = ['export_solution', 'unpack', 'pack', 'list_files', 'read_file', 'write_file', 'copy', 'compare', 'deploy', 'designer_publish', 'verify_transfer'];
 const SCRIPT = fileURLToPath(import.meta.url);
 const CODE = /^[A-Za-z0-9_]{1,64}$/;
 const TOKEN_MARK = /^\[solution-token:([a-f0-9]{16})\]$/;
@@ -80,6 +82,7 @@ export function deployToolPrompt(spec, available) {
     'Take a fresh export of the target\'s Solution, replace in it only the objects the packet changes (taken from a fresh export of the source server), pack it and deploy that archive. ' +
     'The tools hold the server credentials; you never see or need them. Every export and deploy is recorded. In the report name each deploy: server, Solution, archive sha256, exit code and the command\'s result lines. ' +
     'After the last change of a Solution call verify_transfer with every file or folder of it that the packet transfers: the program takes a fresh export of the target and compares it with the source, so do not export and compare again yourself. Put its result in the report. ' +
+    'A Solution the target holds as its author (its export says settings.locked: false) takes no changed form or process by deploy: deploy the rest (fields, new objects), then publish the changed and new forms, screens and widgets, and after them the processes, with designer_publish from the source export folder; it pins each process\'s forms to the target\'s own versions. ' +
     'Exit code 0 is not acceptance: check the change on the pages afterwards.\n';
 }
 
@@ -182,9 +185,9 @@ function runChild(argv, { cwd, env, timeoutMs }) {
 
 /**
  * The deploy tools of one run. `config` is the run's deploy-tool.json; `env` the server's inherited environment (the
- * implementer's, with the resolved deploy values). Each tool returns plain data, its text already cut of every value.
+ * implementer's, with the resolved deploy values); `fetchImpl` what designer_publish reaches its server with (tests). Each tool returns plain data, its text already cut of every value.
  */
-export function createDeployTools(config, env = process.env) {
+export function createDeployTools(config, env = process.env, { fetchImpl = fetch } = {}) {
   const { scratch, state, runId, home, node, elmaWorktree, elmaTaskId, packer: packerSettings } = config;
   const tokensFile = join(state, 'solution-tokens.json');
   const eventsFile = join(state, 'events.jsonl');
@@ -310,14 +313,21 @@ export function createDeployTools(config, env = process.env) {
     } catch { return null; }
     finally { for (const path of [copy, work, archive].filter(Boolean)) rmSync(path, { recursive: true, force: true }); }
   };
-  const recordExport = async (tier, code, out) => {
+  // The real packer writes the flag under `solution.settings` (wiki package 164, 22.12.2026: TEST, PROD and DEV2 all say
+  // locked: false there), an older form at the root's `settings`; reading only the root left every server unknown.
+  const recordExport = async (tier, code, out, dir) => {
     let locked = null;
-    try { locked = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8').replace(/^﻿/, ''))?.settings?.locked ?? null; } catch { locked = null; }
-    const files = await roundTrip(out, treeHashes);
+    try {
+      const data = JSON.parse(readFileSync(join(out, 'package.json'), 'utf8').replace(/^﻿/, ''));
+      locked = data?.settings?.locked ?? data?.solution?.settings?.locked ?? null;
+    } catch { locked = null; }
+    const raw = treeHashes(out);
+    const back = await roundTrip(out, (folder) => { const hashes = treeHashes(folder); return { hashes, semantic: semanticHashes(folder, Object.keys(hashes)) }; });
+    const files = back?.hashes ?? null;
     const widgets = files && Object.fromEntries(Object.entries(files).filter(([path]) => path.startsWith('widgets/')));
     const key = `${tier}:${code}`, first = readFirst();
     if (!(key in first)) writeFileSync(firstFile, JSON.stringify({ ...first, [key]: files }));
-    writeExport(key, { locked, widgets, files });
+    writeExport(key, { locked, widgets, files, semantic: back?.semantic ?? null, dir, raw });
   };
   // Per `${tier}:${code}`: the files of this run's last deploy and what its deploys changed on the server.
   const deploysFile = join(state, 'deploys.json');
@@ -343,7 +353,7 @@ export function createDeployTools(config, env = process.env) {
     try {
       // Read-only: the packer's export only. Its host and token reach this child alone, by its own variables.
       run = await packageOutput(dir, (out) => packer(['export', 'solution', `--code=${code}`, `--out=${out}`, '--allow-deps', '--dts=false'],
-        { [packerSettings.hostEnv]: source.origin, [packerSettings.tokenEnv]: source.token }), (out) => recordExport(tier, code, out));
+        { [packerSettings.hostEnv]: source.origin, [packerSettings.tokenEnv]: source.token }), (out) => recordExport(tier, code, out, dir));
     } finally {
       event({ id, phase: 'end', tool: 'export_solution', server: tier, origin: source.origin, code, exitCode: run?.code ?? null });
     }
@@ -479,6 +489,7 @@ export function createDeployTools(config, env = process.env) {
 
   let deploying = 0;
   async function deploy({ server: tier, archive }) {
+    if (designing) throw refusal('A designer_publish is running: deploy after it ends.');
     deploying += 1;
     try { return await importArchive({ server: tier, archive }); } finally { deploying -= 1; }
   }
@@ -521,14 +532,20 @@ export function createDeployTools(config, env = process.env) {
         // source (DEV2 is the author of what it built) or be edited. Without an export of the target, an archive that says
         // locked: false is held to the same rule.
         const key = `${tier}:${solution}`, recorded = readExports()[key] ?? null;
-        if (recorded ? recorded.locked === false : manifest?.settings?.locked === false) {
+        if (recorded ? recorded.locked === false : (manifest?.settings?.locked ?? manifest?.solution?.settings?.locked) === false) {
           if (!recorded?.widgets) throw refusal(`${tier.toUpperCase()} may hold ${solution} as its author (settings.locked: false): export it from ${tier} with export_solution first, so the deploy can tell its forms and widgets apart.`);
           const before = recorded.widgets, now = widgetHashes(unpacked);
           const changed = [...new Set([...Object.keys(now), ...Object.keys(before)])].filter((path) => now[path] !== before[path]).sort();
-          if (changed.length) {
+          // Wiki package 164 (22.12.2026): an imported process keeps the source server's form version numbers, which on the
+          // author name another (older) form or none; a process the target already holds is published with designer_publish.
+          const templates = Object.keys(sent).filter((path) => /^processor\/entities\/[^/]+\/template\/[^/]+\.json$/.test(path)
+            && recorded.files?.[path] && sent[path] !== recorded.files[path]).sort();
+          if (changed.length || templates.length) {
             // After a change in the Designer the record is out of date: the next deploy needs a fresh export of the target.
             writeExport(key, null);
-            throw refusal(`${tier.toUpperCase()} holds ${solution} as its author (settings.locked: false): the import refuses a changed form or widget there («collision») or skips it silently. Change these in the Designer on ${tier.toUpperCase()}, not by deploy, then export ${tier} again before any deploy: ${changed.slice(0, 8).join(', ')}${changed.length > 8 ? ` and ${changed.length - 8} more` : ''}.`);
+            const all = [...changed, ...templates];
+            throw refusal(`${tier.toUpperCase()} holds ${solution} as its author (settings.locked: false): the import refuses a changed form or widget there («collision») or skips it silently, and an imported process pins its forms to the source's version numbers. ` +
+              `Publish these with designer_publish (or in the Designer on ${tier.toUpperCase()}), not by deploy: leave them out of the archive, then export ${tier} again before any deploy: ${all.slice(0, 8).join(', ')}${all.length > 8 ? ` and ${all.length - 8} more` : ''}.`);
           }
         }
         // elma-dev deploys elma-development/elma/solutions/<code> from a clean, committed tree; the package's solution token
@@ -587,6 +604,76 @@ export function createDeployTools(config, env = process.env) {
       ...(changed ? { changedOnServer: { count: changed.length, files: changed.slice(0, MAX_NAMED) } } : {}), output: tail(run.output) };
   }
 
+  // Per `${tier}:${code}`: the export paths of what designer_publish wrote or found equal, for verify_transfer.
+  const designerFile = join(state, 'designer.json');
+  const readDesigner = () => { try { return JSON.parse(readFileSync(designerFile, 'utf8')); } catch { return {}; } };
+  let designing = 0;
+
+  /**
+   * Publishes forms, screens and process templates of this run's export of the source server on the target the way the
+   * Designer does (designer-publish.mjs), signed in as the target's administrator. Widgets first, then processes; the
+   * first failure stops the call and is named. The source folder must be exactly as export_solution wrote it.
+   */
+  async function designerPublish({ server: tier, source: from, code, dir, widgets = [], processes = [], comment }) {
+    if (!['test', 'prod'].includes(tier)) throw refusal('server is test or prod.');
+    if (!['dev2', 'test'].includes(from) || from === tier) throw refusal('source is another server: dev2 or test.');
+    if (!CODE.test(code ?? '')) throw refusal('code is a Solution code: letters, digits and _.');
+    if (tier === 'prod' && env[ALLOW_PROD] !== 'true') throw refusal('PROD is not allowed in this run (DEPLOY_ALLOW_PROD is not set for it).');
+    if (typeof comment !== 'string' || !comment.trim() || comment.length > 500) throw refusal('comment is the version comment: 1 to 500 characters.');
+    const names = (list, kind) => list.map((item) => objectName(item) ?? (() => { throw refusal(`${kind} are namespace/code, like contract_management.contracts/create_form.`); })());
+    const widgetNames = names(widgets, 'widgets'), processNames = names(processes, 'processes');
+    if (!widgetNames.length && !processNames.length) throw refusal('Name at least one widget or process.');
+    const recorded = readExports()[`${from}:${code}`];
+    if (!recorded?.raw || recorded.dir !== dir) throw refusal(`Export ${code} from ${from} into ${dir} with export_solution first: only that export is published.`);
+    const folder = confined(scratch, dir);
+    const edited = existsSync(folder) ? differing(treeHashes(folder), recorded.raw) : ['(the folder is gone)'];
+    if (edited.length) throw refusal(`${dir} changed after export_solution wrote it (${edited.slice(0, 5).join(', ')}): export ${from} again into a new folder.`);
+    const sources = widgetNames.map((name) => sourceWidget(folder, name) ?? (() => { throw refusal(`${name.namespace}/${name.code} is not a widget of the ${from} export.`); })());
+    const templates = processNames.map((name) => sourceTemplate(folder, name) ?? (() => { throw refusal(`${name.namespace}/${name.code} is not a process of the ${from} export.`); })());
+    const target = server(tier);
+    const email = env[`ELMA_${target.name}_ADMIN_EMAIL`], password = env[`ELMA_${target.name}_ADMIN_PASSWORD`];
+    if (typeof email !== 'string' || !email || typeof password !== 'string' || !password) throw refusal(`This run has no ${target.name} administrator sign-in (ELMA_${target.name}_ADMIN_EMAIL and ELMA_${target.name}_ADMIN_PASSWORD).`);
+    if (designing || deploying) throw refusal('Another designer_publish or a deploy is running: call it after that ends.');
+    designing += 1;
+    const id = started({ tool: 'designer_publish', server: tier, origin: target.origin, code, objects: sources.length + templates.length });
+    const results = [];
+    let session = null;
+    try {
+      session = await designerSession({ origin: target.origin, email, password, fetchImpl });
+      for (const item of sources) {
+        results.push(await publishWidget(session, item, { comment }));
+        if (results.at(-1).status === 'failed') break;
+      }
+      if (!results.some((item) => item.status === 'failed')) {
+        for (const item of templates) {
+          results.push(await publishTemplate(session, item, { comment, sourceDir: folder }));
+          if (results.at(-1).status === 'failed') break;
+        }
+      }
+    } catch (error) {
+      results.push({ status: 'failed', reason: error?.refusal ? error.message : `the call failed: ${String(error?.message ?? error).slice(0, 300)}` });
+    } finally {
+      await session?.close();
+      designing -= 1;
+      const good = (item) => item.status === 'same' || (item.status === 'published' && item.readback === 'match');
+      const done = results.filter(good);
+      // What verify_transfer then compares as the Designer leaves it (see semanticHashes), whatever later calls add.
+      const paths = [...sources.filter((item) => done.some((r) => r.object === `${item.namespace}/${item.code}`)).flatMap((item) => [...widgetPaths(item), 'widgets/manifest.json']),
+        ...templates.filter((item) => done.some((r) => r.object === `${item.namespace}/${item.code}`)).map((item) => templatePath(item))];
+      const all = readDesigner(), key = `${tier}:${code}`;
+      all[key] = [...new Set([...(all[key] ?? []), ...paths])].sort();
+      writeFileSync(designerFile, JSON.stringify(all));
+      const readback = results.length === sources.length + templates.length && results.every(good) ? 'match' : results.some((item) => item.status === 'failed') ? 'failed' : 'differs';
+      event({ id, phase: 'end', tool: 'designer_publish', server: tier, origin: target.origin, code, readback,
+        published: results.filter((item) => item.status === 'published').length, same: results.filter((item) => item.status === 'same').length,
+        failed: results.filter((item) => item.status === 'failed').length });
+    }
+    const readback = results.length === sources.length + templates.length && results.every((item) => item.status === 'same' || (item.status === 'published' && item.readback === 'match'));
+    return JSON.parse(cut(JSON.stringify({ server: tier, source: from, code, readback: readback ? 'match' : 'not proved', results,
+      ...(results.length < sources.length + templates.length ? { notAttempted: [...widgets, ...processes].slice(results.length) } : {}),
+      note: 'Rollback: each result names the version before; restore it in the Designer\'s history. After the last write call verify_transfer.' })));
+  }
+
   /**
    * Whether the target now holds the transferred files exactly as the source does: a fresh export of the target, compared by
    * this program with the source's export of this run (both as the packer gives them back). `paths` are the files or folders
@@ -598,8 +685,9 @@ export function createDeployTools(config, env = process.env) {
     if (!['test', 'prod'].includes(tier)) throw refusal('server is test or prod.');
     if (!['dev2', 'test', 'prod'].includes(from) || from === tier) throw refusal('source is another server: dev2, test or prod.');
     if (!CODE.test(code ?? '')) throw refusal('code is a Solution code: letters, digits and _.');
-    if (deploying) throw refusal('A deploy is running: call verify_transfer after it ends.');
-    const target = server(tier), origin = readExports()[`${from}:${code}`]?.files;
+    if (deploying || designing) throw refusal('A deploy or designer_publish is running: call verify_transfer after it ends.');
+    const exported = readExports()[`${from}:${code}`];
+    const target = server(tier), origin = exported?.files;
     if (!origin) throw refusal(`Export ${code} from ${from} with export_solution first: it is compared with that export.`);
     const sent = readDeploys()[`${tier}:${code}`] ?? null;
     const id = started({ tool: 'verify_transfer', server: tier, origin: target.origin, code });
@@ -610,25 +698,31 @@ export function createDeployTools(config, env = process.env) {
       run = await packer(['export', 'solution', `--code=${code}`, `--out=${out}`, '--allow-deps', '--dts=false'],
         { [packerSettings.hostEnv]: target.origin, [packerSettings.tokenEnv]: target.token });
       secure(out);
-      const now = run.code === 0 ? await roundTrip(out, treeHashes) : null;
+      const back = run.code === 0 ? await roundTrip(out, (folder) => { const hashes = treeHashes(folder); return { hashes, semantic: semanticHashes(folder, Object.keys(hashes)) }; }) : null;
+      const now = back?.hashes ?? null;
       if (!now) return { server: tier, source: from, code, matches: false, reason: 'The fresh export of the target could not be read.', exitCode: run.code, output: tail(run.output) };
       const wanted = paths.map((path) => path.replaceAll('\\', '/').replace(/^\.?\//, '').replace(/\/+$/, ''));
       const within = (path, root) => path === root || path.startsWith(`${root}/`);
       const all = [...new Set([...Object.keys(origin), ...Object.keys(now)])];
       const unknown = wanted.filter((root) => !all.some((path) => within(path, root)));
       const asked = all.filter((path) => wanted.some((root) => within(path, root)));
-      const files = [...new Set([...asked, ...(sent?.before ? differing(now, sent.before) : [])])].sort();
+      // What designer_publish wrote is compared as the Designer leaves it (semanticHashes): each server compiles its own
+      // scripts, numbers its own versions and keeps its own history marks.
+      const designed = new Set(readDesigner()[`${tier}:${code}`] ?? []);
+      const before = sent ? sent.before : designed.size ? readFirst()[`${tier}:${code}`] ?? null : null;
+      const same = (path) => now[path] === origin[path] || (designed.has(path) && Boolean(back.semantic[path]) && back.semantic[path] === exported.semantic?.[path]);
+      const files = [...new Set([...asked, ...(before ? differing(now, before) : [])])].sort();
       checked = files.length;
-      const unlike = files.filter((path) => now[path] !== origin[path] && !(isManifest(path) && now[path] && now[path] === sent?.files[path]));
-      const lost = sent ? Object.keys(sent.files).filter((path) => now[path] !== sent.files[path]).sort() : [];
-      const others = differing(now, origin).filter((path) => !files.includes(path));
-      // Without the target's export before the deploy nobody can say what the import changed, so nothing is proved.
-      const unmeasured = Boolean(sent) && !sent.before;
+      const unlike = files.filter((path) => !same(path) && !(isManifest(path) && now[path] && now[path] === sent?.files[path]));
+      const lost = sent ? Object.keys(sent.files).filter((path) => now[path] !== sent.files[path] && !designed.has(path)).sort() : [];
+      const others = differing(now, origin).filter((path) => !files.includes(path) && !same(path));
+      // Without the target's export before the first write nobody can say what the writes changed, so nothing is proved.
+      const unmeasured = (Boolean(sent) || designed.size > 0) && !before;
       const matches = files.length > 0 && !unlike.length && !unknown.length && !lost.length && !unmeasured;
       readback = matches ? 'match' : 'differs';
       const name = (list) => ({ count: list.length, files: list.slice(0, MAX_NAMED) });
       return { server: tier, source: from, code, matches, checked: name(files), differsFromSource: name(unlike), notAsDeployed: name(lost), unknownPaths: unknown,
-        ...(unmeasured ? { reason: `${tier} was not exported before this run's first deploy, so what the import changed is unknown. This stays so for the run: report it.` } : {}),
+        ...(unmeasured ? { reason: `${tier} was not exported before this run's first deploy or designer_publish, so what they changed is unknown. This stays so for the run: report it.` } : {}),
         otherDifferences: { ...name(others), note: 'Not transferred: name in the report any of these the packet asked for.' } };
     } finally {
       rmSync(out, { recursive: true, force: true });
@@ -636,7 +730,8 @@ export function createDeployTools(config, env = process.env) {
     }
   }
 
-  return { export_solution: exportSolution, unpack, pack, list_files: listFiles, read_file: readFile, write_file: writeFile, copy, compare, deploy, verify_transfer: verifyTransfer, cut };
+  return { export_solution: exportSolution, unpack, pack, list_files: listFiles, read_file: readFile, write_file: writeFile, copy, compare, deploy,
+    designer_publish: designerPublish, verify_transfer: verifyTransfer, cut };
 }
 
 /**
@@ -651,7 +746,7 @@ export function readDeployEvents(runDir) {
   for (const line of text.split('\n').filter(Boolean)) {
     let item;
     try { item = JSON.parse(line); } catch { continue; }
-    if (!['export_solution', 'deploy', 'verify_transfer'].includes(item?.tool) || !['start', 'end'].includes(item.phase)) continue;
+    if (!['export_solution', 'deploy', 'designer_publish', 'verify_transfer'].includes(item?.tool) || !['start', 'end'].includes(item.phase)) continue;
     const key = typeof item.id === 'string' && /^[a-f0-9]{16}$/.test(item.id) ? item.id : `anonymous-${anonymous++}`;
     if (item.phase === 'start' && calls.has(key)) continue;
     calls.set(key, { ...item, interrupted: item.phase === 'start' });
@@ -662,12 +757,14 @@ export function readDeployEvents(runDir) {
     ...(item.tool === 'deploy' ? { archiveSha256: /^[a-f0-9]{64}$/.test(item.archiveSha256 ?? '') ? item.archiveSha256 : null,
       commit: /^[a-f0-9]{40}$/.test(item.commit ?? '') ? item.commit : null, refused: item.refused === true } : {}),
     ...(item.tool === 'verify_transfer' ? { readback: ['match', 'differs'].includes(item.readback) ? item.readback : 'failed', files: Number.isSafeInteger(item.files) ? item.files : 0 } : {}),
+    ...(item.tool === 'designer_publish' ? { readback: ['match', 'differs'].includes(item.readback) ? item.readback : 'failed',
+      ...Object.fromEntries(['published', 'same', 'failed'].map((key) => [key, Number.isSafeInteger(item[key]) ? item[key] : 0])) } : {}),
     at: String(item.at ?? '').slice(0, 40) }));
 }
 
 /**
  * Whether a run's calls prove its transfer without a second worker (web.review "readback"): for every Solution the
- * latest deploy succeeded and the last call on it is a verify_transfer that matched;
+ * latest deploy or designer_publish succeeded and the last call on it is a verify_transfer that matched;
  * every write went to TEST, none was cut short, and no refused deploy left its Solution unnamed. Returns the proofs
  * `[{ code, files, at }]`, or null. Calls in the order they were recorded.
  */
@@ -678,6 +775,11 @@ export function readbackProof(events) {
   for (const item of calls) {
     if (item.tool === 'deploy') {
       if (!item.refused && item.exitCode === 0) imported.add(item.code);
+      else imported.delete(item.code);
+    }
+    // A Designer publication read back equal is a write like a deploy that succeeded; one that failed or differs is not.
+    if (item.tool === 'designer_publish') {
+      if (item.readback === 'match' && !item.interrupted) imported.add(item.code);
       else imported.delete(item.code);
     }
     last.delete(item.code);
@@ -712,6 +814,7 @@ const DESCRIPTIONS = {
   copy: 'Copy a file or folder of the scratch folder to another place in it, replacing what is there.',
   compare: 'Compare two folders (names of the changed files and of those only in one) or two text files (changed lines) of the scratch folder. Use it instead of reading both.',
   deploy: 'Import an archive this run packed (by its name) into the test or prod server through the platform\'s own `elma-dev deploy`, which proves the server and takes a rollback snapshot first. Every call is recorded.',
+  designer_publish: 'Publish forms, screens and process templates of this run\'s export of the source server on the test or prod server the way the Designer does, signed in as its administrator: for a Solution the target holds as its author (settings.locked: false), where the import refuses or skips a changed form and an imported process keeps the source\'s form version numbers. Widgets (namespace/code) are compiled on the target, locked, published and read back; then each process is published with every form pinned to the version the target holds, after its forms were checked to equal the source\'s. A process the target does not hold yet comes by deploy first. Every call is recorded.',
   verify_transfer: 'After the transfer: take a fresh export of the test or prod server and compare the given files or folders of the Solution, and everything this run deployed, with this run\'s export of the source server. Call it last, once per Solution.',
 };
 
@@ -731,6 +834,8 @@ async function serve(configFile) {
     copy: z.strictObject({ from: rel, to: rel }),
     compare: z.strictObject({ a: rel, b: rel }),
     deploy: z.strictObject({ server: z.enum(['test', 'prod']), archive: rel }),
+    designer_publish: z.strictObject({ server: z.enum(['test', 'prod']), source: z.enum(['dev2', 'test']), code: z.string().regex(CODE), dir: rel,
+      widgets: z.array(z.string().min(3).max(200)).max(100).optional(), processes: z.array(z.string().min(3).max(200)).max(50).optional(), comment: z.string().min(1).max(500) }),
     verify_transfer: z.strictObject({ server: z.enum(['test', 'prod']), source: z.enum(['dev2', 'test', 'prod']), code: z.string().regex(CODE), paths: z.array(rel).min(1).max(200) }),
   };
   const create = () => {
@@ -738,7 +843,7 @@ async function serve(configFile) {
     const server = new McpServer({ name: 'aiworks-deploy', version: '1.0.0' }, { capabilities: { tools: {} } });
     for (const name of DEPLOY_TOOLS) {
       server.registerTool(name, { description: DESCRIPTIONS[name], inputSchema: schemas[name],
-        annotations: { readOnlyHint: ['list_files', 'read_file', 'compare', 'verify_transfer'].includes(name), destructiveHint: name === 'deploy', openWorldHint: ['export_solution', 'deploy', 'verify_transfer'].includes(name) } },
+        annotations: { readOnlyHint: ['list_files', 'read_file', 'compare', 'verify_transfer'].includes(name), destructiveHint: ['deploy', 'designer_publish'].includes(name), openWorldHint: ['export_solution', 'deploy', 'designer_publish', 'verify_transfer'].includes(name) } },
       async (args) => {
         try { return { content: [{ type: 'text', text: JSON.stringify(await tools[name](args)) }] }; }
         catch (error) {

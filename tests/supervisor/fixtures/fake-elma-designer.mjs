@@ -1,0 +1,108 @@
+// A stand-in for the platform Designer endpoints designer_publish uses (designer-publish.test.mjs, deploy-tool.test.mjs):
+// sign-in, widgets (get, create, compile, lock, publish) and process templates (list, get, validate, lock, publish,
+// published copy). In memory; synthetic values only; it contacts no server.
+import { randomBytes } from 'node:crypto';
+
+const json = (status, body, headers = {}) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+const clone = (value) => JSON.parse(JSON.stringify(value));
+
+/**
+ * `widgets`: { 'ns/code': { version, draft, descriptor, hidden } }; `templates`: { 'ns/code': { version, draft, process,
+ * context, scripts, settings, manualRun, hideInList, forms } }. `state.compileErrors['ns/code']`, `state.validateErrors`,
+ * `state.held` (a set of ids someone holds locked) and `state.mutate(kind, key, stored)` (a server that changes what it
+ * stores) shape the answers. `requests` lists every call: { method, path, lockHash, body }.
+ */
+export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw-0001', widgets = {}, templates = {} } = {}) {
+  const token = `SYNTH-session-${randomBytes(4).toString('hex')}`;
+  const state = { widgets: {}, templates: {}, published: {}, locks: {}, held: new Set(), compileErrors: {}, validateErrors: [], mutate: null };
+  for (const [key, value] of Object.entries(widgets)) {
+    const [namespace, code] = [key.slice(0, key.lastIndexOf('/')), key.slice(key.lastIndexOf('/') + 1)];
+    state.widgets[key] = { __id: `w-${randomBytes(4).toString('hex')}`, namespace, code, hidden: false, draft: false, ...clone(value) };
+  }
+  for (const [key, value] of Object.entries(templates)) {
+    const [namespace, code] = [key.slice(0, key.lastIndexOf('/')), key.slice(key.lastIndexOf('/') + 1)];
+    const id = `t-${randomBytes(4).toString('hex')}`;
+    state.templates[key] = { __id: id, namespace, code, draft: false, ...clone(value) };
+    state.published[`${id}/${value.version}`] = clone(state.templates[key]);
+  }
+  const requests = [];
+  const widgetById = (id) => Object.values(state.widgets).find((item) => item.__id === id);
+  const templateById = (id) => Object.values(state.templates).find((item) => item.__id === id);
+  const lockFor = (id, hash) => state.locks[id] && state.locks[id] === hash;
+
+  async function fetchImpl(url, options = {}) {
+    const { pathname, searchParams } = new URL(url);
+    const method = (options.method ?? 'GET').toUpperCase();
+    const headers = options.headers ?? {};
+    const body = typeof options.body === 'string' ? JSON.parse(options.body) : undefined;
+    requests.push({ method, path: pathname, lockHash: headers['Lock-Hash'] ?? null, body });
+    if (method === 'POST' && pathname === '/guard/login') {
+      if (body?.email !== email || body?.password !== password) return json(401, { error: 'bad credentials' });
+      return json(200, { token }, { 'set-cookie': `token=${token}; Path=/; HttpOnly` });
+    }
+    if (!String(headers.cookie ?? '').includes(`token=${token}`)) return json(401, { error: 'no session' });
+    if (method === 'POST' && pathname === '/guard/logout') return json(200, {});
+    let m;
+    if (method === 'GET' && (m = /^\/api\/widgets\/get\/([^/]+)\/([^/]+)$/.exec(pathname))) {
+      const item = state.widgets[`${decodeURIComponent(m[1])}/${decodeURIComponent(m[2])}`];
+      return item ? json(200, clone(item)) : json(404, { error: 'not found' });
+    }
+    if (method === 'POST' && pathname === '/api/widgets/create') {
+      const key = `${body.namespace}/${body.code}`;
+      if (state.widgets[key]) return json(409, { error: 'exists' });
+      state.widgets[key] = { __id: `w-${randomBytes(4).toString('hex')}`, namespace: body.namespace, code: body.code, version: 1, draft: true, hidden: body.hidden ?? false, descriptor: clone(body.descriptor) };
+      return json(201, clone(state.widgets[key]));
+    }
+    if (method === 'POST' && pathname === '/api/widgets/compile') {
+      const item = Object.values(state.widgets).find((widget) => widget.__id === body.id);
+      return json(200, { errors: state.compileErrors[`${item?.namespace}/${item?.code}`] ?? null, serverErrors: null, clientScripts: '', serverScripts: '', fnDeclarations: [], serverFnDeclarations: [] });
+    }
+    if ((m = /^\/api\/(widgets|bpm\/templates)\/([^/]+)\/lock$/.exec(pathname))) {
+      const id = m[2];
+      if (!(m[1] === 'widgets' ? widgetById(id) : templateById(id))) return json(404, {});
+      if (method === 'POST') {
+        if (state.held.has(id) || state.locks[id]) return json(409, { error: 'locked' });
+        state.locks[id] = `SYNTH-lock-${randomBytes(6).toString('hex')}`;
+        return json(200, state.locks[id]);
+      }
+      if (method === 'DELETE') { if (!lockFor(id, headers['Lock-Hash'])) return json(409, {}); delete state.locks[id]; return json(200, {}); }
+    }
+    if (method === 'PUT' && (m = /^\/api\/widgets\/([^/]+)$/.exec(pathname))) {
+      const item = widgetById(m[1]);
+      if (!item) return json(404, {});
+      if (!lockFor(item.__id, headers['Lock-Hash'])) return json(409, { error: 'lock' });
+      item.version = item.draft && item.version === 1 && !item.everPublished ? 1 : item.version + 1;
+      item.everPublished = true;
+      item.draft = body.draft;
+      item.descriptor = clone(body.descriptor);
+      item.hidden = body.hidden;
+      state.mutate?.('widget', `${item.namespace}/${item.code}`, item);
+      return json(200, { widget: { version: item.version, draft: item.draft } });
+    }
+    if (method === 'GET' && pathname === '/api/bpm/templates') {
+      const namespace = searchParams.get('namespace');
+      return json(200, { result: Object.values(state.templates).filter((item) => item.namespace === namespace).map(({ __id, code, namespace: ns, version }) => ({ __id, code, namespace: ns, version })) });
+    }
+    if (method === 'PUT' && pathname === '/api/bpm/templates/validate') return json(200, { errors: state.validateErrors });
+    if (method === 'GET' && (m = /^\/api\/bpm\/templates\/public\/([^/]+)\/(\d+)$/.exec(pathname))) {
+      const copy = state.published[`${m[1]}/${m[2]}`];
+      return copy ? json(200, clone(copy)) : json(404, {});
+    }
+    if ((m = /^\/api\/bpm\/templates\/([^/]+)$/.exec(pathname))) {
+      const item = templateById(m[1]);
+      if (!item) return json(404, {});
+      if (method === 'GET') return json(200, clone(item));
+      if (method === 'PUT') {
+        if (!lockFor(item.__id, headers['Lock-Hash'])) return json(409, { error: 'lock' });
+        for (const key of ['process', 'context', 'scripts', 'settings', 'manualRun', 'hideInList', 'forms']) item[key] = clone(body[key]);
+        item.draft = body.draft;
+        item.version += 1;
+        state.mutate?.('process', `${item.namespace}/${item.code}`, item);
+        state.published[`${item.__id}/${item.version}`] = clone(item);
+        return json(202, { version: item.version });
+      }
+    }
+    return json(404, { error: `no fake route ${method} ${pathname}` });
+  }
+  return { fetch: fetchImpl, state, requests, email, password, token };
+}
