@@ -137,7 +137,7 @@ test('a process is not written when the target has none, holds a draft or its ch
   elma.state.validateErrors = [{ level: 'error', message: 'exit without target' }];
   const session = await signedIn(elma);
   const run = (code) => publishTemplate(session, sourceTemplate(dir, objectName(`${NS}/${code}`)), { comment: 'W-477', sourceDir: dir });
-  assert.match((await run('new_process')).reason, /no such process: import it first/);
+  assert.match((await run('new_process')).reason, /no such published process: import it first/);
   assert.match((await run('drafted')).reason, /unpublished draft/);
   const checked = await run('checked');
   assert.match(checked.reason, /check of the scheme failed \(1 error/);

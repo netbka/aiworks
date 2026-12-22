@@ -31,7 +31,7 @@ export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw
   const lockFor = (id, hash) => state.locks[id] && state.locks[id] === hash;
 
   async function fetchImpl(url, options = {}) {
-    const { pathname, searchParams } = new URL(url);
+    const { pathname } = new URL(url);
     const method = (options.method ?? 'GET').toUpperCase();
     const headers = options.headers ?? {};
     const body = typeof options.body === 'string' ? JSON.parse(options.body) : undefined;
@@ -79,9 +79,10 @@ export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw
       state.mutate?.('widget', `${item.namespace}/${item.code}`, item);
       return json(200, { widget: { version: item.version, draft: item.draft } });
     }
-    if (method === 'GET' && pathname === '/api/bpm/templates') {
-      const namespace = searchParams.get('namespace');
-      return json(200, { result: Object.values(state.templates).filter((item) => item.namespace === namespace).map(({ __id, code, namespace: ns, version }) => ({ __id, code, namespace: ns, version })) });
+    if (method === 'GET' && (m = /^\/api\/bpm\/templates\/public\/byCode\/([^/]+)\/([^/]+)$/.exec(pathname))) {
+      const item = state.templates[`${decodeURIComponent(m[1])}/${decodeURIComponent(m[2])}`];
+      const copy = item && state.published[`${item.__id}/${item.version}`];
+      return copy ? json(200, clone(copy)) : json(404, {});
     }
     if (method === 'PUT' && pathname === '/api/bpm/templates/validate') return json(200, { errors: state.validateErrors });
     if (method === 'GET' && (m = /^\/api\/bpm\/templates\/public\/([^/]+)\/(\d+)$/.exec(pathname))) {

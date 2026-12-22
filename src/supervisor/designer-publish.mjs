@@ -162,7 +162,6 @@ export async function publishWidget(session, source, { comment }) {
 const PARTS = ['process', 'context', 'scripts', 'settings', 'manualRun', 'hideInList'];
 const parts = (template) => Object.fromEntries(PARTS.map((key) => [key, template[key] ?? null]));
 const pins = (forms) => Object.fromEntries((forms ?? []).map((form) => [form.code, form.widget?.version ?? null]));
-const listOf = (json) => Array.isArray(json) ? json : Array.isArray(json?.result) ? json.result : Array.isArray(json?.items) ? json.items : [];
 
 /**
  * Publishes one process template of the source export on the target: the same scheme, context, scripts and settings,
@@ -172,13 +171,13 @@ const listOf = (json) => Array.isArray(json) ? json : Array.isArray(json?.result
  */
 export async function publishTemplate(session, source, { comment, sourceDir }) {
   const name = { namespace: source.namespace, code: source.code };
-  const listed = await session.call('GET', `/api/bpm/templates?namespace=${encodeURIComponent(name.namespace)}&size=1000`);
-  if (listed.status !== 200) return failed(name, 'process', `listing the target's processes failed (${brief(listed)})`);
-  const found = listOf(listed.json).filter((item) => item?.code === name.code && (item.namespace ?? name.namespace) === name.namespace);
-  if (found.length !== 1 || typeof found[0].__id !== 'string') {
-    return failed(name, 'process', found.length ? 'the target lists it more than once' : 'the target has no such process: import it first, then publish it here to pin its forms');
+  // The Designer finds a published process by its code; a list by namespace pages its answer.
+  const found = await session.call('GET', `/api/bpm/templates/public/byCode/${encodeURIComponent(name.namespace)}/${encodeURIComponent(name.code)}`);
+  if (found.status === 404) return failed(name, 'process', 'the target has no such published process: import it first, then publish it here to pin its forms');
+  if (found.status !== 200 || typeof found.json?.__id !== 'string' || found.json.code !== name.code || found.json.namespace !== name.namespace) {
+    return failed(name, 'process', `finding it on the target failed (${brief(found)})`);
   }
-  const id = found[0].__id;
+  const id = found.json.__id;
   const before = await session.call('GET', `/api/bpm/templates/${id}`);
   const current = before.json;
   if (before.status !== 200 || current?.__id !== id) return failed(name, 'process', `reading it on the target failed (${brief(before)})`);
