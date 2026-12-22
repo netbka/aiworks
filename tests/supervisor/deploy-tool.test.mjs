@@ -9,6 +9,7 @@ import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createDeployTools, finishDeployTool, readbackProof, readDeployEvents } from '../../src/supervisor/deploy-tool.mjs';
+import { fakeElma } from './fixtures/fake-elma-designer.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const VALUES = { ELMA_TEST_CREDENTIAL_HOST: 'https://test.example.invalid', ELMA_TEST_TOKEN: 'SYNTHtestTOKEN-0001',
@@ -39,7 +40,7 @@ function setup(t) {
     elmaTaskId: 'aiworks-deploy', packer: { command: [process.execPath, join(here, 'fixtures', 'fake-packer.mjs')], hostEnv: 'PACKER_HOST', tokenEnv: 'PACKER_TOKEN' } };
   // Only what a child needs to start, never the host's own deploy names: a host with DEPLOY_ALLOW_PROD set must not matter.
   const base = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^(PATH|PATHEXT|SYSTEMROOT|WINDIR|COMSPEC|TEMP|TMP|HOME|USERPROFILE)$/i.test(key)));
-  const tools = (extra = {}) => createDeployTools(config, { ...base, ...logs, ...VALUES, ...extra });
+  const tools = (extra = {}, options = {}) => createDeployTools(config, { ...base, ...logs, ...VALUES, ...extra }, options);
   return { dir, runDir, state, worktree, scratch, tools, pm: () => lines(logs.FAKE_PM_LOG), elma: () => lines(logs.FAKE_ELMA_LOG) };
 }
 
@@ -290,4 +291,126 @@ test('a comparison is no match when the first deploy was not measured, an object
   const ends = tools.compare({ a: 'lf.txt', b: 'crlf.txt' });
   assert.equal(ends.same, false);
   assert.ok(!JSON.stringify(ends).includes('deploy-scratch'));
+});
+
+// Wiki package 164 (22.12.2026): TEST holds the contracts Solution as its author. Its forms and processes go by
+// designer_publish from this run's DEV2 export, and verify_transfer then proves them as the Designer leaves them.
+const NS = 'app.items';
+const widgetFiles = (label, { version = 1, runtime = 'compiled', history = 'h-1' } = {}) => ({
+  [`widgets/entities/${NS}/create_form`]: JSON.stringify({ namespace: NS, code: 'create_form', __name: 'Создание', version, hidden: false, runtime: { clientScripts: runtime },
+    descriptor: { template: { values: { label } }, clientScripts: 'copy', serverScripts: 'copy' } }),
+  [`widgets/entities/${NS}/create_form.client.ts`]: `// ${label}\n`, [`widgets/entities/${NS}/create_form.server.ts`]: '/* Server scripts module */\n',
+  'widgets/manifest.json': JSON.stringify({ entities: [{ code: 'create_form', namespace: NS, history: [{ version: history }] }] }) });
+const templateFile = (scripts, pin) => ({ [`processor/entities/${NS}/template/handling.json`]: JSON.stringify({ namespace: NS, code: 'handling', process: { items: {} }, context: {},
+  scripts, settings: {}, manualRun: false, hideInList: false, forms: [{ code: 'create_form', widget: { draft: false, deleted: false, version: pin } }] }),
+  [`processor/entities/${NS}/template/handling.ts`]: scripts });
+const authorPackage = { 'package.json': JSON.stringify({ code: 'sample_solution', solution: { code: 'sample_solution', settings: { isAuthor: true, locked: false } } }) };
+
+function designerRig(t) {
+  const rig = setup(t);
+  const stateFile = join(rig.dir, 'servers.json');
+  const hold = (test) => writeFileSync(stateFile, JSON.stringify({ [VALUES.ELMA_DEV2_CREDENTIAL_HOST]: { ...widgetFiles('new'), ...templateFile('run()', 11) },
+    [VALUES.ELMA_TEST_CREDENTIAL_HOST]: { ...authorPackage, ...test } }));
+  hold({ ...widgetFiles('old', { version: 1, history: 'h-test' }), ...templateFile('old()', 8) });
+  const elma = fakeElma({ email: 'admin@test.example.invalid', password: VALUES.ELMA_TEST_ADMIN_PASSWORD,
+    widgets: { [`${NS}/create_form`]: { version: 8, descriptor: { template: { values: { label: 'old' } }, clientScripts: '// old\n', serverScripts: '/* Server scripts module */\n' } } },
+    templates: { [`${NS}/handling`]: { version: 24, process: { items: {} }, context: {}, scripts: 'old()', settings: {}, manualRun: false, hideInList: false,
+      forms: [{ code: 'create_form', widget: { draft: false, deleted: false, version: 8 } }] } } });
+  const tools = rig.tools({ FAKE_PM_STATE: stateFile, ELMA_TEST_ADMIN_EMAIL: 'admin@test.example.invalid' }, { fetchImpl: elma.fetch });
+  const unsigned = rig.tools({ FAKE_PM_STATE: stateFile }, { fetchImpl: elma.fetch });
+  return { ...rig, tools, unsigned, elma, hold };
+}
+const publishArgs = { server: 'test', source: 'dev2', code: 'sample_solution', dir: 'source', widgets: [`${NS}/create_form`], processes: [`${NS}/handling`], comment: 'W-477 TEST' };
+
+test('designer_publish writes forms and processes of the source export on an author target; verify_transfer proves them as the Designer leaves them', async (t) => {
+  const { runDir, tools, elma, hold } = designerRig(t);
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  const result = await tools.designer_publish(publishArgs);
+  assert.equal(result.readback, 'match', JSON.stringify(result));
+  assert.deepEqual(result.results.map((item) => [item.object, item.status, item.version]), [[`${NS}/create_form`, 'published', 9], [`${NS}/handling`, 'published', 25]]);
+  assert.deepEqual(elma.state.templates[`${NS}/handling`].forms.map((form) => form.widget.version), [9], 'DEV2 pinned 11; TEST holds 9');
+  assert.equal(elma.state.widgets[`${NS}/create_form`].descriptor.clientScripts, '// new\n', 'the .ts file is the script');
+  assert.ok(!JSON.stringify(result).includes(VALUES.ELMA_TEST_ADMIN_PASSWORD));
+  // TEST's export now: the same form with its own compiled scripts, number and history, the process with its own pin.
+  hold({ ...widgetFiles('new', { version: 1, runtime: 'test compiled', history: 'h-test-2' }), ...templateFile('run()', 9) });
+  const paths = [`widgets/entities/${NS}/create_form`, `widgets/entities/${NS}/create_form.client.ts`, `processor/entities/${NS}/template/handling.json`];
+  const verified = await tools.verify_transfer({ server: 'test', source: 'dev2', code: 'sample_solution', paths });
+  assert.equal(verified.matches, true, JSON.stringify(verified));
+  const events = readDeployEvents(runDir);
+  assert.deepEqual(events.filter((item) => item.tool === 'designer_publish').map((item) => [item.readback, item.published, item.same, item.failed]), [['match', 2, 0, 0]]);
+  assert.deepEqual(readbackProof(events).map((item) => item.code), ['sample_solution']);
+  // A process whose scripts did not land is no match.
+  hold({ ...widgetFiles('new', { runtime: 'test compiled', history: 'h-test-2' }), ...templateFile('old()', 9) });
+  const differs = await tools.verify_transfer({ server: 'test', source: 'dev2', code: 'sample_solution', paths });
+  assert.equal(differs.matches, false);
+  assert.deepEqual(differs.differsFromSource.files, [`processor/entities/${NS}/template/handling.ts`]);
+  // A process that kept the source's form version is no match either: the target's Designer publishes the form as 9.
+  elma.state.published[`${elma.state.templates[`${NS}/handling`].__id}/${elma.state.templates[`${NS}/handling`].version}`].forms[0].widget.version = 11;
+  hold({ ...widgetFiles('new', { runtime: 'test compiled', history: 'h-test-2' }), ...templateFile('run()', 11) });
+  const pinned = await tools.verify_transfer({ server: 'test', source: 'dev2', code: 'sample_solution', paths });
+  assert.equal(pinned.matches, false, JSON.stringify(pinned));
+  assert.match(pinned.formVersions.problems[0], /handling: form create_form pinned at 11, the target publishes 9/);
+  assert.equal(readbackProof(readDeployEvents(runDir)), null);
+});
+
+test('designer_publish takes only an unedited export of the source, the target\'s administrator sign-in, and PROD only with the permit', async (t) => {
+  const { tools, unsigned, elma } = designerRig(t);
+  await assert.rejects(tools.designer_publish(publishArgs), /Export sample_solution from dev2 into source with export_solution first/);
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await assert.rejects(tools.designer_publish({ ...publishArgs, widgets: ['create_form'] }), /namespace\/code/);
+  await assert.rejects(tools.designer_publish({ ...publishArgs, widgets: [`${NS}/view_form`] }), /not a widget of the dev2 export/);
+  await assert.rejects(tools.designer_publish({ ...publishArgs, server: 'prod' }), /PROD is not allowed in this run/);
+  await assert.rejects(tools.designer_publish({ ...publishArgs, source: 'test' }), /source is another server/);
+  await assert.rejects(tools.designer_publish(publishArgs), /Export sample_solution from test with export_solution before the first designer_publish/);
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  await assert.rejects(unsigned.designer_publish(publishArgs), /no TEST administrator sign-in \(ELMA_TEST_ADMIN_EMAIL and ELMA_TEST_ADMIN_PASSWORD\)/);
+  tools.write_file({ path: `source/widgets/entities/${NS}/create_form.client.ts`, content: '// typed by the worker\n' });
+  await assert.rejects(tools.designer_publish(publishArgs), /changed after export_solution wrote it/);
+  assert.equal(elma.requests.length, 0, 'no call reached the server');
+});
+
+test('verify_transfer compares each form of a checked process with the source, and a process the Designer cannot find is no match', async (t) => {
+  const { tools, elma, hold } = designerRig(t);
+  // TEST's Designer already publishes the source's form (version 8), but TEST's export says otherwise; it never changes in
+  // the run, so only the process brings it into the comparison.
+  elma.state.widgets[`${NS}/create_form`].descriptor = { template: { values: { label: 'new' } }, clientScripts: '// new\n', serverScripts: '/* Server scripts module */\n' };
+  hold({ ...widgetFiles('stale', { version: 1, history: 'h-test' }), ...templateFile('old()', 8) });
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  const result = await tools.designer_publish({ ...publishArgs, widgets: [] });
+  assert.equal(result.readback, 'match', JSON.stringify(result));
+  hold({ ...widgetFiles('stale', { version: 1, history: 'h-test' }), ...templateFile('run()', 8) });
+  const paths = [`processor/entities/${NS}/template/handling.json`];
+  const coincident = await tools.verify_transfer({ server: 'test', source: 'dev2', code: 'sample_solution', paths });
+  assert.equal(coincident.matches, false, 'the pin is right by number, the form is not the source\'s');
+  assert.ok(coincident.differsFromSource.files.includes(`widgets/entities/${NS}/create_form`), JSON.stringify(coincident));
+  // The form as the source has it (the history mark stays: nobody published it in this run).
+  hold({ ...widgetFiles('new', { version: 1, runtime: 'test compiled', history: 'h-test' }), ...templateFile('run()', 8) });
+  const fixed = await tools.verify_transfer({ server: "test", source: "dev2", code: "sample_solution", paths });
+  assert.equal(fixed.matches, true, JSON.stringify(fixed));
+  delete elma.state.templates[`${NS}/handling`];
+  const missing = await tools.verify_transfer({ server: 'test', source: 'dev2', code: 'sample_solution', paths });
+  assert.equal(missing.matches, false);
+  assert.match(missing.formVersions.problems[0], /handling: in the export, but the target's Designer publishes no version of it/);
+});
+
+test('designer_publish refuses a target that only installed the Solution', async (t) => {
+  const { tools, elma, hold } = designerRig(t);
+  hold({ 'package.json': JSON.stringify({ code: 'sample_solution', solution: { code: 'sample_solution', settings: { isAuthor: false, locked: true } } }), ...widgetFiles('old', { version: 1 }) });
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  await assert.rejects(tools.designer_publish(publishArgs), /TEST does not hold sample_solution as its author \(settings\.locked is true/);
+  assert.equal(elma.requests.length, 0);
+});
+
+test('an author target takes no changed process by deploy: it is named for designer_publish', async (t) => {
+  const { tools, elma } = designerRig(t);
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  tools.copy({ from: `source/processor/entities/${NS}/template/handling.json`, to: `target/processor/entities/${NS}/template/handling.json` });
+  await tools.pack({ dir: 'target', archive: 'process.e365' });
+  await assert.rejects(tools.deploy({ server: 'test', archive: 'process.e365' }),
+    /settings\.locked: false[\s\S]*designer_publish[\s\S]*processor\/entities\/app\.items\/template\/handling\.json/);
+  assert.equal(elma.requests.length, 0);
 });
