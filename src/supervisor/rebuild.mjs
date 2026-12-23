@@ -4,7 +4,8 @@
 // installs the exact trusted revision with its locked dependencies, checks it, starts it, compares the preserved state
 // and resumes only the campaigns this invocation paused, under their identical registered declaration.
 // Every step is recorded in a private state file under <data>/rebuild before or after it acts, so running the same
-// command again after a failure or a crash continues from the first step not finished, never repeats one that finished,
+// command again after a failure or a crash continues from the first step not finished, never repeats one that finished
+// (except after a restore that failed once the previous runtime was started again: then it stops and backs up afresh),
 // and never resumes a campaign it did not pause. External commands come from `services` (scripts/supervisor/rebuild.mjs
 // runs them hidden through ProcessStartInfo); this module only reads and writes the store and the private files.
 // A failure after the supervisor was stopped never leaves it stopped (AW-027): the runtime that ran before is put back and
@@ -416,26 +417,47 @@ export async function rebuild(options, services) {
    * under the previous revision; and the campaigns this rebuild paused are resumed. The state is filed away as
    * 'rolled-back', so the next `npm run rebuild` starts afresh. The error it returns names what failed and what was
    * restored (`restored: true`).
-   * Only when a step of the restore fails too does the supervisor stay stopped (`restored: false`): the campaigns keep
-   * their pause, since nothing would run them, the state file stays so the same command continues towards the target,
-   * and the farm watch (farm-watch.mjs) tells the owner within the hour.
+   * When a step of the restore fails too (`restored: false`), the campaigns keep their pause, the state file stays, and
+   * its phase is the step the same command can continue from in the state the restore really left:
+   *   'installed'  stopping the new runtime failed: it stays installed, and the command starts it again;
+   *   'backed-up'  putting the previous revision back failed: STOP is in place, and the command installs the target again;
+   *   'draining'   the previous runtime is whole but its start failed or no supervisor took the campaigns: that start
+   *                may have removed STOP and enabled the tasks, and deploy.ps1 installs nothing without STOP, so the
+   *                command stops first, backs up again and goes on from there.
+   * The error says which of these it is, and the farm watch (farm-watch.mjs) tells the owner within the hour.
    */
   async function restore(failure) {
     const cause = failure instanceof RebuildError ? failure : new RebuildError('REBUILD_FAILED', `the rebuild failed: ${failure?.message ?? failure}`);
     const previous = state.previousRuntime;
+    const short = (sha) => String(sha).slice(0, 12);
     log(`failed: ${cause.message}`);
-    log(`restoring the state before the rebuild (runtime ${String(previous).slice(0, 12)})`);
-    const notRestored = (step, detail) => Object.assign(new RebuildError(cause.code, `${cause.message}. Restoring the previous runtime failed too (${step}: ${detail}), so THE SUPERVISOR IS STOPPED and the campaigns this rebuild paused stay paused. Fix the cause and run npm run rebuild again: it continues from the step it stopped at`), { restored: false });
+    log(`restoring the state before the rebuild (runtime ${short(previous)})`);
+    // What a failed restore leaves and what the same command does next, kept in step with the phase saved below.
+    let left = `the new runtime ${short(state.target)} stays installed, and its supervisor may be running or stopped`;
+    let next = `it starts ${short(state.target)} again`;
+    const notRestored = (step, detail) => {
+      log(`not restored (${step}: ${detail}); the state file keeps phase '${state.phase}'`);
+      return Object.assign(new RebuildError(cause.code, `${cause.message}. Putting back what ran before failed too (${step}: ${detail}): ${left}. The campaigns this rebuild paused stay paused. Fix the cause and run npm run rebuild again: ${next}`), { restored: false });
+    };
     try {
       // The new runtime may be running once its start was tried, and the runtime may be half replaced once its install began.
       const started = reached('installed');
       const replaced = started || state.installStarted === true;
+      const stopped = 'THE SUPERVISOR IS STOPPED: STOP is in place and its tasks are disabled';
+      const reinstall = `it installs ${short(state.target)} again and goes on`;
+      if (!started) {
+        left = reached('stopped') ? stopped : `the runtime ${short(previous)} is untouched, and the supervisor may be stopped or still running`;
+        next = replaced ? reinstall : 'it goes on from the step it stopped at';
+      }
+      // Without the revision that ran before there is nothing to put back: a new runtime that may be running is left alone.
+      if (replaced && !SHA.test(previous ?? '')) return notRestored('previous revision', 'the rebuild did not record the revision that ran before');
       if (started) {
         const stop = await maintain('Stop');
         if (stop.exitCode !== 0) return notRestored('deploy.ps1 -Step Stop', `exit ${stop.exitCode}: ${tail(stop.stderr).trim()}`);
+        left = stopped;
+        next = reinstall;
       }
       if (replaced) {
-        if (!SHA.test(previous ?? '')) return notRestored('previous revision', 'the rebuild did not record the revision that ran before');
         // Whatever happens next, a later run of the same command installs the target again.
         if (started) { state.phase = 'backed-up'; save(); }
         const install = await maintain('Install', { sha: previous, main: state.trustedMain });
@@ -443,8 +465,18 @@ export async function rebuild(options, services) {
         const head = (await git('restore', ['rev-parse', 'HEAD'], paths.runtime)).stdout.trim();
         if (head !== previous) return notRestored('check', `the runtime is at ${head || 'no commit'}, not ${previous}`);
       }
+      // From here the runtime is the previous one, whole. The start below may remove STOP and enable the tasks, so the
+      // phase goes back to the one that stops first: a later run of the same command never meets an install without STOP.
+      state.phase = 'draining';
+      state.stopWritten = false;
+      state.installStarted = false;
+      save();
+      left = `the runtime ${short(previous)} is whole again, but starting its tasks failed: STOP may be gone and the supervisor may or may not be running`;
+      next = `it stops the supervisor again and goes on towards ${short(state.target)}`;
       const start = await maintain('Start', { keepStop: state.stopPreexisting });
       if (start.exitCode !== 0) return notRestored('deploy.ps1 -Step Start', `exit ${start.exitCode}: ${tail(start.stderr).trim()}`);
+      left = state.stopPreexisting ? `the runtime ${short(previous)} is whole again and the STOP that was there before is kept, but the campaigns could not be resumed`
+        : `the runtime ${short(previous)} is whole again, STOP is removed and its tasks were started, but the supervisor was not seen to take the campaigns`;
       // Twice the usual wait: a keeper that was still ending is started again by its task's 5-minute trigger.
       if (!state.stopPreexisting) await controllerStarted(previous, startTimeoutMs * 2);
       const outcome = withStore(resumeOwn, { readOnly: false });
@@ -455,7 +487,7 @@ export async function rebuild(options, services) {
       save();
       renameSync(paths.state, join(paths.dir, state.id, 'state.json'));
       const kept = outcome.kept.length ? `, except ${outcome.kept.map((k) => `${k.id} (${k.why})`).join(', ')}` : '';
-      return Object.assign(new RebuildError(cause.code, `${cause.message}. The state before the rebuild was restored: the runtime ${String(previous).slice(0, 12)} is started again${state.stopPreexisting ? ' (the STOP that was there before is kept)' : ''} and the campaigns this rebuild paused were resumed${kept}. Nothing of ${state.target.slice(0, 12)} is installed; fix the cause and run npm run rebuild again`), { restored: true });
+      return Object.assign(new RebuildError(cause.code, `${cause.message}. The state before the rebuild was restored: the runtime ${short(previous)} is started again${state.stopPreexisting ? ' (the STOP that was there before is kept)' : ''} and the campaigns this rebuild paused were resumed${kept}. Nothing of ${short(state.target)} is installed; fix the cause and run npm run rebuild again`), { restored: true });
     } catch (error) {
       return notRestored(error.code ?? 'restore', error.message);
     }

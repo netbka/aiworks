@@ -100,7 +100,7 @@ function installation() {
  * As in the supported layout, the installation root is a separate checkout: only the runtime, a worktree of the canonical
  * repository, has the trusted commits and origin.
  */
-function services(inst, { git = {}, onDeploy = () => undefined, onSleep = () => {} } = {}) {
+function services(inst, { git = {}, onDeploy = () => undefined, onSleep = () => {}, comesUp = () => true } = {}) {
   let runtimeHead = OLD;
   const calls = [];
   return {
@@ -117,13 +117,18 @@ function services(inst, { git = {}, onDeploy = () => undefined, onSleep = () => 
     },
     maintain(step, params) {
       calls.push(['deploy', step, params]);
+      // deploy.ps1 Install-Runtime -Guard: nothing is installed unless the supervisor is stopped, with STOP in place.
+      if (step === 'Install' && !existsSync(inst.paths.stop)) {
+        return { exitCode: 1, stdout: '', stderr: 'install refused: the supervisor and dashboard must be stopped first (-Step Stop); nothing was changed' };
+      }
       const out = onDeploy(step, params) ?? ok('');
       if (out.exitCode !== 0) return out;
       if (step === 'Stop') writeFileSync(inst.paths.stop, 'stop');
       if (step === 'Install') runtimeHead = params.sha;
       if (step === 'Start' && !params.keepStop) {
         rmSync(inst.paths.stop, { force: true });
-        for (const { id } of inst.store.all('SELECT id FROM campaigns')) {
+        // `comesUp` false: the tasks start, but no supervisor takes the campaigns (the environment keeps it from running).
+        for (const { id } of comesUp() ? inst.store.all('SELECT id FROM campaigns') : []) {
           inst.store.run('INSERT OR REPLACE INTO leases (campaign_id, instance_id, generation, code_revision, acquired_at, expires_at) VALUES (?, ?, 1, ?, ?, ?)',
             id, 'new-supervisor', runtimeHead, Date.now(), Date.now() + 3_600_000);
         }
@@ -298,6 +303,42 @@ test('a rebuild that fails after the stop puts the previous runtime back, starts
       const summary = await rebuild(inst.options, svc);
       assert.deepEqual(summary.resumed, ['alpha']);
       assert.equal(svc.exec('git', ['rev-parse', 'HEAD'], { cwd: inst.paths.runtime }).stdout, TARGET);
+    } finally { inst.close(); }
+  }
+});
+
+test('a restore that fails at or after its start leaves a state the same command gets out of once the cause is gone', { skip }, async () => {
+  // lease: the tasks start but no supervisor takes the campaigns, the new runtime's or the previous one's.
+  // Start: starting the tasks fails after STOP was already removed.
+  for (const cause of ['lease', 'Start']) {
+    const inst = installation();
+    try {
+      register(inst.store, 'alpha');
+      let broken = true;
+      const svc = services(inst, { comesUp: () => !broken, onDeploy: (step) => {
+        if (step !== 'Start' || !broken || cause !== 'Start') return undefined;
+        rmSync(inst.paths.stop, { force: true });
+        return { exitCode: 1, stdout: '', stderr: 'the task did not start' };
+      } });
+      const options = { ...inst.options, startTimeoutMs: 40 };
+      const error = await rebuild(options, svc).then(() => null, (thrown) => thrown);
+      assert.equal(error?.code, cause === 'lease' ? 'SUPERVISOR_NOT_STARTED' : 'START_FAILED');
+      assert.equal(error.restored, false, error.message);
+      assert.deepEqual(svc.deploys(), ['Stop', 'Install', 'Start', 'Stop', 'Install', 'Start']);
+      assert.ok(!existsSync(inst.paths.stop), 'the restore removed STOP when it started the tasks');
+      assert.doesNotMatch(error.message, /SUPERVISOR IS STOPPED/, 'the error does not call a started supervisor stopped');
+      assert.equal(inst.store.campaign('alpha').control, 'paused');
+      assert.ok(existsSync(inst.paths.state) && !existsSync(inst.paths.lock));
+
+      // The cause is gone; the operator follows the message and runs the same command again, twice over if need be.
+      broken = false;
+      const before = svc.deploys().length;
+      const summary = await rebuild(options, svc);
+      assert.deepEqual(svc.deploys().slice(before), ['Stop', 'Install', 'Start'], 'it stops first, since STOP is not in place');
+      assert.equal(svc.exec('git', ['rev-parse', 'HEAD'], { cwd: inst.paths.runtime }).stdout, TARGET);
+      assert.deepEqual(summary.resumed, ['alpha']);
+      assert.equal(inst.store.campaign('alpha').control, 'registered');
+      assert.ok(!existsSync(inst.paths.state) && !existsSync(inst.paths.stop));
     } finally { inst.close(); }
   }
 });
