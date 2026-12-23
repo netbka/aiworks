@@ -13,6 +13,9 @@ param(
   [switch] $DefinitionOnly
 )
 $ErrorActionPreference = 'Stop'
+# deploy.ps1 passes paths written with forward slashes; the task's working directory and arguments take Windows paths.
+$Checkout = [IO.Path]::GetFullPath($Checkout)
+$DataDir = [IO.Path]::GetFullPath($DataDir)
 $node = (Get-Command node).Source
 $watch = Join-Path $Checkout 'scripts\supervisor\farm-watch.mjs'
 if (-not $DefinitionOnly -and -not (Test-Path $watch)) { throw "missing $watch" }
