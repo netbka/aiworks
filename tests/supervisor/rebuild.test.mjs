@@ -307,34 +307,46 @@ test('a rebuild that fails after the stop puts the previous runtime back, starts
   }
 });
 
-test('a restore that fails at or after its start leaves a state the same command gets out of once the cause is gone', { skip }, async () => {
-  // lease: the tasks start but no supervisor takes the campaigns, the new runtime's or the previous one's.
-  // Start: starting the tasks fails after STOP was already removed.
-  for (const cause of ['lease', 'Start']) {
+test('a restore that fails, at whatever step, leaves a state the same command gets out of once the cause is gone', { skip }, async () => {
+  // In every case the new runtime does not come up, so the rebuild puts back what ran before, and that fails too:
+  //   lease    the tasks start again, but no supervisor takes the campaigns;
+  //   Start    starting the tasks fails after STOP was already removed;
+  //   Stop     the new runtime cannot be stopped;
+  //   Install  the previous revision cannot be installed again.
+  // `stop`: whether STOP is in place afterwards, which the error must say truthfully. `again`: what the same command does next.
+  const cases = {
+    lease: { code: 'SUPERVISOR_NOT_STARTED', first: ['Stop', 'Install', 'Start', 'Stop', 'Install', 'Start'], stop: false, again: ['Stop', 'Install', 'Start'] },
+    Start: { code: 'START_FAILED', first: ['Stop', 'Install', 'Start', 'Stop', 'Install', 'Start'], stop: false, again: ['Stop', 'Install', 'Start'] },
+    Stop: { code: 'SUPERVISOR_NOT_STARTED', first: ['Stop', 'Install', 'Start', 'Stop'], stop: false, again: ['Start'] },
+    Install: { code: 'SUPERVISOR_NOT_STARTED', first: ['Stop', 'Install', 'Start', 'Stop', 'Install'], stop: true, again: ['Install', 'Start'] },
+  };
+  for (const [cause, expected] of Object.entries(cases)) {
     const inst = installation();
     try {
       register(inst.store, 'alpha');
       let broken = true;
-      const svc = services(inst, { comesUp: () => !broken, onDeploy: (step) => {
-        if (step !== 'Start' || !broken || cause !== 'Start') return undefined;
-        rmSync(inst.paths.stop, { force: true });
-        return { exitCode: 1, stdout: '', stderr: 'the task did not start' };
+      const refuse = (stderr) => ({ exitCode: 1, stdout: '', stderr });
+      const svc = services(inst, { comesUp: () => !broken, onDeploy: (step, params) => {
+        if (!broken || step !== cause) return undefined;
+        if (step === 'Start') { rmSync(inst.paths.stop, { force: true }); return refuse('the task did not start'); }
+        if (step === 'Stop') return svc.deploys().filter((name) => name === 'Stop').length > 1 ? refuse('the task could not be stopped') : undefined;
+        return params.sha === OLD ? refuse('npm ci failed') : undefined;
       } });
       const options = { ...inst.options, startTimeoutMs: 40 };
       const error = await rebuild(options, svc).then(() => null, (thrown) => thrown);
-      assert.equal(error?.code, cause === 'lease' ? 'SUPERVISOR_NOT_STARTED' : 'START_FAILED');
+      assert.equal(error?.code, expected.code, cause);
       assert.equal(error.restored, false, error.message);
-      assert.deepEqual(svc.deploys(), ['Stop', 'Install', 'Start', 'Stop', 'Install', 'Start']);
-      assert.ok(!existsSync(inst.paths.stop), 'the restore removed STOP when it started the tasks');
-      assert.doesNotMatch(error.message, /SUPERVISOR IS STOPPED/, 'the error does not call a started supervisor stopped');
+      assert.deepEqual(svc.deploys(), expected.first, cause);
+      assert.equal(existsSync(inst.paths.stop), expected.stop, `${cause}: whether STOP is in place`);
+      assert.equal(/SUPERVISOR IS STOPPED/.test(error.message), expected.stop, `${cause}: the error says truthfully whether the supervisor is stopped: ${error.message}`);
       assert.equal(inst.store.campaign('alpha').control, 'paused');
       assert.ok(existsSync(inst.paths.state) && !existsSync(inst.paths.lock));
 
-      // The cause is gone; the operator follows the message and runs the same command again, twice over if need be.
+      // The cause is gone; the operator follows the message and runs the same command again.
       broken = false;
       const before = svc.deploys().length;
       const summary = await rebuild(options, svc);
-      assert.deepEqual(svc.deploys().slice(before), ['Stop', 'Install', 'Start'], 'it stops first, since STOP is not in place');
+      assert.deepEqual(svc.deploys().slice(before), expected.again, `${cause}: an install only ever follows a stop`);
       assert.equal(svc.exec('git', ['rev-parse', 'HEAD'], { cwd: inst.paths.runtime }).stdout, TARGET);
       assert.deepEqual(summary.resumed, ['alpha']);
       assert.equal(inst.store.campaign('alpha').control, 'registered');
