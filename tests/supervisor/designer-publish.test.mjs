@@ -155,14 +155,19 @@ test('a portable group filter can only reuse a proven, unchanged local group and
     [`/api/widgets/get/${NS}/legal`]: published,
     [`/api/groups/${id}`]: group,
   };
+  // The scheme check is the first call after the forms were accepted: it answers 503 here, so nothing is written.
   const session = { async call(method, path) {
+    if (method === 'PUT' && path === '/api/bpm/templates/validate') return { status: 503, text: '' };
     assert.equal(method, 'GET');
     assert.ok(Object.hasOwn(routes, path));
     return routes[path] ? { status: 200, json: routes[path] } : { status: 404 };
   } };
   const check = async (expected) => {
     assert.equal((await publishWidget(session, form, {})).status, expected);
-    assert.equal((await publishTemplate(session, process, { forms: { legal: form } })).status, expected);
+    const process_ = await publishTemplate(session, process, { forms: { legal: form } });
+    assert.equal(process_.status, 'failed');
+    if (expected === 'same') assert.match(process_.reason, /check of the scheme failed/, 'its forms were accepted');
+    else assert.doesNotMatch(process_.reason, /check of the scheme/);
     assert.deepEqual(original.fields, [field('$_system_catalogs$' + code)]);
   };
   await check('same');
@@ -204,10 +209,16 @@ test('a process is published with its forms pinned to the target\'s versions, an
   const stored = elma.state.templates[`${NS}/contract_processing`];
   assert.equal(stored.scripts, source.scripts);
   assert.deepEqual(stored.forms.map((form) => form.widget.version), [9, 3]);
-  const put = elma.requests.find((request) => request.method === 'PUT' && /templates\/t-/.test(request.path));
-  assert.ok(put.lockHash && put.body.draft === false && put.body.comment === 'W-477' && put.body.protocol.version === 1);
+  const puts = elma.requests.filter((request) => request.method === 'PUT' && /templates\/t-[^/]+$/.test(request.path));
+  assert.deepEqual(puts.map((put) => [put.body.draft, Boolean(put.lockHash)]), [[true, true], [false, true]], 'a draft first, then its publication, under the lock');
+  assert.ok(puts[1].body.comment === 'W-477' && puts[1].body.protocol.version === 1);
+  assert.equal(elma.state.published[`${stored.__id}/25`].runtime, source.scripts, 'the target built the published code from the draft');
   assert.equal(Object.keys(elma.state.locks).length, 0);
-  assert.equal((await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template) })).status, 'same', 'a second call writes nothing');
+  // An import can leave a process whose source equals the export's running old code: equal source is no proof, so it is built again.
+  stored.runtime = 'stale';
+  const again = await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template) });
+  assert.deepEqual({ status: again.status, version: again.version, readback: again.readback }, { status: 'published', version: 26, readback: 'match' });
+  assert.equal(elma.state.published[`${stored.__id}/26`].runtime, source.scripts);
 });
 
 test('a process is not written when the target has none, holds a draft or its check fails', async (t) => {

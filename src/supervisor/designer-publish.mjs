@@ -6,6 +6,10 @@
 // target, lock, PUT the descriptor as published, unlock — and a process template is published with each form pinned to
 // the version the target holds now, after that form was checked to equal the source's. Everything is taken from this
 // run's export of the source server, never typed by the worker, and read back after the write.
+// aiworks#92 (23.12.2026): the target builds the code a process runs only from a saved draft. A process published straight
+// from its published state — or imported without its built code — kept running stale code («<fn> is not defined») while
+// its source and read-back matched. So a process is always saved as a draft first and then published, as the Designer
+// does, also when its source already equals the target's.
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -293,9 +297,11 @@ export function templateForms(dir, source) {
  * each task form pinned to the version the target holds now. Every form must already equal the source's form on the
  * target (published by publishWidget or never changed); a form that differs is named and nothing is written. The
  * template must exist on the target (a new one comes by import first, then is published here to pin its forms).
- * `forms` is templateForms(); `note` as for publishWidget.
+ * It is saved as a draft and then published under one lock, as the Designer does: the target builds the code the process
+ * runs from the draft (aiworks#92), so this happens also when the source already equals the target's (no 'same' here).
+ * `forms` is templateForms(); `note` as for publishWidget; `draftWait` how long the target may take to show the draft.
  */
-export async function publishTemplate(session, source, { comment, forms: sources, note = {} }) {
+export async function publishTemplate(session, source, { comment, forms: sources, note = {}, draftWait = { tries: 30, ms: 1000 } }) {
   const name = { namespace: source.namespace, code: source.code };
   // The Designer finds a published process by its code; a list by namespace pages its answer.
   const found = await session.call('GET', `/api/bpm/templates/public/byCode/${encodeURIComponent(name.namespace)}/${encodeURIComponent(name.code)}`);
@@ -326,18 +332,30 @@ export async function publishTemplate(session, source, { comment, forms: sources
     forms.push({ ...form, widget: { ...form.widget, draft: false, version: held.json.version } });
   }
   const body = { ...parts({ ...source.template, scripts: source.template.scripts ?? '' }), forms };
-  const withoutPins = (list) => (list ?? []).map(({ widget, ...rest }) => rest);
-  if (digest(parts(current)) === digest(parts(body)) && digest(pins(current.forms)) === digest(pins(forms)) && digest(withoutPins(current.forms)) === digest(withoutPins(forms))) {
-    return { object: `${name.namespace}/${name.code}`, kind: 'process', status: 'same', version: current.version };
-  }
   const checked = await session.call('PUT', '/api/bpm/templates/validate', { ...current, ...body });
   const problems = (Array.isArray(checked.json) ? checked.json : Array.isArray(checked.json?.errors) ? checked.json.errors : [])
     .filter((error) => error?.level !== 'warning').map((error) => JSON.stringify(error).slice(0, 300));
   if (!ok(checked) || problems.length) return failed(name, 'process', `the target's check of the scheme failed (${ok(checked) ? `${problems.length} error(s)` : brief(checked)}); nothing was written`, { errors: problems.slice(0, 20) });
   note.writing = true;
-  const held = await underLock(session, `/api/bpm/templates/${id}`, (hash) => session.call('PUT', `/api/bpm/templates/${id}`, { draft: false, ...body, comment, protocol: { version: 1 } }, { 'Lock-Hash': hash }));
+  // The draft first (the target answers 202 and shows it a moment later), then its publication: one lock for both.
+  const held = await underLock(session, `/api/bpm/templates/${id}`, async (hash) => {
+    const saved = await session.call('PUT', `/api/bpm/templates/${id}`, { draft: true, ...body }, { 'Lock-Hash': hash });
+    if (!ok(saved)) return { ...saved, stage: 'draft' };
+    let shown = false;
+    for (let attempt = 0; attempt < draftWait.tries && !shown; attempt += 1) {
+      if (attempt) await new Promise((resolve) => setTimeout(resolve, draftWait.ms));
+      const now = await session.call('GET', `/api/bpm/templates/${id}`);
+      shown = now.status === 200 && now.json?.draft === true && digest(parts(now.json)) === digest(parts(body));
+    }
+    if (!shown) return { status: 0, text: '', stage: 'unseen' };
+    return session.call('PUT', `/api/bpm/templates/${id}`, { draft: false, ...body, comment, protocol: { version: 1 } }, { 'Lock-Hash': hash });
+  });
   if (!held.locked || held.unreadable) return failed(name, 'process', lockFailure(held));
-  if (!ok(held.response)) return failed(name, 'process', `publishing it failed (${brief(held.response)})${held.unlocked ? '' : `; ${NOT_RELEASED}`}`, { before: current.version });
+  const released = held.unlocked ? '' : `; ${NOT_RELEASED}`;
+  const left = 'the draft this call saved stays on the target: publish or discard it in the Designer before a retry';
+  if (held.response?.stage === 'draft') return failed(name, 'process', `saving it as a draft failed (${brief(held.response)}); nothing was published${released}`, { before: current.version });
+  if (held.response?.stage === 'unseen') return failed(name, 'process', `the target did not show the saved draft in time; nothing was published; ${left}${released}`, { before: current.version });
+  if (!ok(held.response)) return failed(name, 'process', `publishing it failed (${brief(held.response)}); ${left}${released}`, { before: current.version });
   const after = await session.call('GET', `/api/bpm/templates/${id}`);
   const now = after.json;
   const published = Number.isInteger(now?.version) ? await session.call('GET', `/api/bpm/templates/public/${id}/${now.version}`) : null;

@@ -8,7 +8,7 @@ const clone = (value) => JSON.parse(JSON.stringify(value));
 
 /**
  * `widgets`: { 'ns/code': { version, draft, descriptor, hidden } }; `templates`: { 'ns/code': { version, draft, process,
- * context, scripts, settings, manualRun, hideInList, forms } }. `state.compileErrors['ns/code']`, `state.validateErrors`,
+ * context, scripts, settings, manualRun, hideInList, forms, runtime } }. `state.compileErrors['ns/code']`, `state.validateErrors`,
  * `state.held` (a set of ids someone holds locked) and `state.mutate(kind, key, stored)` (a server that changes what it
  * stores) shape the answers. `requests` lists every call: { method, path, lockHash, body }.
  */
@@ -96,7 +96,11 @@ export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw
       if (method === 'PUT') {
         if (!lockFor(item.__id, headers['Lock-Hash'])) return json(409, { error: 'lock' });
         for (const key of ['process', 'context', 'scripts', 'settings', 'manualRun', 'hideInList', 'forms']) item[key] = clone(body[key]);
-        item.draft = body.draft;
+        // Like the platform, it builds the code a process runs (`runtime`) only from a saved draft: a publication straight
+        // from the published state keeps the old code (aiworks#92).
+        if (body.draft === true) { item.draft = true; item.built = item.scripts; return json(202, { version: item.version }); }
+        if (item.draft) item.runtime = item.built;
+        item.draft = false;
         item.version += 1;
         state.mutate?.('process', `${item.namespace}/${item.code}`, item);
         state.published[`${item.__id}/${item.version}`] = clone(item);
