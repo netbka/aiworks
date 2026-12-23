@@ -12,9 +12,10 @@
 // (`ownerIntervention.enabled` and `.deliver`) and the owner's alert rules:
 //   stopped             the STOP file is present, or campaigns need a controller and none holds a lease;
 //   store-unreadable    the store does not open, so nothing else can be judged (and the supervisor needs the same store);
+//   watch-failing       the store opens, but the watch's own check fails: nothing but a STOP file can be judged;
 //   rebuild-unfinished  a rebuild left its state file behind, no rebuild is running, and campaigns it paused are still paused;
-//   limit               runs of one AI worker have ended on its usage limit since its last run that succeeded, and tasks
-//                       wait for a worker;
+//   limit               tasks wait now for one AI worker whose runs for them ended on its usage limit, and no run of it
+//                       that started after those has succeeded;
 //   no-progress         the supervisor runs, campaigns are ready to start, nothing is running, and nothing has started or
 //                       finished.
 // A condition is an episode: one message when it has lasted its threshold, a reminder every REMINDER_EVERY_MS, and one
@@ -22,7 +23,7 @@
 // judge it, because the store did not open or a condition above it holds, changes nothing. A normal rebuild keeps the farm
 // stopped for minutes, far below the threshold, so it sends nothing. What was sent is kept in
 // <data>/farm-watch/state.json: the store is never written.
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { DEFAULT_RULES, alertDecision, configuredTransport, currentAlertRules, outsideMessage, renderAlert } from './alerts.mjs';
 import { writeAtomic } from './proc.mjs';
@@ -40,6 +41,7 @@ export const WATCH_EVERY_MS = 10 * 60_000;
 export const ALARM_AFTER_MS = Object.freeze({
   stopped: 30 * 60_000,
   'store-unreadable': 30 * 60_000,
+  'watch-failing': 30 * 60_000,
   'rebuild-unfinished': 30 * 60_000,
   limit: 20 * 60_000,
   'no-progress': 90 * 60_000,
@@ -58,6 +60,17 @@ export const REMINDER_EVERY_MS = 6 * 3_600_000;
  * nothing is ready to start any more), is closed after this long, in words that claim no recovery.
  */
 export const GONE_AFTER_MS = 60 * 60_000;
+/**
+ * A task whose retry time passed longer ago than this no longer waits for a limit: it waits to be started, and only its
+ * next run can say whether the limit is still used up. Without it a task that was paused for weeks after a limit run
+ * would be read as a limit that has been used up for weeks.
+ */
+export const LIMIT_WAIT_GRACE_MS = 30 * 60_000;
+/**
+ * The same kind of alarm starts at most this many times in 24 hours when the records of the earlier ones are gone (the
+ * watch's record was deleted or could not be read, so it started clean). What was sent is counted from watch.log.
+ */
+export const MAX_STARTS_AFTER_LOSS = 3;
 /** An open run older than this no longer counts as "something is running". */
 export const STUCK_RUN_MS = 12 * 3_600_000;
 /** A message that certainly did not arrive is tried again on the next checks, this many times in all. */
@@ -70,8 +83,9 @@ const KEPT_MESSAGES = 40;
 const LOG_MAX_BYTES = 256 * 1024;
 const LOG_KEPT_LINES = 400;
 /** The conditions in the order they are judged: one that holds explains everything below it. */
-const KINDS = Object.freeze(['stopped', 'store-unreadable', 'rebuild-unfinished', 'limit', 'no-progress']);
-const CLASS = Object.freeze({ stopped: 'B5', 'store-unreadable': 'B5', 'rebuild-unfinished': 'B5', 'no-progress': 'B5', limit: 'B4' });
+const KINDS = Object.freeze(['stopped', 'store-unreadable', 'watch-failing', 'rebuild-unfinished', 'limit', 'no-progress']);
+const CLASS = Object.freeze({ stopped: 'B5', 'store-unreadable': 'B5', 'watch-failing': 'B5', 'rebuild-unfinished': 'B5', 'no-progress': 'B5', limit: 'B4' });
+const DAY_MS = 24 * 3_600_000;
 const NOT_ON = 'owner alerts are not switched on in config.json (ownerIntervention.deliver, alerts.transport)';
 const switchedOn = (config, sender) => config.ownerIntervention?.enabled === true && config.ownerIntervention?.deliver === true && sender?.live === true;
 
@@ -84,16 +98,44 @@ const plain = (value) => Boolean(value) && typeof value === 'object' && !Array.i
 /**
  * One line in <data>/farm-watch/watch.log. A scheduled task has no console, so this is where a failed check, an
  * unreadable store and every message's fate are found. The file is bounded: past LOG_MAX_BYTES only its last lines stay.
+ * When the folder itself cannot be written, the line goes to <data>/farm-watch.log beside it, so that failure is not lost.
  */
 function note(dir, now, line) {
-  try {
-    mkdirSync(dir, { recursive: true });
-    const path = join(dir, 'watch.log');
+  const write = (path) => {
     let size = 0;
     try { size = statSync(path).size; } catch { /* no log yet */ }
     if (size > LOG_MAX_BYTES) writeFileSync(path, `${readFileSync(path, 'utf8').split('\n').filter(Boolean).slice(-LOG_KEPT_LINES).join('\n')}\n`);
     appendFileSync(path, `${new Date(now).toISOString()} ${String(line).replace(/\s+/g, ' ').slice(0, 500)}\n`);
-  } catch { /* the log is a convenience: it never fails a check */ }
+  };
+  try { mkdirSync(dir, { recursive: true }); write(join(dir, 'watch.log')); }
+  catch {
+    try { write(`${dir}.log`); } catch { /* the log is a convenience: it never fails a check */ }
+  }
+}
+/**
+ * The alarms the log says were sent or may have arrived ({ key, kind, at }). The log outlives the record, so it is what
+ * is left to count from when the record is gone (MAX_STARTS_AFTER_LOSS).
+ */
+function loggedStarts(dir) {
+  let text;
+  try { text = readFileSync(join(dir, 'watch.log'), 'utf8'); } catch { return []; }
+  const starts = [];
+  for (const line of text.split('\n')) {
+    const found = /^(\S+) (farm:([a-z-]+):\d+:initial) (?:delivered|may have arrived|unknown)(?![\w-])/.exec(line);
+    const at = found ? Date.parse(found[1]) : NaN;
+    if (Number.isFinite(at)) starts.push({ key: found[2], kind: found[3], at });
+  }
+  return starts;
+}
+/** How one message fared, for the log: the state in words, the attempt, and what the transport said. */
+function fate(item) {
+  const why = item.note ? `: ${item.note}` : '';
+  if (item.state === 'pending') {
+    return item.attempts ? `not delivered, attempt ${item.attempts} of ${MAX_SEND_ATTEMPTS}${why}. It is tried again at the next check` : `waiting${why}`;
+  }
+  if (item.state === 'failed') return `not delivered and given up after ${count(item.attempts, 'attempt')}${why}`;
+  if (item.state === 'unknown') return `may have arrived${why}`;
+  return `${item.state}${why}`;
 }
 /** A check that failed as a whole (scripts/supervisor/farm-watch.mjs): the reason is kept where the operator can find it. */
 export const logFailure = (dataDir, error, now = Date.now()) => note(join(dataDir, 'farm-watch'), now, `the check failed: ${error?.message ?? error}`);
@@ -110,6 +152,63 @@ function unfinishedRebuild(dataDir, processAlive) {
 }
 
 /**
+ * A failure that is the store's own (it does not open, is locked, damaged or cut short), as against a failure of the
+ * watch (a query that does not fit this store, a fault in its code). node:sqlite names SQLite's result code; a statement
+ * that is wrong in itself (SQLITE_ERROR, 1) and a wrong use of the interface are the watch's.
+ */
+const STORE_FAULTS = new Set([3 /* PERM */, 5 /* BUSY */, 6 /* LOCKED */, 7 /* NOMEM */, 8 /* READONLY */, 10 /* IOERR */, 11 /* CORRUPT */,
+  13 /* FULL */, 14 /* CANTOPEN */, 15 /* PROTOCOL */, 23 /* AUTH */, 26 /* NOTADB */]);
+export const storeFault = (error) => error?.code === 'ERR_SQLITE_ERROR' && STORE_FAULTS.has(Number(error.errcode) & 0xff);
+
+/**
+ * What the journal's tail says about usage limits. Every finished run is one row: its worker (`executor`), how it
+ * ended (`class`), when, and, from the run's own row in `operations`, which task it was for and when it started.
+ * A run that returned a result says that its worker's limit was open when that run started, and no more than that. So
+ * the present exhaustion of a worker is its limit runs that ended after the latest start of a run of it that succeeded
+ * (`good`). A run that was already in flight when those limit runs ended proves nothing about them: it neither ends
+ * the exhaustion nor moves its start (a retry every half hour would otherwise delay the first message, or read as "the
+ * limit is back").
+ *   ended    worker -> when its runs ended on its limit, all of the tail;
+ *   series   worker -> those of them that belong to the present exhaustion;
+ *   chains   task -> (worker -> the first limit run of the task that belongs to the present exhaustion). A task's limit
+ *            runs are forgotten when one of its runs ends in any other way: it then waits for something else, or for nothing;
+ *   good     worker -> the latest start of a run of it that returned a result.
+ * The limit of this derivation: a task row does not say which worker it waits for, so that is read from the task's own
+ * runs. A task held before its first run (the worker's account was already waiting) names no worker and is not counted;
+ * what happened before the tail (JOURNAL_TAIL_ROWS) is not seen; and a worker is judged as one, so where one kind of
+ * worker runs under several accounts or models with limits of their own, a result of one hides the limit of another.
+ */
+function limitRuns(store) {
+  const top = store.get('SELECT MAX(seq) AS seq FROM journal').seq ?? 0;
+  const ended = new Map(), byTask = new Map(), good = new Map();
+  const add = (map, key, at) => { if (!map.has(key)) map.set(key, []); map.get(key).push(at); };
+  for (const row of store.all(`SELECT j.at, j.campaign_id AS campaign, json_extract(j.detail, '$.executor') AS worker,
+      json_extract(j.detail, '$.class') AS class, o.task_id AS task, o.created_at AS started
+    FROM journal j LEFT JOIN operations o ON o.id = json_extract(j.detail, '$.op')
+    WHERE j.seq > ? AND j.kind = 'operation-finished' ORDER BY j.seq`, top - JOURNAL_TAIL_ROWS)) {
+    const worker = row.worker ?? '';
+    const task = row.task === null ? null : `${row.campaign}\u0000${row.task}`;
+    if (row.class === 'quota') {
+      add(ended, worker, row.at);
+      if (task) { if (!byTask.has(task)) byTask.set(task, new Map()); add(byTask.get(task), worker, row.at); }
+      continue;
+    }
+    if (task) byTask.delete(task);
+    // Without the run's own row its start is not known: it is taken to have started when it ended.
+    if (row.class === 'result') good.set(worker, Math.max(good.get(worker) ?? -Infinity, row.started ?? row.at));
+  }
+  const present = (worker, times) => times.filter((at) => at > (good.get(worker) ?? -Infinity));
+  const series = new Map(), chains = new Map();
+  for (const [worker, times] of ended) { const left = present(worker, times); if (left.length) series.set(worker, left); }
+  for (const [task, workers] of byTask) {
+    const chain = new Map();
+    for (const [worker, times] of workers) { const left = present(worker, times); if (left.length) chain.set(worker, left[0]); }
+    if (chain.size) chains.set(task, chain);
+  }
+  return { ended, series, chains, good };
+}
+
+/**
  * What one check finds: `condition`, the first condition that holds in the order of KINDS ({ kind, since, observedOnly?,
  * facts }), and `status`, one word for each condition:
  *   holds    it is found now;
@@ -117,16 +216,21 @@ function unfinishedRebuild(dataDir, processAlive) {
  *   gone     it is not found, but nothing proves it over: no campaign needs a supervisor any more, no task waits for the
  *            limit any more, nothing is ready to start any more;
  *   unknown  it could not be judged: the store did not open, a condition above it holds, or a run is in flight.
- * `since` is taken from the files and rows where they say it (the STOP file's time, the last lease's end, the first run
- * that ended on the limit); null means only the watch's own first sight of it is known.
+ * `since` is taken from the files and rows where they say it (the STOP file's time, the last lease's end, the first
+ * limit run of the tasks that wait now); null means only the watch's own first sight of it is known.
  * `open` names the open episodes ({ limit: { worker, since }, 'no-progress': { since } }), so the proof is about them.
- * `limitOver` is the one proof that ends a limit episode: a run of the episode's own worker returned a result after the
- * episode began. The journal says which worker a finished run belongs to (`executor` of `operation-finished`), so the
- * limit is judged per worker: another worker's result ends nothing. A waiting task does not say in a field which worker
- * it waits for, so the count of waiting tasks is the farm's, not the worker's.
- * `store` may be null (it could not be opened): then only the STOP file can be judged.
+ * The limit is about the worker tasks wait for now (limitRuns): a task waits for a worker when its own latest runs ended
+ * on that worker's limit, its retry time has not passed long ago (LIMIT_WAIT_GRACE_MS), and no run of the worker that
+ * started after such a run has returned a result. The limit's start is the earliest such run of the tasks waiting now,
+ * so a limit run of weeks ago that nobody waits for is neither an alarm nor a duration.
+ * `limitOver` is the one proof that ends a limit episode: a run of the episode's own worker returned a result, and it
+ * started after the episode began and after every run of that worker that ended on the limit. Another worker's result
+ * ends nothing, and neither does a run that started before a later limit run ended. One limit episode is open at a
+ * time: while it is, another worker's limit is not found.
+ * `store` may be null: then only the STOP file can be judged, and `blind` says why, 'store' (it does not open or
+ * cannot be read) or 'watch' (it opens, but the watch's own check failed).
  */
-export function farmStatus({ store, dataDir, now, processAlive = alive, open = {} }) {
+export function farmStatus({ store, dataDir, now, processAlive = alive, open = {}, blind = 'store' }) {
   const status = Object.fromEntries(KINDS.map((kind) => [kind, 'unknown']));
   let limitOver = false;
   const holds = (kind, since, facts, extra = {}) => { status[kind] = 'holds'; return { condition: { kind, since, ...extra, facts }, status, limitOver }; };
@@ -137,7 +241,11 @@ export function farmStatus({ store, dataDir, now, processAlive = alive, open = {
   const waiting = store ? store.all("SELECT id, control, declaration, status, blocker, next_action FROM campaigns WHERE control IN ('registered', 'paused', 'cancel-requested')") : [];
   const work = { campaigns: waiting.length, projects: new Set(waiting.map((row) => projectOf(row.declaration))).size };
   if (stopAt !== null) return holds('stopped', stopAt, { why: 'stop-file', rebuild: rebuildFacts, ...work });
-  if (!store) return holds('store-unreadable', null, {}, { observedOnly: true });
+  if (!store) {
+    // The watch's own failure came after the store opened: that much is proof that the store can be read again.
+    if (blind === 'watch') status['store-unreadable'] = 'clear';
+    return holds(blind === 'watch' ? 'watch-failing' : 'store-unreadable', null, {}, { observedOnly: true });
+  }
   status['store-unreadable'] = 'clear';
 
   const live = store.get('SELECT COUNT(*) AS n FROM leases WHERE expires_at > ?', now).n;
@@ -157,32 +265,36 @@ export function farmStatus({ store, dataDir, now, processAlive = alive, open = {
   // A rebuild at work again is not yet the end of an unfinished one.
   status['rebuild-unfinished'] = rebuild?.running ? 'unknown' : 'clear';
 
-  // The usage limit, per worker: since that worker's last run that returned a result, its runs ended on the limit.
-  const top = store.get('SELECT MAX(seq) AS seq FROM journal').seq ?? 0;
-  const exhausted = new Map(), succeeded = new Map();
-  for (const row of store.all(`SELECT at, json_extract(detail, '$.executor') AS worker, json_extract(detail, '$.class') AS class FROM journal
-    WHERE seq > ? AND kind = 'operation-finished' ORDER BY seq`, top - JOURNAL_TAIL_ROWS)) {
-    const worker = row.worker ?? '';
-    if (row.class === 'result') { succeeded.set(worker, row.at); exhausted.delete(worker); }
-    else if (row.class === 'quota') exhausted.set(worker, { runs: (exhausted.get(worker)?.runs ?? 0) + 1, first: exhausted.get(worker)?.first ?? row.at });
-  }
+  // The usage limit: which worker the tasks that wait now wait for, and since when (limitRuns).
+  const { ended, series, chains, good } = limitRuns(store);
   const running = store.get("SELECT COUNT(*) AS n FROM operations WHERE state IN ('recorded', 'dispatched') AND created_at > ?", now - STUCK_RUN_MS).n;
-  limitOver = Boolean(open.limit) && (succeeded.get(open.limit.worker ?? '') ?? 0) > open.limit.since;
-  if (exhausted.size) {
-    const held = store.all(`SELECT c.declaration, t.retry_at FROM tasks t JOIN campaigns c ON c.id = t.campaign_id
+  const mine = open.limit?.worker ?? '';
+  limitOver = Boolean(open.limit) && !series.has(mine) && (good.get(mine) ?? -Infinity) > open.limit.since;
+  const waits = new Map();
+  for (const row of chains.size ? store.all(`SELECT t.campaign_id AS campaign, t.task_id AS task, c.declaration, t.retry_at FROM tasks t
+      JOIN campaigns c ON c.id = t.campaign_id
       WHERE c.control = 'registered' AND c.blocker IS NULL AND t.state IN ('pending', 'implemented')
-      AND (t.last_error LIKE 'quota:%' OR t.last_error LIKE 'waiting for executor availability%')`);
-    // One episode at a time: the open episode's own worker while it lasts, otherwise the worker whose limit went first.
-    const worker = open.limit && !limitOver ? [open.limit.worker ?? ''].find((name) => exhausted.has(name))
-      : [...exhausted.keys()].sort((a, b) => exhausted.get(a).first - exhausted.get(b).first)[0];
-    if (worker !== undefined && held.length) {
-      const tries = held.map((row) => row.retry_at).filter((at) => Number.isFinite(at) && at > now);
-      return holds('limit', exhausted.get(worker).first, { worker, runs: exhausted.get(worker).runs, tasks: held.length,
-        projects: new Set(held.map((row) => projectOf(row.declaration))).size, nextTry: tries.length ? Math.min(...tries) : null });
+      AND (t.last_error LIKE 'quota:%' OR t.last_error LIKE 'waiting for executor availability%')
+      AND (t.retry_at IS NULL OR t.retry_at > ?)`, now - LIMIT_WAIT_GRACE_MS) : []) {
+    for (const [worker, since] of chains.get(`${row.campaign}\u0000${row.task}`) ?? []) {
+      if (!waits.has(worker)) waits.set(worker, []);
+      waits.get(worker).push({ since, retryAt: row.retry_at, project: projectOf(row.declaration) });
     }
   }
-  // No task waits for a worker now. While a run is in flight that says nothing: the waiting task may be the one running.
-  status.limit = !open.limit && !exhausted.size ? 'clear' : running ? 'unknown' : 'gone';
+  const began = (worker) => Math.min(...waits.get(worker).map((task) => task.since));
+  // One episode at a time: the open episode's own worker while it lasts, otherwise the worker whose tasks have waited longest.
+  const worker = open.limit && !limitOver ? [mine].find((name) => waits.has(name))
+    : [...waits.keys()].sort((a, b) => began(a) - began(b) || a.localeCompare(b))[0];
+  if (worker !== undefined) {
+    const tasks = waits.get(worker), since = began(worker);
+    const tries = tasks.map((task) => task.retryAt).filter((at) => Number.isFinite(at) && at > now);
+    // The runs are counted from the start the owner was told, which an open episode keeps.
+    const from = open.limit && !limitOver ? Math.min(open.limit.since ?? since, since) : since;
+    return holds('limit', since, { worker, runs: ended.get(worker).filter((at) => at >= from).length, tasks: tasks.length,
+      projects: new Set(tasks.map((task) => task.project)).size, nextTry: tries.length ? Math.min(...tries) : null });
+  }
+  // No task waits for a limit now. While a run is in flight that says nothing: the waiting task may be the one running.
+  status.limit = !open.limit && !series.size ? 'clear' : running ? 'unknown' : 'gone';
 
   // No progress: the supervisor says a campaign's next step may start, nothing is running, and nothing started or finished.
   // A step that waits for another campaign's change to be merged (a recorded write-domain refusal) waits rightly.
@@ -191,6 +303,8 @@ export function farmStatus({ store, dataDir, now, processAlive = alive, open = {
     String(row.next_action ?? '').startsWith(READY_PREFIX));
   const progressAt = Math.max(store.get('SELECT created_at AS at FROM operations ORDER BY rowid DESC LIMIT 1')?.at ?? 0,
     store.get("SELECT at FROM journal WHERE kind = 'operation-finished' ORDER BY seq DESC LIMIT 1")?.at ?? 0);
+  // Every question was asked and answered: the watch's own check works.
+  status['watch-failing'] = 'clear';
   if (ready.length && !running) {
     // Only what the watch saw itself counts: a campaign that became ready a minute ago has not waited since the last run.
     return holds('no-progress', progressAt, { ready: ready.length, projects: new Set(ready.map((row) => projectOf(row.declaration))).size }, { observedOnly: true });
@@ -215,8 +329,9 @@ const ofWorker = (facts) => (facts?.worker ? ` of ${facts.worker}` : '');
 const OVER = Object.freeze({
   stopped: () => 'The farm runs again.',
   'store-unreadable': () => 'The store can be read again.',
+  'watch-failing': () => 'The farm watch checks the farm again.',
   'rebuild-unfinished': () => 'The unfinished rebuild is settled: nothing is left paused by it.',
-  limit: (facts) => `The AI usage limit${ofWorker(facts)} is back: a run succeeded again.`,
+  limit: (facts) => `The AI usage limit${ofWorker(facts)} is back: a run started since has succeeded.`,
   'no-progress': () => 'Work starts and finishes again.',
 });
 /** The end of an episode whose condition is no longer found, without proof of a recovery. */
@@ -246,7 +361,7 @@ export function noticeMessage(episode, kind, now) {
       // STOP belongs to a rebuild while one runs or is left unfinished: the way out is the rebuild, never removing STOP under it.
       nextAction: !facts.rebuild ? 'start it again: npm run rebuild, or remove the STOP file and start the task AIWorks Supervisor.'
         : facts.rebuild.running ? 'let the rebuild finish. If it has hung, end it and run npm run rebuild again: it continues from the step it stopped at.'
-          : 'run npm run rebuild again: it continues from the step it stopped at.',
+          : `run npm run rebuild again: it continues from the step it stopped at${facts.why === 'stop-file' ? '. Leave the STOP file where it is: the rebuild removes it itself when it starts the supervisor' : ''}.`,
       safeState: repeat };
   }
   if (episode.kind === 'store-unreadable') {
@@ -254,6 +369,13 @@ export function noticeMessage(episode, kind, now) {
       blocked: `The supervisor's store (supervisor.db) has not opened for ${lasted}.`,
       impact: 'The supervisor needs the same store, so most likely nothing starts or continues; the watch cannot tell more until it opens.',
       nextAction: 'look at farm-watch/watch.log for the error and at the end of supervisor.log.',
+      safeState: repeat };
+  }
+  if (episode.kind === 'watch-failing') {
+    return { ...base,
+      blocked: `The farm watch has not been able to check the farm for ${lasted}: its own check fails. The store itself opens.`,
+      impact: 'Until the watch is repaired it reports a STOP file and nothing else: a supervisor that died, a used-up limit and work that does not start go unnoticed.',
+      nextAction: 'look at farm-watch/watch.log for the error; it is a fault of the watch, not of the store.',
       safeState: repeat };
   }
   if (episode.kind === 'rebuild-unfinished') {
@@ -265,8 +387,8 @@ export function noticeMessage(episode, kind, now) {
   }
   if (episode.kind === 'limit') {
     return { ...base,
-      blocked: `The AI usage limit${ofWorker(facts)} has been used up for ${lasted}: ${count(facts.runs, 'run')} ended on it and none has succeeded since.`,
-      impact: `${count(facts.tasks, 'task')} of ${count(facts.projects, 'project')} ${facts.tasks === 1 ? 'waits' : 'wait'}. The supervisor tries again by itself${facts.nextTry ? `, next at ${utc(facts.nextTry)}` : ''}; development and transfers start first.`,
+      blocked: `The AI usage limit${ofWorker(facts)} has been used up for ${lasted}: ${count(facts.runs, 'run')} ended on it, and no run started after the last of them has succeeded.`,
+      impact: `${count(facts.tasks, 'task')} of ${count(facts.projects, 'project')} ${facts.tasks === 1 ? 'waits' : 'wait'} for it. The supervisor tries again by itself${facts.nextTry ? `, next at ${utc(facts.nextTry)}` : ''}; development and transfers start first.`,
       nextAction: null,
       safeState: repeat };
   }
@@ -297,10 +419,16 @@ function readRecord(path) {
  * (`unknown`) changes nothing, so an unreadable store is never taken for a recovery. Reminders go out only while the
  * condition is the one found. The end is announced only when a message of the episode reached the owner (or may have):
  * an alarm that was muted, switched off or still held says nothing more.
+ * `earlier` is what the log says was sent (loggedStarts). A record that is lost starts every alarm anew, one message per
+ * loss; so when MAX_STARTS_AFTER_LOSS alarms of the kind went out in the last 24 hours under records that are gone, the
+ * next start is recorded but not sent. The owner was told, so its reminders and its end are still said.
  */
-export function advance(previous, found, now) {
+export function advance(previous, found, now, { earlier = [] } = {}) {
   const { condition, status, limitOver = false } = found;
-  const state = { version: 1, pending: structuredClone(previous?.pending ?? {}), episodes: structuredClone(previous?.episodes ?? {}),
+  // `createdAt` is when this record began: what the log says went out before then went out under a record that is gone.
+  // A record from before this field is as old as can be.
+  const state = { version: 1, createdAt: !previous ? now : Number.isFinite(previous.createdAt) ? previous.createdAt : 0,
+    pending: structuredClone(previous?.pending ?? {}), episodes: structuredClone(previous?.episodes ?? {}),
     outbox: (previous?.outbox ?? []).map((item) => ({ ...item })) };
   const add = (episode, kind) => state.outbox.push({ key: `${episode.key}:${kind}`, class: CLASS[episode.kind], kind,
     message: noticeMessage(episode, kind, now), state: 'pending', attempts: 0, at: now });
@@ -344,10 +472,17 @@ export function advance(previous, found, now) {
     state.pending[kind] = pending;
     const since = condition.observedOnly ? Math.max(condition.since ?? 0, pending.firstSeenAt) : condition.since ?? pending.firstSeenAt;
     if (pending.seen >= CONFIRMATIONS && now - since >= ALARM_AFTER_MS[kind]) {
+      const repeats = earlier.filter((entry) => entry.kind === kind && now - entry.at < DAY_MS && entry.at < state.createdAt).length;
+      const repeated = repeats >= MAX_STARTS_AFTER_LOSS;
       // The key names this episode alone: the same condition found again after its end is a new one.
-      state.episodes[kind] = { kind, key: `farm:${kind}:${now}`, since, startedAt: now, lastNoticeAt: now, reminders: 0, goneSince: null, facts: condition.facts };
+      state.episodes[kind] = { kind, key: `farm:${kind}:${now}`, since, startedAt: now, lastNoticeAt: now, reminders: 0, goneSince: null, facts: condition.facts,
+        ...(repeated ? { told: true } : {}) };
       delete state.pending[kind];
       add(state.episodes[kind], 'initial');
+      if (repeated) {
+        Object.assign(state.outbox.at(-1), { state: 'held-back',
+          note: `the watch's record was lost and this alarm already went out ${repeats} times in the last 24 hours; it is not sent again` });
+      }
     }
   }
   return state;
@@ -367,7 +502,7 @@ export async function deliver(state, { transport, live, rules, now, persist }) {
     if (!live) { Object.assign(item, { state: 'not-sent', note: NOT_ON }); continue; }
     const decision = alertDecision(item, rules, now);
     if (decision === 'mute') { Object.assign(item, { state: 'muted', note: "the owner's alert rules mute it" }); continue; }
-    if (decision === 'hold') continue;
+    if (decision === 'hold') { item.note = "held by the owner's alert rules (quiet hours); it is sent when they end"; continue; }
     const once = transport.dedup === 'none';
     Object.assign(item, { attempts: item.attempts + 1, state: once ? 'sending' : 'pending' });
     persist();
@@ -386,8 +521,9 @@ export async function deliver(state, { transport, live, rules, now, persist }) {
 }
 
 /**
- * One check. `dryRun` reads the store and the files and returns what it found: nothing is written and nothing is sent.
- * `transport` and `processAlive` are for tests; the task passes neither.
+ * One check. `dryRun` reads the store and the files and returns what it found and whether a message could leave:
+ * nothing is written and nothing is sent. `transport` and `processAlive` are for tests; the task passes neither.
+ * A check that fails as a whole throws; scripts/supervisor/farm-watch.mjs writes the reason to the log (logFailure).
  */
 export async function watchOnce({ dataDir, now = Date.now(), dryRun = false, transport = undefined, processAlive = alive }) {
   const dir = join(dataDir, 'farm-watch');
@@ -396,33 +532,48 @@ export async function watchOnce({ dataDir, now = Date.now(), dryRun = false, tra
   const before = readRecord(path);
   if (!before && existsSync(path)) say('state.json is not a record of this watch; starting clean');
   const open = Object.fromEntries(Object.values(before?.episodes ?? {}).map((episode) => [episode.kind, { since: episode.since, worker: episode.facts?.worker }]));
-  let store = null, found;
+  let store = null, found, blind = null;
   try {
-    // A store that opens and then cannot be queried is as unreadable as one that does not open.
-    try {
-      store = new Store(join(dataDir, 'supervisor.db'), { readOnly: true });
-      found = farmStatus({ store, dataDir, now, processAlive, open });
-    } catch (error) {
-      say(`the store could not be read: ${error.message}`);
-      try { store?.close(); } catch { /* it never opened properly */ }
-      store = null;
-      found = farmStatus({ store: null, dataDir, now, processAlive, open });
+    try { store = new Store(join(dataDir, 'supervisor.db'), { readOnly: true }); }
+    catch (error) { blind = 'store'; say(`the store could not be read: ${error.message}`); }
+    if (store) {
+      try { found = farmStatus({ store, dataDir, now, processAlive, open }); }
+      catch (error) {
+        // A store that opens and then cannot be read is as unreadable as one that does not open. Any other failure in
+        // there is the watch's own (a query that does not fit this store, a fault in its code): it is said as that and
+        // never as the store's.
+        blind = storeFault(error) ? 'store' : 'watch';
+        say(blind === 'store' ? `the store could not be read: ${error.message}` : `the watch's own check failed (not the store): ${error.stack ?? error.message}`);
+        if (blind === 'store') { try { store.close(); } catch { /* it is already of no use */ } store = null; }
+      }
     }
-    if (dryRun) return { condition: found.condition, status: found.status, dryRun: true };
+    if (blind) found = farmStatus({ store: null, dataDir, now, processAlive, open, blind });
     const config = readJson(join(dataDir, 'config.json')) ?? {};
-    mkdirSync(dir, { recursive: true });
-    const state = advance(before, found, now);
-    const persist = () => writeAtomic(path, `${JSON.stringify({ ...state, checkedAt: now, outbox: state.outbox.slice(-KEPT_MESSAGES) }, null, 2)}\n`);
-    persist();
     const sender = transport === undefined ? configuredTransport(config, { store, now: () => now }) : transport;
+    const live = switchedOn(config, sender);
+    if (dryRun) return { condition: found.condition, status: found.status, alerts: live ? `on, through ${sender.name ?? 'the configured transport'}` : NOT_ON, dryRun: true };
+    const state = advance(before, found, now, { earlier: loggedStarts(dir) });
+    const persist = () => writeAtomic(path, `${JSON.stringify({ ...state, checkedAt: now, outbox: state.outbox.slice(-KEPT_MESSAGES) }, null, 2)}\n`);
+    try { mkdirSync(dir, { recursive: true }); persist(); }
+    catch (error) {
+      // Nothing is sent without the record: a message that is not remembered would go out again at every check.
+      // writeAtomic leaves its temporary file when the rename fails; one per check would pile up.
+      try { rmSync(`${path}.${process.pid}.tmp`, { force: true }); } catch { /* it stays */ }
+      const waiting = state.outbox.filter((item) => item.state === 'pending').length;
+      throw Object.assign(new Error(`the watch's record cannot be written (${error.code ?? error.message}), so nothing is sent: a message that is not `
+        + `remembered would go out again at every check. ${waiting ? `${count(waiting, 'message')} for the owner ${waiting === 1 ? 'waits' : 'wait'}` : 'No message waits'}`),
+      { code: 'WATCH_RECORD_NOT_WRITTEN' });
+    }
     let rules = DEFAULT_RULES;
     try { if (store) rules = currentAlertRules(store).rules; } catch { /* a store without the rules table: the defaults */ }
-    const known = new Map((before?.outbox ?? []).map((item) => [item.key, item.state]));
-    await deliver(state, { transport: sender, live: switchedOn(config, sender), rules, now, persist });
+    const known = new Map((before?.outbox ?? []).map((item) => [item.key, `${item.state} ${item.attempts}`]));
+    await deliver(state, { transport: sender, live, rules, now, persist });
     persist();
-    const changed = state.outbox.filter((item) => known.get(item.key) !== item.state).map((item) => `${item.key} ${item.state}`);
-    for (const line of changed) say(line);
-    return { condition: found.condition ? { kind: found.condition.kind, since: found.condition.since } : null, episodes: Object.keys(state.episodes), messages: changed };
+    // One line for every message whose fate changed, a failed attempt included: what was tried, and what the transport said.
+    const changed = state.outbox.filter((item) => known.get(item.key) !== `${item.state} ${item.attempts}`);
+    for (const item of changed) say(`${item.key} ${fate(item)}`);
+    return { condition: found.condition ? { kind: found.condition.kind, since: found.condition.since } : null, episodes: Object.keys(state.episodes),
+      messages: changed.map((item) => `${item.key} ${item.state}`) };
   } finally { store?.close(); }
 }
 
