@@ -198,4 +198,13 @@ test('inside a project development and transfers start first, projects keep thei
   const analyses = waited.map((c, index) => (development(c) ? -1 : index)).filter((index) => index >= 0);
   assert.equal(analyses.length, 2, 'both analyses started');
   assert.ok(analyses[1] - analyses[0] >= RESERVED_START_EVERY, 'and they did not take the starts of development');
+
+  // The same one class down: rechecks that never run out do not starve an analysis that waited.
+  const s = rig(t);
+  const step = (campaignId, taskId) => s.candidate(s.register(campaignId, [commitTask(taskId, issue++)], { projectId: 'wiki' }), taskId);
+  const recheck = (c) => c.taskId === 'RECHECK';
+  const lower = [step('an-3', 'ANALYZE'), step('rc-1', 'RECHECK'), step('rc-2', 'RECHECK')];
+  assert.ok(startInOrder(s, lower, RESERVED_START_EVERY, { stream: recheck }).every(recheck), 'nothing has waited past the bound: rechecks first');
+  const [next] = startInOrder(s, lower, 1, { stream: recheck, age: STARVATION_BOUND_MS });
+  assert.equal(next.taskId, 'ANALYZE', 'the analysis that waited takes the next start although rechecks keep arriving');
 });

@@ -117,6 +117,7 @@ export const taskRank = (taskId) => DEFERRED_TASK_RANK[taskId] ?? 0;
 export const STARVATION_BOUND_MS = 4 * 3_600_000;
 /** At least one start in this many of a project goes to its deferred steps that waited past the bound. */
 export const RESERVED_START_EVERY = 4;
+const DEFERRED_RANKS = [...new Set(Object.values(DEFERRED_TASK_RANK))].sort((a, b) => a - b);
 // How many of the latest starts are read to find each project's last RESERVED_START_EVERY - 1. Rows are read newest
 // first by rowid, which is the order they were recorded in, so the read never scans the table.
 const RECENT_STARTS = 200;
@@ -131,9 +132,10 @@ const RECENT_STARTS = 200;
  * The task class (AW-027) is compared inside a project only, after the project order: which project is offered next is
  * decided exactly as before, and within it development and transfers go before rechecks, and rechecks before analyses
  * and live checks. No step starves: when none of the project's last RESERVED_START_EVERY - 1 starts was a deferred
- * step, its deferred steps that waited longer than STARVATION_BOUND_MS go first, oldest campaign first. That is derived
- * from rows too. A plain "old enough counts as urgent" would end the order exactly when it matters, after an outage,
- * when every waiting analysis is old.
+ * step, its deferred steps that waited longer than STARVATION_BOUND_MS go first, oldest campaign first. The same holds
+ * one class down: when rechecks keep starting and none of those starts was an analysis or live check, the ones that
+ * waited that long go first. That is derived from rows too. A plain "old enough counts as urgent" would end the order
+ * exactly when it matters, after an outage, when every waiting analysis is old.
  */
 export function orderCandidates(store, candidates, config = null, now = Date.now()) {
   const listed = config?.scheduler?.priorityRepositories;
@@ -156,19 +158,26 @@ export function orderCandidates(store, candidates, config = null, now = Date.now
   const classed = config?.scheduler?.taskPriority !== false;
   const cls = (c) => (classed ? taskRank(c.taskId) : 0);
   const waited = (c) => cls(c) > 0 && now - (c.createdAt ?? now) >= STARVATION_BOUND_MS;
-  // The projects whose next start is reserved for their deferred steps that waited past the bound.
-  const reserved = new Set(candidates.filter(waited).map(project));
-  if (reserved.size) {
+  // Per project, the class from which its next start is reserved for steps that waited past the bound: the first
+  // deferred class that has such a step and that none of the project's latest starts reached.
+  const reservedFrom = new Map();
+  const aged = candidates.filter(waited);
+  if (aged.length) {
+    const projects = new Set(aged.map(project));
     const latest = new Map();
     for (const op of store.all('SELECT campaign_id, task_id FROM operations ORDER BY rowid DESC LIMIT ?', RECENT_STARTS)) {
       const key = projectOf.get(op.campaign_id);
-      if (!reserved.has(key)) continue;
+      if (!projects.has(key)) continue;
       const starts = latest.get(key) ?? [];
       if (starts.length < RESERVED_START_EVERY - 1) latest.set(key, [...starts, taskRank(op.task_id)]);
     }
-    for (const [key, starts] of latest) if (starts.some((value) => value > 0)) reserved.delete(key);
+    for (const key of projects) {
+      const starts = latest.get(key) ?? [];
+      const from = DEFERRED_RANKS.find((value) => aged.some((c) => project(c) === key && cls(c) >= value) && !starts.some((start) => start >= value));
+      if (from !== undefined) reservedFrom.set(key, from);
+    }
   }
-  const turn = (c) => (reserved.has(project(c)) && waited(c) ? 0 : 1);
+  const turn = (c) => (waited(c) && cls(c) >= (reservedFrom.get(project(c)) ?? Infinity) ? 0 : 1);
   return [...candidates].sort((a, b) =>
     (rank(a) - rank(b)) ||
     (projectServed.get(project(a)) - projectServed.get(project(b))) ||
