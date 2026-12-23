@@ -42,22 +42,24 @@ function farm(t) {
     return id;
   };
   // After a run that ended on the limit its task waits for the worker; the supervisor tries again in half an hour.
-  const waitsFor = (task = 'T1', campaign = 'camp', retryIn = 31 * 60_000) => store.run(
-    "UPDATE tasks SET state = 'pending', last_error = 'quota: usage limit', retry_at = ? WHERE campaign_id = ? AND task_id = ?", now + retryIn, campaign, task);
+  const waitsFor = (task = 'T1', campaign = 'camp', retryIn = 31 * 60_000, error = 'quota: usage limit') => store.run(
+    "UPDATE tasks SET state = 'pending', last_error = ?, retry_at = ? WHERE campaign_id = ? AND task_id = ?", error, now + retryIn, campaign, task);
   const settled = (task = 'T1', campaign = 'camp', state = 'pending') => store.run(
     'UPDATE tasks SET state = ?, last_error = NULL, retry_at = NULL WHERE campaign_id = ? AND task_id = ?', state, campaign, task);
-  const end = (id, cls) => {
+  // `retryIn`: the worker said when its limit resets, so the run's outcome and the task carry that time (controller.mjs settle).
+  const end = (id, cls, { retryIn = null } = {}) => {
     const op = store.get('SELECT campaign_id, task_id, executor_kind FROM operations WHERE id = ?', id);
-    store.run("UPDATE operations SET state = 'finished', outcome = ?, updated_at = ? WHERE id = ?", JSON.stringify({ class: cls }), now, id);
+    store.run("UPDATE operations SET state = 'finished', outcome = ?, updated_at = ? WHERE id = ?",
+      JSON.stringify({ class: cls, ...(retryIn === null ? {} : { retryAt: now + retryIn }) }), now, id);
     store.journal(op.campaign_id, 'operation-finished', { op: id, executor: op.executor_kind, class: cls }, now);
-    if (cls === 'quota') waitsFor(op.task_id, op.campaign_id); else settled(op.task_id, op.campaign_id, cls === 'result' ? 'implemented' : 'pending');
+    if (cls === 'quota') waitsFor(op.task_id, op.campaign_id, retryIn ?? undefined); else settled(op.task_id, op.campaign_id, cls === 'result' ? 'implemented' : 'pending');
   };
   return {
     dataDir, sent, stop, check, start, end, waitsFor, settled,
     get transport() { return transport; },
     use: (other) => { transport = other ?? recording; },
     /** One whole run, started and ended now. */
-    ran: (cls, options) => end(start(options), cls),
+    ran: (cls, options) => end(start(options), cls, options),
     log: () => readFileSync(join(dataDir, 'farm-watch', 'watch.log'), 'utf8'),
     record: () => JSON.parse(readFileSync(join(dataDir, 'farm-watch', 'state.json'), 'utf8')),
     get store() { return store; },
@@ -207,6 +209,69 @@ test('the limit alarm is about the worker tasks wait for now and counts from the
   assert.equal(g.sent.length, 0, 'no "used up for three weeks" from a task that was not tried again');
 });
 
+test('a fallback worker that fails leaves the task waiting for the first worker\'s limit, and a fallback that succeeds ends the wait', { skip }, async (t) => {
+  // A chain of workers: the task's run ends on the first worker's limit, the supervisor falls back to the second.
+  const chained = async (fallback) => {
+    const f = farm(t);
+    f.running();
+    await f.watch(HOUR, f.running);
+    const round = () => {
+      f.ran('quota');
+      f.ran(fallback, { executor: 'codex-cli' });
+      // The second worker is not there either (or cannot log in): the task waits for a worker of its chain (controller.mjs settle).
+      if (fallback !== 'result') f.waitsFor('T1', 'camp', 31 * 60_000, 'waiting for executor availability: usage limit');
+    };
+    round();
+    let checks = 0;
+    await f.watch(2 * HOUR, () => { f.running(); if (fallback !== 'result' && ++checks % 3 === 0) round(); });
+    return f;
+  };
+  for (const failed of ['unavailable', 'auth']) {
+    const f = await chained(failed);
+    assert.deepEqual(f.sent.map((item) => [item.message.kind, item.message.class]), [['initial', 'B4']], `${failed}: the limit is told, inside the first hour`);
+    assert.match(f.words(f.sent[0]), /limit of claude-cli has been used up for 20 min .*1 run ended on it/, failed);
+  }
+  // The second worker did the step: the task has gone on, and its limit run explains no wait.
+  assert.deepEqual((await chained('result')).kinds(), []);
+});
+
+test('a limit\'s start is the start of the present wait: not a limit run from before a pause in which nobody tried the worker', { skip }, async (t) => {
+  const f = farm(t);
+  f.running();
+  await f.watch(HOUR, f.running);
+  // The task ends on the limit; its campaign is paused at once and stays so for ten days. No run of the worker meanwhile.
+  f.ran('quota');
+  f.store.run("UPDATE campaigns SET control = 'paused' WHERE id = 'camp'");
+  await f.watch(HOUR, f.running);
+  f.skip(10 * 24 * HOUR);
+  f.running();
+  await f.watch(HOUR, f.running);
+  assert.deepEqual(f.kinds(), [], 'a paused campaign waits for no limit');
+  // Resumed, the same task ends on the same limit again. Nothing says that the limit lasted the ten days between.
+  f.store.run("UPDATE campaigns SET control = 'registered' WHERE id = 'camp'");
+  f.ran('quota');
+  await f.watch(HOUR, f.running);
+  assert.deepEqual(f.kinds(), ['initial']);
+  assert.match(f.words(f.sent[0]), /limit of claude-cli has been used up for 20 min .*1 run ended on it/);
+  assert.doesNotMatch(f.words(f.sent[0]), /\d d/);
+
+  // A limit that says when it resets is one wait until then, however far that is: the retry comes when it said.
+  const g = farm(t);
+  g.running();
+  await g.watch(HOUR, g.running);
+  g.ran('quota', { retryIn: 48 * HOUR });
+  await g.watch(HOUR, g.running);
+  assert.deepEqual(g.kinds(), ['initial']);
+  g.skip(47 * HOUR);
+  g.running();
+  g.ran('quota', { retryIn: 48 * HOUR });
+  // The record is lost, so the alarm starts anew: its start is still the first run of the wait.
+  rmSync(join(g.dataDir, 'farm-watch', 'state.json'));
+  await g.watch(HOUR, g.running);
+  assert.deepEqual(g.kinds(), ['initial', 'initial']);
+  assert.match(g.words(g.sent[1]), /limit of claude-cli has been used up for 2 d \(.*2 runs ended on it/);
+});
+
 test('a run that was in flight when the limit began neither delays the first message nor reads as the limit being back', { skip }, async (t) => {
   const f = farm(t);
   campaignStart(f.store, declaration({ campaignId: 'other', tasks: [{ id: 'T1', issue: 901, title: 'another task', deliverable: 'commit',
@@ -318,6 +383,37 @@ test('a failure of the watch itself is not told as an unreadable store', { skip 
   assert.deepEqual([watch.storeFault(sqlite(1)), watch.storeFault(sqlite(25)), watch.storeFault(new TypeError('x is not a function'))], [false, false, false]);
 });
 
+test('one failed check of the watch is not the start of a failure told days later, and its alarm ends at the first check that works', { skip }, async (t) => {
+  const f = farm(t);
+  const broken = (table, fn) => { f.store.db.exec(`ALTER TABLE ${table} RENAME TO ${table}_away`); return fn().finally(() => f.store.db.exec(`ALTER TABLE ${table}_away RENAME TO ${table}`)); };
+  const aboutWatch = () => f.sent.filter((item) => /farm watch/.test(f.words(item))).map((item) => item.message.kind);
+  f.running();
+  await f.watch(HOUR, f.running);
+  // One check fails, on a question that only a quiet farm reaches (nothing waits for a limit, the supervisor runs).
+  await broken('capacity', () => f.watch(WATCH_EVERY_MS, f.running));
+  assert.match(f.log(), /the watch's own check failed \(not the store\)/);
+  // Then a limit holds for two days. Every check works, and tells the limit.
+  f.ran('quota');
+  let checks = 0;
+  await f.watch(48 * HOUR, () => { f.running(); if (++checks % 3 === 0) f.ran('quota'); });
+  assert.deepEqual(aboutWatch(), []);
+  // One more failed check, on another question. Two single failures two days apart are not one failure of two days.
+  await broken('leases', () => f.watch(WATCH_EVERY_MS));
+  assert.deepEqual(aboutWatch(), [], 'nothing is said about the watch, and no duration is made up');
+  assert.deepEqual(f.record().pending['watch-failing'].seen, 1, 'the second failure is a first sight again');
+
+  // A failure that lasts is told, with its own length; it ends at the first check that works, also while the limit holds.
+  f.running();
+  await f.watch(WATCH_EVERY_MS, f.running);
+  await broken('capacity', () => f.watch(HOUR, () => { f.running(); if (++checks % 3 === 0) f.ran('quota'); }));
+  assert.deepEqual(aboutWatch(), ['initial']);
+  assert.match(f.words(f.sent.at(-1)), /farm watch has not been able to check the farm for (30|40) min /);
+  await f.watch(WATCH_EVERY_MS, f.running);
+  assert.deepEqual(aboutWatch(), ['initial', 'resolved']);
+  assert.match(f.words(f.sent.at(-1)), /farm watch checks the farm again/);
+  assert.ok(f.record().episodes.limit, 'the limit is still open: it did not hide that the watch works again');
+});
+
 test('two looks a minute apart are one look, a broken record starts clean, and a running rebuild is not told to remove STOP', { skip }, async (t) => {
   const f = farm(t);
   f.running();
@@ -411,6 +507,31 @@ test('a record that is lost again and again does not repeat the same alarm witho
   rmSync(c.stop); c.running();
   await c.watch(2 * WATCH_EVERY_MS, c.running);
   assert.equal(c.kinds().at(-1), 'resolved');
+  // That end is in the log. A stop that begins after it is a new outage: it is told, lost record or not.
+  rmSync(join(c.dataDir, 'farm-watch', 'state.json'));
+  await c.watch(HOUR, c.running);
+  c.writeStop(); c.ended(c.now());
+  await c.watch(HOUR);
+  assert.equal(c.kinds().at(-1), 'initial', c.log().split('\n').filter(Boolean).at(-1));
+  assert.equal(c.kinds().filter((kind) => kind === 'initial').length, MAX_STARTS_AFTER_LOSS + 1);
+
+  // Three real stops in a day, each told and ended; the record is lost once; a fourth stop is told like the first.
+  const d = farm(t);
+  d.running();
+  for (let stops = 0; stops < 3; stops += 1) {
+    d.writeStop(); d.ended(d.now());
+    await d.watch(HOUR);
+    rmSync(d.stop); d.running();
+    await d.watch(2 * HOUR, d.running);
+  }
+  assert.deepEqual(d.kinds(), ['initial', 'resolved', 'initial', 'resolved', 'initial', 'resolved']);
+  rmSync(join(d.dataDir, 'farm-watch', 'state.json'));
+  await d.watch(HOUR, d.running);
+  d.writeStop(); d.ended(d.now());
+  await d.watch(HOUR);
+  assert.equal(d.kinds().at(-1), 'initial', 'the fourth outage is told within the hour');
+  assert.match(d.words(d.sent.at(-1)), /farm has been stopped for 30 min /);
+  assert.doesNotMatch(d.log(), /held-back/);
 });
 
 test('a record that cannot be written sends nothing and says so where the operator finds it', { skip }, async (t) => {
