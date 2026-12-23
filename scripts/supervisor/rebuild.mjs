@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { POWERSHELL } from '../../src/supervisor/proc.mjs';
-import { rebuild } from '../../src/supervisor/rebuild.mjs';
+import { rebuild, supervisorAmong } from '../../src/supervisor/rebuild.mjs';
 import { selfHostingSettings } from '../../src/supervisor/self-hosting.mjs';
 
 const source = resolve(fileURLToPath(new URL('../..', import.meta.url)));
@@ -54,6 +54,20 @@ const services = {
   },
   processAlive(pid) {
     try { process.kill(pid, 0); return true; } catch (error) { return error.code === 'EPERM'; }
+  },
+  // Whether a supervisor of this installation runs now, read from the command lines of the node processes, which is
+  // also how deploy.ps1's Stop step proves that it exited. null when the processes, or one's command line, cannot be read.
+  supervisorRunning() {
+    const script = "$ProgressPreference = 'SilentlyContinue'; [Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | ForEach-Object { if ($_.CommandLine) { $_.CommandLine } else { '?' } }";
+    const out = spawnSync(POWERSHELL, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')],
+      { encoding: 'utf8', windowsHide: true, timeout: 60_000, maxBuffer: 64 * 1024 * 1024 });
+    if (out.status !== 0) return null;
+    // The supervisor names its script by the real path, which differs from the root's where a folder on the way is a link.
+    const runtime = join(root, '.local/runtime');
+    let real = runtime;
+    try { real = realpathSync(runtime); } catch { /* as given */ }
+    const answers = [runtime, real].map((path) => supervisorAmong(out.stdout.split(/\r?\n/), path));
+    return answers.includes(true) ? true : answers.includes(null) ? null : false;
   },
   sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
   now: Date.now,
