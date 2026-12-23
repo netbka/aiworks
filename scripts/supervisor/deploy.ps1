@@ -185,6 +185,7 @@ function Invoke-All {
   $previous = if (Test-Path "$runtime/src/supervisor/cli.mjs") { (Git @('-C', $runtime, 'rev-parse', 'HEAD')).stdout.Trim() } else { '' }
   $stopBefore = Test-Path "$data/STOP"
   $installing = $false
+  $starting = $false
   try {
     Stop-Runtime
     $installing = $true
@@ -200,9 +201,13 @@ function Invoke-All {
         Note "runtime put back at $previous"
       }
       if ($stopBefore) { $script:KeepStop = 'yes' }
+      $starting = $true
       Start-Runtime
     } catch {
-      throw "deploy failed: $failure. Restoring what ran before failed too: $($_.Exception.Message). THE SUPERVISOR IS STOPPED: fix the cause and deploy again."
+      # Said as it is: a start that failed half way may already have removed STOP and started a task.
+      $left = if ($starting) { 'starting the tasks failed, so STOP may be gone and the supervisor may or may not be running' }
+        else { 'THE SUPERVISOR IS STOPPED: STOP is in place and its tasks are disabled' }
+      throw "deploy failed: $failure. Restoring what ran before failed too: $($_.Exception.Message). So $left. Fix the cause and deploy again: a deploy stops first, whatever state it finds."
     }
     # Said as it is: with no earlier commit to put back (a first install), the tasks run on whatever the install left.
     $restored = if (-not $installing) { 'What ran before was started again; the runtime was not touched' }
