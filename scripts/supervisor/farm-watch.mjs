@@ -4,8 +4,9 @@
 // Usage: node scripts/supervisor/farm-watch.mjs --data <dir> [--dry-run | --test]
 // --dry-run prints the condition it finds and neither writes nor sends anything.
 // --test sends the owner one test message through the alert transport and prints how it went; it checks nothing.
+// The task has no console: a check that fails leaves its reason in <dir>/farm-watch/watch.log.
 import { resolve } from 'node:path';
-import { sendTest, watchOnce } from '../../src/supervisor/farm-watch.mjs';
+import { logFailure, sendTest, watchOnce } from '../../src/supervisor/farm-watch.mjs';
 
 const args = process.argv.slice(2);
 const at = args.indexOf('--data');
@@ -16,10 +17,11 @@ if (!dataDir) {
 }
 try {
   const result = args.includes('--test') ? await sendTest({ dataDir: resolve(dataDir) })
-    : await watchOnce({ dataDir: resolve(dataDir), dryRun: args.includes('--dry-run'), log: (line) => console.error(line) });
+    : await watchOnce({ dataDir: resolve(dataDir), dryRun: args.includes('--dry-run') });
   console.log(JSON.stringify(result));
   if (args.includes('--test') && result.outcome !== 'delivered') process.exitCode = 1;
 } catch (error) {
   console.error(`farm watch failed: ${error.message}`);
+  if (!args.includes('--dry-run')) logFailure(resolve(dataDir), error);
   process.exitCode = 1;
 }
