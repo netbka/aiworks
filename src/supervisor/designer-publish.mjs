@@ -314,7 +314,7 @@ export async function publishTemplate(session, source, { comment, forms: sources
   const current = before.json;
   if (before.status !== 200 || current?.__id !== id) return failed(name, 'process', `reading it on the target failed (${brief(before)})`);
   note.before = current.version;
-  if (current.draft === true) return failed(name, 'process', `the target holds an unpublished draft of it (version ${current.version}): someone edits it; nothing was written`);
+  if (current.draft === true) return failed(name, 'process', `the target holds an unpublished draft of it (version ${current.version}): someone edits it, or an earlier call saved it and stopped; publish or discard it in the Designer; nothing was written`);
   const forms = [];
   for (const form of source.template.forms ?? []) {
     if (form?.widget?.deleted === true) { forms.push(form); continue; }
@@ -353,14 +353,20 @@ export async function publishTemplate(session, source, { comment, forms: sources
   if (!held.locked || held.unreadable) return failed(name, 'process', lockFailure(held));
   const released = held.unlocked ? '' : `; ${NOT_RELEASED}`;
   const left = 'the draft this call saved stays on the target: publish or discard it in the Designer before a retry';
-  if (held.response?.stage === 'draft') return failed(name, 'process', `saving it as a draft failed (${brief(held.response)}); nothing was published${released}`, { before: current.version });
+  if (held.response?.stage === 'draft') return failed(name, 'process', `saving it as a draft failed (${brief(held.response)}); nothing was published; the target may still have stored a draft: check the Designer before a retry${released}`, { before: current.version });
   if (held.response?.stage === 'unseen') return failed(name, 'process', `the target did not show the saved draft in time; nothing was published; ${left}${released}`, { before: current.version });
   if (!ok(held.response)) return failed(name, 'process', `publishing it failed (${brief(held.response)}); ${left}${released}`, { before: current.version });
-  const after = await session.call('GET', `/api/bpm/templates/${id}`);
-  const now = after.json;
+  // The publication is answered with 202 too: read it back once the target shows it published.
+  let after = null;
+  for (let attempt = 0; attempt < draftWait.tries; attempt += 1) {
+    if (attempt) await new Promise((resolve) => setTimeout(resolve, draftWait.ms));
+    after = await session.call('GET', `/api/bpm/templates/${id}`);
+    if (after.status === 200 && after.json?.draft === false && after.json.version > current.version) break;
+  }
+  const now = after?.json;
   const published = Number.isInteger(now?.version) ? await session.call('GET', `/api/bpm/templates/public/${id}/${now.version}`) : null;
   const same = (template) => Boolean(template) && digest(parts(template)) === digest(parts(body)) && digest(pins(template.forms)) === digest(pins(forms));
-  const readback = held.unlocked && after.status === 200 && now?.draft === false && now.version > current.version && same(now) && published?.status === 200 && same(published.json);
+  const readback = held.unlocked && after?.status === 200 && now?.draft === false && now.version > current.version && same(now) && published?.status === 200 && same(published.json);
   return { object: `${name.namespace}/${name.code}`, kind: 'process', status: 'published', before: current.version, version: now?.version ?? null,
     pins: pins(forms), readback: readback ? 'match' : 'differs', ...(held.unlocked ? {} : { reason: NOT_RELEASED }) };
 }
