@@ -49,6 +49,8 @@ export const MAX_SEND_ATTEMPTS = 5;
 /** How the supervisor words a campaign whose next step may start now (controller.mjs settle writes it to next_action). */
 export const READY_PREFIX = 'dispatch ';
 const KEPT_MESSAGES = 40;
+const NOT_ON = 'owner alerts are not switched on in config.json (ownerIntervention.deliver, alerts.transport)';
+const switchedOn = (config, sender) => config.ownerIntervention?.enabled === true && config.ownerIntervention?.deliver === true && sender?.live === true;
 const CLASS = Object.freeze({ stopped: 'B5', 'rebuild-unfinished': 'B5', 'no-progress': 'B5', limit: 'B4' });
 
 const readJson = (path) => { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; } };
@@ -235,7 +237,7 @@ export async function deliver(state, { transport, live, rules, now, persist }) {
     if (item.state === 'sending') Object.assign(item, { state: 'unknown', note: 'the check stopped while sending; it may have arrived, so it is not sent again' });
   }
   for (const item of state.outbox.filter((entry) => entry.state === 'pending')) {
-    if (!live) { Object.assign(item, { state: 'not-sent', note: 'owner alerts are not switched on in config.json (ownerIntervention.deliver, alerts.transport)' }); continue; }
+    if (!live) { Object.assign(item, { state: 'not-sent', note: NOT_ON }); continue; }
     const decision = alertDecision(item, rules, now);
     if (decision === 'mute') { Object.assign(item, { state: 'muted', note: "the owner's alert rules mute it" }); continue; }
     if (decision === 'hold') continue;
@@ -275,7 +277,7 @@ export async function watchOnce({ dataDir, now = Date.now(), dryRun = false, tra
     const persist = () => writeAtomic(path, `${JSON.stringify({ ...state, checkedAt: now, outbox: state.outbox.slice(-KEPT_MESSAGES) }, null, 2)}\n`);
     persist();
     const sender = transport === undefined ? configuredTransport(config, { store, now: () => now }) : transport;
-    const live = config.ownerIntervention?.enabled === true && config.ownerIntervention?.deliver === true && sender?.live === true;
+    const live = switchedOn(config, sender);
     let rules = DEFAULT_RULES;
     try { if (store) rules = currentAlertRules(store).rules; } catch { /* a store without the rules table: the defaults */ }
     const known = new Map((before?.outbox ?? []).map((item) => [item.key, item.state]));
@@ -287,4 +289,21 @@ export async function watchOnce({ dataDir, now = Date.now(), dryRun = false, tra
     }
     return { condition: condition ? { kind: condition.kind, since: condition.since } : null, episode: state.episode?.kind ?? null, messages: changed };
   } finally { store?.close(); }
+}
+
+/**
+ * One test message through the transport and the switches a real alarm uses: after an installation it proves that the
+ * watch's own process reaches the owner, without waiting for an outage. Only config.json is read; the store and the
+ * watch's record are not touched, and the owner's alert rules are not asked, since the operator sends it on purpose.
+ */
+export async function sendTest({ dataDir, now = Date.now(), transport = undefined }) {
+  const config = readJson(join(dataDir, 'config.json')) ?? {};
+  const sender = transport === undefined ? configuredTransport(config, { store: null, now: () => now }) : transport;
+  if (!switchedOn(config, sender)) return { outcome: 'not-sent', note: NOT_ON };
+  const message = outsideMessage({ kind: 'test', project: 'AIWorks farm', class: null, route: 'itself', link: null, tasks: [],
+    blocked: 'This is a test of the farm watch: it can reach you. Nothing is wrong.', impact: null, nextAction: null, safeState: null });
+  let answer;
+  try { answer = await sender.send({ key: `farm:test:${now}`, message, alert: renderAlert(message) }); }
+  catch (error) { answer = { delivered: false, outcome: 'unknown', receipt: String(error?.message ?? error) }; }
+  return { outcome: answer?.delivered === true ? 'delivered' : answer?.outcome ?? 'unknown', note: typeof answer?.receipt === 'string' ? answer.receipt.slice(0, 300) : null };
 }

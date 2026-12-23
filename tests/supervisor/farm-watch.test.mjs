@@ -6,7 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { campaignStart } from '../../src/supervisor/api.mjs';
-import { ALARM_AFTER_MS, WATCH_EVERY_MS, watchOnce } from '../../src/supervisor/farm-watch.mjs';
+import { ALARM_AFTER_MS, WATCH_EVERY_MS, sendTest, watchOnce } from '../../src/supervisor/farm-watch.mjs';
 import { Store } from '../../src/supervisor/store.mjs';
 import { declaration, SQLITE } from './helpers.mjs';
 
@@ -99,4 +99,12 @@ test('an exhausted AI usage limit is reported once from the journal and closed b
   finished('result');
   await f.watch(HOUR, f.running);
   assert.deepEqual(f.sent.map((item) => item.message.kind), ['initial', 'resolved']);
+
+  // The operator's test message uses the same transport and switch, and leaves the watch's record alone.
+  const transport = { live: true, dedup: 'none', send: async (item) => { f.sent.push(item); return { delivered: true, outcome: 'delivered' }; } };
+  assert.equal((await sendTest({ dataDir: f.dataDir, now: f.now(), transport })).outcome, 'delivered');
+  assert.equal(f.sent.at(-1).alert.title, 'Notice: AIWorks farm');
+  writeFileSync(join(f.dataDir, 'config.json'), JSON.stringify({ ownerIntervention: { enabled: true, deliver: false } }));
+  assert.equal((await sendTest({ dataDir: f.dataDir, now: f.now(), transport })).outcome, 'not-sent');
+  assert.equal(f.sent.length, 3, 'nothing leaves while owner alerts are switched off');
 });
