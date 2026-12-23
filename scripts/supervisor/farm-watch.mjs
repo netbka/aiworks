@@ -2,9 +2,10 @@
 // One check of the farm watch (AW-027, src/supervisor/farm-watch.mjs). The task 'AIWorks Watch'
 // (install-watch-task.ps1) runs it every 10 minutes; it tells the owner when the farm is not working.
 // Usage: node scripts/supervisor/farm-watch.mjs --data <dir> [--dry-run | --test]
-// --dry-run prints the condition it finds and neither writes nor sends anything.
+// --dry-run prints the condition it finds and whether a message could leave; it neither writes nor sends anything.
 // --test sends the owner one test message through the alert transport and prints how it went; it checks nothing.
-// The task has no console: a check that fails leaves its reason in <dir>/farm-watch/watch.log.
+// The task has no console: a check that fails leaves its reason in <dir>/farm-watch/watch.log, or in
+// <dir>/farm-watch.log when that folder cannot be written.
 import { resolve } from 'node:path';
 import { logFailure, sendTest, watchOnce } from '../../src/supervisor/farm-watch.mjs';
 

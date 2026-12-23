@@ -131,7 +131,9 @@ const RECENT_STARTS = 200;
  * the order listed, so other projects only get the capacity those steps leave. A running operation is never stopped.
  * The task class (AW-027) is compared inside a project only, after the project order: which project is offered next is
  * decided exactly as before, and within it development and transfers go before rechecks, and rechecks before analyses
- * and live checks. No step starves: when none of the project's last RESERVED_START_EVERY - 1 starts was a deferred
+ * and live checks. Projects that tie (two that were never served, or served in the same millisecond) are ordered by
+ * their oldest waiting campaign and then by their key, so that the class never decides between two projects.
+ * No step starves: when none of the project's last RESERVED_START_EVERY - 1 starts was a deferred
  * step, its deferred steps that waited longer than STARVATION_BOUND_MS go first, oldest campaign first. The same holds
  * one class down: when rechecks keep starting and none of those starts was an analysis or live check, the ones that
  * waited that long go first. That is derived from rows too. A plain "old enough counts as urgent" would end the order
@@ -155,6 +157,9 @@ export function orderCandidates(store, candidates, config = null, now = Date.now
     if (key) projectOf.set(row.id, key);
     if (key && projectServed.has(key)) projectServed.set(key, Math.max(projectServed.get(key), served.get(row.id) ?? -Infinity));
   }
+  // A project's oldest campaign among the candidates: what orders projects that tie on "served".
+  const projectAge = new Map();
+  for (const c of candidates) projectAge.set(project(c), Math.min(projectAge.get(project(c)) ?? Infinity, c.createdAt ?? 0));
   const classed = config?.scheduler?.taskPriority !== false;
   const cls = (c) => (classed ? taskRank(c.taskId) : 0);
   const waited = (c) => cls(c) > 0 && now - (c.createdAt ?? now) >= STARVATION_BOUND_MS;
@@ -180,7 +185,9 @@ export function orderCandidates(store, candidates, config = null, now = Date.now
   const turn = (c) => (waited(c) && cls(c) >= (reservedFrom.get(project(c)) ?? Infinity) ? 0 : 1);
   return [...candidates].sort((a, b) =>
     (rank(a) - rank(b)) ||
+    // Two projects that were never served give NaN here (-Infinity minus itself), which reads as a tie like any other.
     (projectServed.get(project(a)) - projectServed.get(project(b))) ||
+    (projectAge.get(project(a)) - projectAge.get(project(b))) || project(a).localeCompare(project(b)) ||
     (turn(a) - turn(b)) || (turn(a) ? cls(a) - cls(b) : (a.createdAt ?? 0) - (b.createdAt ?? 0)) ||
     ((served.get(a.campaignId) ?? -Infinity) - (served.get(b.campaignId) ?? -Infinity)) ||
     ((a.createdAt ?? 0) - (b.createdAt ?? 0)) || a.campaignId.localeCompare(b.campaignId) ||

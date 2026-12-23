@@ -125,7 +125,7 @@ The scheduler is a function inside the existing controller, not a new process. E
 
 Order of candidates:
 
-1. Project (`target.tenantId` + `target.projectId`) whose most recent admitted operation is **oldest**. Projects never served come first.
+1. Project (`target.tenantId` + `target.projectId`) whose most recent admitted operation is **oldest**. Projects never served come first. Projects that tie (two never served) are ordered by their oldest waiting campaign, then by their key, so the task class below never decides between projects.
 2. Within a project, the task class (AW-027): a step that moves a change forward (development, a transfer, and any task id not listed below) before `RECHECK`, and `RECHECK` before `ANALYZE` and `LIVE_CHECK`. The class is read from the task id, so a declaration that names its steps differently is ordered as before; `config.json` `scheduler.taskPriority: false` switches the classes off.
 3. Within a class, the campaign whose most recent admitted operation is oldest; then campaign `created_at`, then id.
 4. Within a campaign: verify before implement; then declaration order (`ord`).

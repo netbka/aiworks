@@ -186,6 +186,17 @@ test('inside a project development and transfers start first, projects keep thei
     'development and transfers, then the recheck, then the analyses');
   assert.deepEqual(['constructor', 'toString', '__proto__', 'DEVELOP', undefined].map(taskRank), [0, 0, 0, 0, 0], 'only the listed ids are deferred');
 
+  // Two projects that were never served tie as projects. The class does not decide between them: the project whose
+  // campaign is older gets the first start, whatever its step, with the classes on as with them off.
+  const fresh2 = rig(t);
+  let fresh = 200;
+  const never = (campaignId, taskId, projectId, minutesAgo) =>
+    ({ ...fresh2.candidate(fresh2.register(campaignId, [commitTask(taskId, fresh++)], { projectId }), taskId), createdAt: fresh2.now() - minutesAgo * 60_000 });
+  const tied = [never('new-an', 'ANALYZE', 'newer', 2), never('old-an', 'ANALYZE', 'older', 3), never('new-dev', 'DEVELOP', 'newer', 1)];
+  assert.deepEqual(orderCandidates(fresh2.store, tied, null, fresh2.now()).map((c) => c.campaignId), ['old-an', 'new-dev', 'new-an'],
+    'the older project first, although its step is an analysis; inside the other one development before the analysis');
+  assert.equal(orderCandidates(fresh2.store, tied, { scheduler: { taskPriority: false } }, fresh2.now())[0].campaignId, 'old-an', 'the same project with the classes off');
+
   // Development never runs out. Analyses that have not waited long stay behind it; once they have waited past the bound,
   // each gets a start, one in every RESERVED_START_EVERY, and development keeps the others.
   const r = rig(t);
@@ -193,8 +204,8 @@ test('inside a project development and transfers start first, projects keep thei
   const one = (campaignId, taskId) => r.candidate(r.register(campaignId, [commitTask(taskId, issue++)], { projectId: 'wiki' }), taskId);
   const queue = [one('an-1', 'ANALYZE'), one('an-2', 'ANALYZE'), one('dev-1', 'DEVELOP'), one('dev-2', 'DEVELOP')];
   const development = (c) => c.taskId === 'DEVELOP';
-  const fresh = startInOrder(r, queue, 2 * RESERVED_START_EVERY, { stream: development });
-  assert.ok(fresh.every(development), 'nothing has waited past the bound: development first');
+  const early = startInOrder(r, queue, 2 * RESERVED_START_EVERY, { stream: development });
+  assert.ok(early.every(development), 'nothing has waited past the bound: development first');
   const waited = startInOrder(r, queue, 2 * RESERVED_START_EVERY, { stream: development, age: STARVATION_BOUND_MS });
   const analyses = waited.map((c, index) => (development(c) ? -1 : index)).filter((index) => index >= 0);
   assert.equal(analyses.length, 2, 'both analyses started');

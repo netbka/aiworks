@@ -5,12 +5,15 @@
 // and resumes only the campaigns this invocation paused, under their identical registered declaration.
 // Every step is recorded in a private state file under <data>/rebuild before or after it acts, so running the same
 // command again after a failure or a crash continues from the first step not finished, never repeats one that finished
-// (except after a restore that failed once the previous runtime was started again: then it stops and backs up afresh),
-// and never resumes a campaign it did not pause. External commands come from `services` (scripts/supervisor/rebuild.mjs
+// (except when the supervisor may have run again since the stop, after a restore that started the previous runtime or a
+// STOP removed by hand: then it stops and backs up afresh, keeping the first backup), and never resumes a campaign it did
+// not pause. External commands come from `services` (scripts/supervisor/rebuild.mjs
 // runs them hidden through ProcessStartInfo); this module only reads and writes the store and the private files.
 // A failure after the supervisor was stopped never leaves it stopped (AW-027): the runtime that ran before is put back and
 // started, the campaigns this rebuild paused are resumed, and the error says what failed (restore, below).
-import { appendFileSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+// A farm that somebody stopped on purpose stays stopped: the rebuild never removes a STOP file it did not write and starts
+// nothing under one (judgeStop), and it never starts a runtime that it knows may be half replaced (unheld).
+import { appendFileSync, existsSync, mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, statSync, writeSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -28,6 +31,9 @@ const SHA = /^[0-9a-f]{40}$/;
 // The steps in order; state.phase is the last one finished. 'draining' covers pause, drain and stop, which repeat safely.
 const PHASES = ['draining', 'stopped', 'backed-up', 'installed', 'started', 'resumed'];
 const TAIL = 4000;
+// A supervisor whose last lease ended less than this ago is not asked about at all: a step a little longer than a lease
+// is ordinary. Past it the rebuild looks at the STOP file and at the supervisor's process (unheld).
+const LEASE_SLACK_MS = 120_000;
 const digest = (value) => createHash('sha256').update(canonicalJson(value ?? null), 'utf8').digest('hex');
 
 /**
@@ -65,6 +71,21 @@ export function openWork(store) {
     open.push(...store.all('SELECT release_id FROM release_activity').map((r) => `release command custody ${r.release_id}`));
   }
   return open;
+}
+
+/**
+ * Whether one of these node processes is the supervisor of the runtime at `runtime`: node running that runtime's
+ * `src/supervisor/cli.mjs serve`, found by its full script path as deploy.ps1 finds it. The keeper (`keep`) alone is
+ * not one: it only starts `serve` again and holds no campaign. Each entry is a command line, or `?` for a process whose
+ * command line could not be read (another account's): with one of those and no supervisor seen the answer is null,
+ * since it cannot be told.
+ */
+export function supervisorAmong(commandLines, runtime) {
+  const literal = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const script = [...String(runtime).split(/[\\/]+/).filter(Boolean), 'src', 'supervisor', 'cli.mjs'].map(literal).join('[\\\\/]+');
+  const serve = new RegExp(`${script}"?\\s+"?serve"?(?:\\s|$)`, 'i');
+  const lines = commandLines.map((line) => String(line ?? '').trim());
+  return lines.some((line) => serve.test(line)) ? true : lines.includes('?') ? null : false;
 }
 
 /** What must survive the rebuild, per campaign: authority, budget use, task outcomes and retry timers, runs and history. */
@@ -141,7 +162,9 @@ const refuse = (code, message) => { throw new RebuildError(code, `${message}; no
 /**
  * Run the rebuild of the installation at `options.root` from the operator checkout `options.source`.
  * services: { exec(file, args, { cwd, timeoutMs }), maintain(step, { sha, main, keepStop }), dashboardAnswers(port),
- * processAlive(pid), sleep(ms), now(), log(line) }; exec and maintain resolve to { exitCode, stdout, stderr }.
+ * processAlive(pid), supervisorRunning(), sleep(ms), now(), log(line) }; exec and maintain resolve to { exitCode, stdout,
+ * stderr }. supervisorRunning says whether a supervisor process of this installation runs now (supervisorAmong); it may
+ * be missing or answer null, which means that it cannot be told.
  */
 export async function rebuild(options, services) {
   const root = resolve(options.root);
@@ -167,11 +190,15 @@ export async function rebuild(options, services) {
     return { exitCode: out.exitCode, stdout: String(out.stdout ?? ''), stderr: String(out.stderr ?? '') };
   };
   const git = (step, args, cwd) => exec(step, 'git', args, cwd);
+  // What tells one STOP file from another: when it was written and what it says. `state.ownStop` is the STOP this
+  // rebuild's own Stop step left, so a STOP in place that is not that one was written by somebody else (judgeStop).
+  const stopMark = () => { try { return `${statSync(paths.stop).mtimeMs}:${readFileSync(paths.stop, 'utf8').slice(0, 200)}`; } catch { return null; } };
   const maintain = async (step, params = {}) => {
     log(`deploy.ps1 -Step ${step}`);
     const out = await services.maintain(step, params);
     evidence(`deploy-${step.toLowerCase()}`, { params, exitCode: out.exitCode, stdout: tail(out.stdout), stderr: tail(out.stderr) });
     for (const line of String(out.stdout ?? '').split(/\r?\n/).filter(Boolean)) log(`  ${line}`);
+    if (step === 'Stop') { state.ownStop = stopMark(); save(); }
     return out;
   };
   const withStore = (fn, { readOnly = true } = {}) => {
@@ -225,12 +252,23 @@ export async function rebuild(options, services) {
       }
       const previousRuntime = (await git('preflight', ['rev-parse', 'HEAD'], paths.runtime)).stdout.trim();
       state = { version: 1, id: `${new Date(now()).toISOString().replace(/[-:]/g, '').slice(0, 15)}-${randomBytes(3).toString('hex')}`, target,
-        trustedMain: settings.local ? 'local' : 'origin', previousRuntime, stopPreexisting: fresh.stopPreexisting, phase: 'draining',
+        trustedMain: settings.local ? 'local' : 'origin', previousRuntime, stopPreexisting: fresh.stopPreexisting, ownStop: null, phase: 'draining',
         stopWritten: false, paused: [], startedAt: new Date(now()).toISOString() };
       mkdirSync(join(paths.dir, state.id), { recursive: true });
       save();
       log(`rebuild ${state.id}: ${previousRuntime.slice(0, 12)} -> ${target} (trusted ${state.trustedMain} main)`);
     } else log(`rebuild ${state.id}: continuing after '${state.phase}' towards ${target}`);
+    // After the stop and before the start, STOP must be in place: deploy.ps1 installs nothing without it, and a supervisor
+    // started meanwhile may have opened runs and changed the store. When it was taken away by hand, the rebuild goes
+    // back to the step that drains and stops; the first backup stays. A STOP that was there before the rebuild went with
+    // it: whoever took it away wants the supervisor to run, so it is not written back at the end.
+    if (['stopped', 'backed-up'].includes(state.phase) && !existsSync(paths.stop)) {
+      log(`STOP is no longer in place after '${state.phase}': draining and stopping again before anything is installed${state.stopPreexisting ? '; the STOP from before the rebuild is not kept any more' : ''}`);
+      state.phase = 'draining';
+      state.stopWritten = false;
+      state.stopPreexisting = false;
+      save();
+    }
 
     // From the first Stop until the new runtime is seen running, the supervisor is down because of this rebuild. A
     // failure in that stretch is answered by restore(): nothing is left stopped. A rebuild continued after a crash in it
@@ -240,6 +278,8 @@ export async function rebuild(options, services) {
     // ---- Pause admissions, drain, stop and prove the drain. ----
     if (state.phase === 'draining') {
       const deadline = now() + waitMinutes * 60_000;
+      // What this run did about open work that no supervisor holds (unheld).
+      const settle = { startedAt: null, noted: -Infinity };
       for (;;) {
         pauseAdmissions();
         if (!state.stopWritten) {
@@ -247,12 +287,22 @@ export async function rebuild(options, services) {
           // A campaign registered while the drain waits is paused too, so nothing new is admitted.
           for (let open = withStore(openWork); open.length; pauseAdmissions(), open = withStore(openWork)) {
             if (now() >= deadline) {
+              const idle = supervisorHolds(LEASE_SLACK_MS) ? '' : `, and ${unheldFor()}`;
               const kept = abandon();
-              throw new RebuildError('DRAIN_TIMEOUT', `work was still open after ${waitMinutes} minutes (${open.slice(0, 5).join(', ')}); nothing was replaced and the campaigns this rebuild paused were resumed${kept.length ? `, except ${kept.map((k) => `${k.id} (${k.why})`).join(', ')}` : ''}. Run npm run rebuild again later`);
+              throw new RebuildError('DRAIN_TIMEOUT', `work was still open after ${waitMinutes} minutes (${open.slice(0, 5).join(', ')})${idle}; nothing was replaced and the campaigns this rebuild paused were resumed${kept.length ? `, except ${kept.map((k) => `${k.id} (${k.why})`).join(', ')}` : ''}. Run npm run rebuild again later`);
+            }
+            // Only a running supervisor finishes an open run or records how it ended (controller.mjs reconcile, on every
+            // tick: a result is consumed, a run that never launched is launched, a run whose worker is gone is settled).
+            // With none, waiting proves nothing, however long.
+            if (!supervisorHolds(LEASE_SLACK_MS) && await unheld(open, settle) === 'half-replaced') {
+              // The restore puts the previous revision back, starts it and resumes the campaigns: its supervisor records the work.
+              down = true;
+              throw new RebuildError('RUNTIME_HALF_REPLACED', `work is open (${open.slice(0, 5).join(', ')}), ${unheldFor()}, and the runtime may be half replaced by an earlier attempt, so it was not started as it is`);
             }
             if (now() - noted >= 300_000) { log(`waiting for ${open.length} open run(s) to finish and be recorded: ${open.slice(0, 5).join(', ')}`); noted = now(); }
             await services.sleep(pollMs);
           }
+          judgeStop();
           state.stopWritten = true;
           save();
         }
@@ -278,7 +328,11 @@ export async function rebuild(options, services) {
 
     // ---- Back up the drained store. Nothing writes it while the supervisor and dashboard are stopped. ----
     if (state.phase === 'stopped') {
-      const backup = join(paths.dir, state.id, 'supervisor.db');
+      // The first copy is the store before anything of this rebuild was installed: once it is complete it is never
+      // replaced. A rebuild that drains again takes its copy under another name; `backup` is the copy `drained` matches.
+      const first = join(paths.dir, state.id, 'supervisor.db');
+      if (state.backup && existsSync(first)) state.firstBackup = first;
+      const backup = state.firstBackup ? join(paths.dir, state.id, 'supervisor.after-restart.db') : first;
       rmSync(backup, { force: true });
       const db = new DatabaseSync(paths.db, { readOnly: true });
       try { db.exec(`VACUUM INTO '${backup.replaceAll("'", "''")}'`); } finally { db.close(); }
@@ -286,7 +340,7 @@ export async function rebuild(options, services) {
       state.backup = backup;
       state.phase = 'backed-up';
       save();
-      log(`drained store backed up to ${backup}`);
+      log(`drained store backed up to ${backup}${state.firstBackup ? `; the first backup stays at ${state.firstBackup}` : ''}`);
     }
 
     // ---- Install the exact trusted revision with its locked dependencies, then check it. ----
@@ -340,7 +394,8 @@ export async function rebuild(options, services) {
       save();
     }
     const summary = { id: state.id, target: state.target, previousRuntime: state.previousRuntime, resumed: state.result.resumed, kept: state.result.kept,
-      stopKept: state.stopPreexisting, dashboard: state.dashboard, backup: state.backup, evidence: join(paths.dir, state.id) };
+      stopKept: state.stopPreexisting, dashboard: state.dashboard, backup: state.backup, ...(state.firstBackup ? { firstBackup: state.firstBackup } : {}),
+      evidence: join(paths.dir, state.id) };
     renameSync(paths.state, join(paths.dir, state.id, 'state.json'));
     return summary;
   } finally {
@@ -393,6 +448,93 @@ export async function rebuild(options, services) {
     return kept;
   }
 
+  // Whether a supervisor is there to finish or record open work. Every campaign that needs a controller has a lease,
+  // renewed on every tick, so with such campaigns and no lease that is live (or ended less than `slackMs` ago) none
+  // runs. Without such a campaign no lease can prove it either way, and it is taken to run.
+  function supervisorHolds(slackMs = 0) {
+    return withStore((store) => !store.get("SELECT COUNT(*) AS n FROM campaigns WHERE control IN ('registered', 'paused', 'cancel-requested')").n
+      || store.get('SELECT COUNT(*) AS n FROM leases WHERE expires_at > ?', now() - slackMs).n > 0);
+  }
+
+  function minutes(ms) { return `${Math.max(1, Math.round(ms / 60_000))} min`; }
+  // For how long no supervisor has held the campaigns, in words.
+  function unheldFor() {
+    const at = withStore((store) => store.get('SELECT MAX(expires_at) AS at FROM leases').at);
+    return Number.isFinite(at) && at <= now() ? `no supervisor has held the campaigns for ${minutes(now() - at)}` : 'no supervisor holds the campaigns';
+  }
+  // Whether a supervisor process of this installation runs now: true, false, or null when that cannot be told.
+  async function supervisorRuns() {
+    try { const answer = await services.supervisorRunning?.(); return typeof answer === 'boolean' ? answer : null; } catch { return null; }
+  }
+
+  // Whose STOP it is, read from the file before this rebuild's own Stop step, never only from what was recorded when the
+  // rebuild began. `stopPreexisting` says that the farm is stopped on purpose: the rebuild then starts nothing and leaves
+  // STOP in place at its end.
+  //  - A STOP from before that is gone was taken away by hand: whoever did that wants the supervisor to run.
+  //  - A STOP in place that is not the one this rebuild's own Stop step left (stopMark) was written by somebody else
+  //    meanwhile: an operator, or a deploy in another session.
+  //  - While the runtime may be half replaced, a STOP in place says nothing of the kind: an install needs it, and the
+  //    rebuild's own message asks for it.
+  function judgeStop() {
+    const mark = stopMark();
+    if (state.stopPreexisting && mark === null) {
+      log('the STOP from before the rebuild was taken away: it is not kept any more');
+      state.stopPreexisting = false;
+      save();
+    } else if (!state.stopPreexisting && mark !== null && mark !== state.ownStop && state.installStarted !== true) {
+      log('a STOP this rebuild did not write is in place: the farm is stopped on purpose, so the rebuild starts nothing and keeps STOP');
+      state.stopPreexisting = true;
+      save();
+    }
+  }
+
+  // Work is open and the farm is stopped on purpose. Only the one who stopped it starts it again, and until then nobody
+  // records the work: the rebuild is given up as at the drain limit, with nothing started and STOP where it is.
+  function stoppedOnPurpose(open) {
+    const kept = abandon();
+    throw new RebuildError('STOPPED_WITH_OPEN_WORK', `work is open (${open.slice(0, 5).join(', ')}) and the farm is stopped on purpose: the STOP file is in place and this rebuild did not write it, so the rebuild started nothing and left STOP where it is. Nothing was replaced and the campaigns this rebuild paused were resumed${kept.length ? `, except ${kept.map((k) => `${k.id} (${k.why})`).join(', ')}` : ''}. Run npm run rebuild again once the supervisor runs and has recorded the work`);
+  }
+
+  // Work is open and no supervisor has held the campaigns for LEASE_SLACK_MS. One look per poll of the drain:
+  //  - the farm is stopped on purpose (judgeStop): nothing is started and the rebuild ends (stoppedOnPurpose);
+  //  - a supervisor process runs: a long step, or a step that hangs, outlasts its leases. It is waited for as long as
+  //    the drain limit allows, and never started over;
+  //  - the runtime may be half replaced by an earlier attempt: it is never started as it is ('half-replaced': the caller
+  //    has the previous revision put back and started);
+  //  - otherwise the supervisor died, or a start failed half way: the runtime is started once, as it is, so that the
+  //    supervisor settles the work by its own rules. When no supervisor process runs after twice the start limit, the
+  //    rebuild ends and says so, and does not wait out the drain limit for work nobody can finish. When it cannot be
+  //    told whether one runs, the drain goes on to its limit, as it did before the rebuild started anything.
+  async function unheld(open, settle) {
+    judgeStop();
+    if (state.stopPreexisting && state.installStarted !== true) stoppedOnPurpose(open);
+    const work = `work is open (${open.slice(0, 5).join(', ')})`;
+    const note = (line) => { if (now() - settle.noted >= 300_000) { log(line); settle.noted = now(); } };
+    const running = await supervisorRuns();
+    if (running === true) {
+      note(`${work}; a supervisor process is running, but ${unheldFor()} (a long step, or one that hangs): waiting for it`);
+      return 'waiting';
+    }
+    if (state.installStarted === true) return 'half-replaced';
+    const after = 'Nothing was replaced, and the campaigns this rebuild paused stay paused. Fix the cause and run npm run rebuild again: it continues here';
+    if (settle.startedAt === null) {
+      log(`${work} and ${unheldFor()}: starting the runtime as it is`);
+      const start = await maintain('Start', { keepStop: false });
+      if (start.exitCode !== 0) {
+        throw new RebuildError('START_FAILED', `${work} and ${unheldFor()}; starting the runtime failed (deploy.ps1 -Step Start, exit ${start.exitCode}): ${tail(start.stderr).trim()}. ${after}`);
+      }
+      settle.startedAt = now();
+      return 'started';
+    }
+    // Twice the usual wait, as in the restore: a keeper that was still ending is started again by its task's 5-minute trigger.
+    if (now() - settle.startedAt < startTimeoutMs * 2) return 'started';
+    if (running === false) {
+      throw new RebuildError('SUPERVISOR_NOT_STARTED', `${work}; the supervisor's tasks were started ${minutes(now() - settle.startedAt)} ago, but no supervisor process runs and none has taken the campaigns (supervisor.log says why). ${after}`);
+    }
+    note(`${work}; the supervisor's tasks were started ${minutes(now() - settle.startedAt)} ago and ${unheldFor()}; whether a supervisor process runs cannot be told here: waiting for one until the drain limit`);
+    return 'waiting';
+  }
+
   // The new supervisor holds a lease under the installed commit. Without a campaign that needs a controller there is
   // no lease to prove it, and the scheduled task's own state is what deploy.ps1 reported.
   async function controllerStarted(revision = state.target, timeoutMs = startTimeoutMs) {
@@ -435,9 +577,11 @@ export async function rebuild(options, services) {
     // What a failed restore leaves and what the same command does next, kept in step with the phase saved below.
     let left = `the new runtime ${short(state.target)} stays installed, and its supervisor may be running or stopped`;
     let next = `it starts ${short(state.target)} again`;
+    // What to do, when it is more than running the same command again.
+    let advice = null;
     const notRestored = (step, detail) => {
       log(`not restored (${step}: ${detail}); the state file keeps phase '${state.phase}'`);
-      return Object.assign(new RebuildError(cause.code, `${cause.message}. Putting back what ran before failed too (${step}: ${detail}): ${left}. The campaigns this rebuild paused stay paused. Fix the cause and run npm run rebuild again: ${next}`), { restored: false });
+      return Object.assign(new RebuildError(cause.code, `${cause.message}. Putting back what ran before failed too (${step}: ${detail}): ${left}. The campaigns this rebuild paused stay paused. ${advice ?? `Fix the cause and run npm run rebuild again: ${next}`}`), { restored: false });
     };
     try {
       // The new runtime may be running once its start was tried, and the runtime may be half replaced once its install began.
@@ -446,7 +590,8 @@ export async function rebuild(options, services) {
       const stopped = 'THE SUPERVISOR IS STOPPED: STOP is in place and its tasks are disabled';
       const reinstall = `it installs ${short(state.target)} again and goes on`;
       if (!started) {
-        left = reached('stopped') ? stopped : `the runtime ${short(previous)} is untouched, and the supervisor may be stopped or still running`;
+        left = reached('stopped') ? stopped
+          : `${replaced ? 'the runtime may be half replaced' : `the runtime ${short(previous)} is untouched`}, and the supervisor may be stopped or still running`;
         next = replaced ? reinstall : 'it goes on from the step it stopped at';
       }
       // Without the revision that ran before there is nothing to put back: a new runtime that may be running is left alone.
@@ -456,6 +601,18 @@ export async function rebuild(options, services) {
         if (stop.exitCode !== 0) return notRestored('deploy.ps1 -Step Stop', `exit ${stop.exitCode}: ${tail(stop.stderr).trim()}`);
         left = stopped;
         next = reinstall;
+      } else if (replaced && !existsSync(paths.stop)) {
+        // STOP was taken away by hand since the install began, and deploy.ps1 installs nothing without it. Its Stop step
+        // writes STOP through the runtime's own CLI, which a half-replaced runtime may not load: then only a hand can
+        // put it back, and the message says so. A Stop that has just failed is not tried a second time.
+        const stop = cause.code === 'STOP_FAILED' ? null : await maintain('Stop');
+        if (!existsSync(paths.stop)) {
+          left = 'the runtime may be half replaced, and the STOP file, without which deploy.ps1 installs nothing, is not in place: it was taken away by hand, and the Stop step, which writes it through the runtime\'s own CLI, could not write it again. So nothing was installed; a supervisor that still runs exits when it sees STOP';
+          advice = `Create the STOP file by hand (${paths.stop}; what it contains does not matter) and run npm run rebuild again. With STOP in place it can install again: it installs ${short(state.target)} and goes on, or, when the Stop step still fails or work is open, it puts ${short(previous)} back and starts it (then run it once more for ${short(state.target)})`;
+          return notRestored('deploy.ps1 -Step Stop', stop ? `exit ${stop.exitCode}: ${tail(stop.stderr).trim()}` : 'it failed, as said above');
+        }
+        if (stop && stop.exitCode !== 0) return notRestored('deploy.ps1 -Step Stop', `exit ${stop.exitCode}: ${tail(stop.stderr).trim()}`);
+        left = stopped;
       }
       if (replaced) {
         // Whatever happens next, a later run of the same command installs the target again.
