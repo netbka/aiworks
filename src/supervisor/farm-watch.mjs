@@ -28,14 +28,15 @@ import { Store } from './store.mjs';
 export const WATCH_EVERY_MS = 10 * 60_000;
 /**
  * How long a condition lasts before the owner is told. With a check every 10 minutes the first message leaves at most
- * 40 minutes after a stop or the first run that ended on the limit: within the first hour of both December 2026 outages
- * (a stop of 90 hours, an exhausted limit of two days). No-progress is the general net and waits longer, because a quiet
- * hour and a half is not unusual by itself.
+ * 40 minutes after a stop and 30 minutes after the first run that ended on the limit: within the first hour of both
+ * December 2026 outages (a stop of 90 hours; an exhausted limit of two days, whose first run ended on the limit 24
+ * minutes after the last one that succeeded, which is why the limit waits less). No-progress is the general net and
+ * waits longer, because a quiet hour and a half is not unusual by itself.
  */
 export const ALARM_AFTER_MS = Object.freeze({
   stopped: 30 * 60_000,
   'rebuild-unfinished': 30 * 60_000,
-  limit: 30 * 60_000,
+  limit: 20 * 60_000,
   'no-progress': 90 * 60_000,
 });
 /** A condition must be seen by this many checks in a row: one check right after the computer starts proves nothing. */
