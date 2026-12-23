@@ -14,6 +14,7 @@ import { requireGovernanceRoot, roleCatalog } from './governance.mjs';
 import { OverlayError, validateOverlayEntry } from './local-overlay.mjs';
 import { LOCAL_SOURCES } from './local-candidates.mjs';
 import { deployEnvProblem } from './deploy-env.mjs';
+import { canonicalJson } from '../shared/canonical-json.mjs';
 
 // The registry's own schema (governance provider's schemas/project-contract.schema.json, read from the governance root),
 // The provider may update the schema in place while the supervisor is running.
@@ -83,14 +84,8 @@ const TASK_KEYS = ['id', 'issue', 'title', 'outcome', 'workKey', 'writes', 'deli
 const plainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 const WEB_MODES = ['acceptance', 'build'];
 
-export function canonicalJson(value) {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (value !== null && typeof value === 'object') {
-    return `{${Object.keys(value).filter((key) => value[key] !== undefined).sort()
-      .map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value);
-}
+// Defined in src/shared/canonical-json.mjs and exported from here as before.
+export { canonicalJson };
 const sha256 = (value) => createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
 
 /**

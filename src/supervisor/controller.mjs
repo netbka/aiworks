@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { SECRET_LIKE_PATH_PATTERN, acceptsLease, packetDigest, planContext, validatePacket } from '../../scripts/lib/worker-context.mjs';
 import * as executors from './adapters/executors.mjs';
 import * as agy from './adapters/agy.mjs';
-import { researchContext } from './adapters/research-context.mjs';
+import { OUTSIDE_READ_UNAVAILABLE, researchContext } from './adapters/research-context.mjs';
 import { browserLoginSettings } from './browser-login.mjs';
 import * as gitA from './adapters/git.mjs';
 import * as github from './adapters/github.mjs';
@@ -53,8 +53,9 @@ import { CACHE_RULE, checkClaims, hasRunner, insertResults, offerCache, otherNod
 import { isLocalTarget, recordCandidate } from './local-candidates.mjs';
 import { checkLocalDispatch, LOCAL_ADMISSION_ON } from './local-admission.mjs';
 import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleMergedNotDone, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
-import { OWNER_CLASSES, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
+import { OWNER_CLASSES, RECHECK_SCHEDULE, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
 import { alertDecision, configuredTransport, currentAlertRules, outsideMessage, renderAlert } from './alerts.mjs';
+import { READY_PREFIX } from './farm-watch.mjs';
 import { PUBLICATION_REFUSED, cutText, privateTerms, publicationFindings, redactPrivateHosts, relativeTo } from '../shared/public-text.mjs';
 import { captureCodeEvidence, codeEvidence, reportDigest as digestReport } from './verification-evidence.mjs';
 import { rewriteNote, rewriteProof, withoutRewrite } from './report-rewrite.mjs';
@@ -101,6 +102,17 @@ const RUNNABLE = ['pending', 'implemented', 'verified'];
 // aiworks#1: dependencies whose recheck is a deterministic in-process probe. Any other dependency is rechecked by one
 // bounded probe run of a held parent task, which only an owner or recovery event (never a timer) starts.
 const DETERMINISTIC_PROBES = new Set(['budget', 'process-ownership', 'runtime-not-merged']);
+// AW-027 (owner, 2026-12-23): a blocker raised because a read of outside context failed (GitHub gave no usable answer)
+// rechecks by itself on its class's bounded timer schedule (owner-intervention.mjs RECHECK_SCHEDULE: for B2 after 15
+// minutes, 1 hour and 4 hours). The read fails before any worker starts, so a timer recheck costs that read and never a
+// worker run: one held task is released to repeat it. It is the owner's only once those rechecks are used up. A source
+// the declaration names wrongly (too large, unsafe, outside the checkout) does not pass by itself and stays as before.
+const selfRechecks = (dependency, identity) => dependency === 'research-context' && String(identity ?? '').startsWith(OUTSIDE_READ_UNAVAILABLE);
+// What the owner reads once those rechecks are used up. The number is the schedule's: a recheck the owner starts later is
+// not "by itself". A record keeps the sentence however often the failure is raised again. The reason before it is cut so
+// that both fit in one line of an alert (alerts.mjs renders 300 characters).
+const selfRecheckWords = (cls) => `AIWorks repeated the read by itself ${RECHECK_SCHEDULE[cls]?.intervalsMs.length ?? 0} time(s) and it failed each time.`;
+const withSelfRecheckWords = (summary, cls) => (String(summary ?? '').endsWith(selfRecheckWords(cls)) ? String(summary) : `${cutText(summary ?? '', 200)} ${selfRecheckWords(cls)}`);
 const RECHECK_PROCEDURE = {
   auth: 'Run the held task once with the same executor; a structured result proves the login works.',
   executors: 'Select an eligible executor and run the held task once; a structured result proves availability.',
@@ -123,6 +135,7 @@ const RECOVERY_TRIED = {
   auth: 'the executor run failed authentication; no credential was read or refreshed by the supervisor',
   executors: 'every authorized executor in the declared order was tried or is waiting',
   'process-ownership': 'containment stop of the recorded run',
+  'research-context': 'a failed read of outside context was repeated on the recheck timer before the owner was told',
   'owner-decision': 'none: the worker reported an owner-reserved decision',
   'provider-stall': 'every authorized AI worker was tried or is waiting for its reset or a recheck',
 };
@@ -2659,7 +2672,7 @@ export class Controller {
     this.store.patch('campaigns', { id: ctx.id }, c.version, { blocker: { ...blocker, at: now } }, now);
     this.store.journal(ctx.id, 'blocker-raised', blocker, now);
     this.enqueue(ctx.id, key, decl,
-      `Campaign \`${ctx.id}\` is blocked (${blocker.class}): ${blocker.reason}\n\n**Requested owner action:** ${blocker.requestedAction}`, now);
+      `Campaign \`${ctx.id}\` is blocked (${blocker.class}): ${blocker.reason}\n\n**Requested owner action:** ${blocker.requestedAction}${this.oi && selfRechecks(blocker.kind, identity ?? blocker.reason) ? '\n\nAIWorks repeats this read by itself first; the owner is alerted only if every recheck fails.' : ''}`, now);
   }
 
   blockOwnership(ctx, op, detail) {
@@ -3508,7 +3521,7 @@ export class Controller {
     const reasons = new Map();
     const domainWaits = [];
     let launched = false;
-    for (const candidate of orderCandidates(this.store, this.candidates, this.config)) {
+    for (const candidate of orderCandidates(this.store, this.candidates, this.config, this.now())) {
       const key = `${candidate.campaignId}/${candidate.taskId}`;
       const refusal = admissionCheck(this.store, candidate, inputs);
       if (refusal) {
@@ -5244,7 +5257,7 @@ export class Controller {
         const due = Math.max(hold, Math.min(...runnable.map((task) => task.retry_at ?? now)));
         status = 'active';
         nextAction = hold ? `waiting for the provider usage reset at ${new Date(hold).toISOString()}; no dispatch before then`
-          : due > now ? `retry ${runnable[0].task_id} after backoff (${runnable[0].last_error ?? 'wait'})`.slice(0, 1000) : `dispatch ${runnable[0].task_id}`;
+          : due > now ? `retry ${runnable[0].task_id} after backoff (${runnable[0].last_error ?? 'wait'})`.slice(0, 1000) : `${READY_PREFIX}${runnable[0].task_id}`;
         wakeup = Math.max(due, now);
       } else if (hostWaits.length) {
         // An external wait (aiworks#151): no run starts; the host is asked again at the wakeup.
@@ -5314,9 +5327,11 @@ export class Controller {
     const project = decl.target.projectId, environment = decl.target.environment;
     const fingerprint = blockerFingerprint({ project, environment, dependency, blockerClass: cls, identity });
     const existing = this.store.blocker(fingerprint);
-    const timed = this.deterministic(dependency);
+    // A failed outside read is timed too, and says nothing to the owner until its rechecks are used up (selfRechecks).
+    const self = selfRechecks(dependency, identity);
+    const timed = this.deterministic(dependency) || self;
     const action = requestedAction ? redact(requestedAction) : null;
-    let notify = false;
+    let notify = false, usedUp = false;
     if (!existing) {
       this.store.insert('blockers', { fingerprint, project, environment, dependency, class: cls, identity: redact(identity, 300), subject,
         status: 'open', episode: 1, summary: redact(summary), requested_action: action,
@@ -5325,23 +5340,27 @@ export class Controller {
           ?? 'Run the held task once; a structured result is the evidence.',
         first_detected_at: now, last_seen_at: now, occurrences: 1, recheck_attempts: 0,
         next_recheck_at: timed ? nextRecheckAt(cls, 0, now) : null, reminders: 0, updated_at: now });
-      notify = true;
+      notify = !self;
       this.store.journal(ctx.id, 'blocker-opened', { fingerprint, class: cls, dependency }, now);
     } else if (existing.status === 'resolved') {
       this.store.run(`UPDATE blockers SET status = 'open', episode = episode + 1, summary = ?, requested_action = ?, probe = NULL,
         last_seen_at = ?, occurrences = occurrences + 1, recheck_attempts = 0, next_recheck_at = ?, acknowledged_at = NULL,
         resolution = NULL, resolved_at = NULL, last_notified_at = NULL, reminders = 0, updated_at = ? WHERE fingerprint = ?`,
       redact(summary), action, now, timed ? nextRecheckAt(cls, 0, now) : null, now, fingerprint);
-      notify = true;
+      notify = !self;
       this.store.journal(ctx.id, 'blocker-reopened', { fingerprint, class: cls, dependency, episode: existing.episode + 1 }, now);
     } else {
       const failed = existing.status === 'rechecking';
       const attempts = existing.recheck_attempts + (failed ? 1 : 0);
       const evidence = failed ? { trigger: existing.probe?.trigger ?? null, probe: 'run', pass: false,
         detail: 'the same failure recurred during the recheck run', at: now } : existing.last_evidence;
+      // Its own rechecks are used up: from then on the record says what was tried, whatever raises it again.
+      const spent = self && attempts > 0 && nextRecheckAt(cls, attempts, now) === null;
       this.store.run(`UPDATE blockers SET status = 'open', summary = ?, probe = NULL, last_seen_at = ?, occurrences = occurrences + 1,
         recheck_attempts = ?, next_recheck_at = ?, last_evidence = ?, updated_at = ? WHERE fingerprint = ?`,
-      redact(summary), now, attempts, failed && timed ? nextRecheckAt(cls, attempts, now) : existing.next_recheck_at, evidence, now, fingerprint);
+      redact(spent ? withSelfRecheckWords(summary, cls) : summary), now, attempts, failed && timed ? nextRecheckAt(cls, attempts, now) : existing.next_recheck_at, evidence, now, fingerprint);
+      // The owner is told once, at the failure that uses up the last scheduled recheck, not at a later one the owner started.
+      usedUp = spent && failed && nextRecheckAt(cls, existing.recheck_attempts, now) !== null;
       this.store.journal(ctx.id, failed ? 'blocker-recheck-failed' : 'blocker-deduplicated', { fingerprint, class: cls, dependency }, now);
     }
     for (const task of parents) {
@@ -5350,8 +5369,21 @@ export class Controller {
       fingerprint, ctx.id, task.task_id, task.state, scope, now);
     }
     const record = this.store.blocker(fingerprint);
-    if (notify) this.recordNotification(ctx, decl, record, 'initial', now);
+    if (usedUp) this.selfRecheckUsedUp(ctx, decl, record, now);
+    else if (notify) this.recordNotification(ctx, decl, record, 'initial', now);
     return this.store.blocker(fingerprint);
+  }
+
+  /**
+   * AW-027: every automatic recheck of a failed outside read failed the same way. Now it is the owner's: the alert is
+   * recorded here, once per episode, and its words say what was tried. A record the owner was already told about before
+   * AW-027 keeps its one alert; only its words gain what was tried, for the reminders that follow.
+   */
+  selfRecheckUsedUp(ctx, decl, record, now) {
+    const summary = redact(withSelfRecheckWords(record.summary, record.class));
+    if (summary !== record.summary) this.store.run('UPDATE blockers SET summary = ?, updated_at = ? WHERE fingerprint = ?', summary, now, record.fingerprint);
+    this.store.journal(ctx.id, 'blocker-self-recheck-used-up', { fingerprint: record.fingerprint, attempts: record.recheck_attempts }, now);
+    this.recordNotification(ctx, decl, this.store.blocker(record.fingerprint), 'initial', now);
   }
 
   /** A project in owner-facing words: its repository, or for a project without GitHub the owner's name of it, never its `lp-` id. */
@@ -5409,8 +5441,10 @@ export class Controller {
       this.store.journal(ctx.id, 'blocker-recheck-failed', { fingerprint: record.fingerprint, trigger, detail: evidence.detail }, now);
       return;
     }
-    // A timer never spends a worker run.
-    if (trigger === 'timer') { this.store.run('UPDATE blockers SET next_recheck_at = NULL WHERE fingerprint = ?', record.fingerprint); return; }
+    // A timer never spends a worker run. A failed outside read is the exception that spends none: it fails before a worker
+    // starts, so the timer may release one held task to repeat the read (selfRechecks).
+    const self = selfRechecks(record.dependency, record.identity);
+    if (trigger === 'timer' && !self) { this.store.run('UPDATE blockers SET next_recheck_at = NULL WHERE fingerprint = ?', record.fingerprint); return; }
     const tasks = this.store.tasks(ctx.id);
     const done = new Set(tasks.filter((task) => task.state === 'done').map((task) => task.task_id));
     const spec = specsOf(this.store, ctx.id);
@@ -5422,6 +5456,13 @@ export class Controller {
       const evidence = { trigger, probe: 'run', pass: false, detail: 'no runnable held task can carry the recheck run', at: now };
       this.store.run('UPDATE blockers SET last_evidence = ?, updated_at = ? WHERE fingerprint = ?', evidence, now, record.fingerprint);
       this.store.journal(ctx.id, 'blocker-recheck-failed', { fingerprint: record.fingerprint, trigger, detail: evidence.detail }, now);
+      if (trigger === 'timer') {
+        // A timer recheck that could not run is still one of the bounded attempts, or it would come due on every tick.
+        const attempts = record.recheck_attempts + 1;
+        const next = nextRecheckAt(record.class, attempts, now);
+        this.store.run('UPDATE blockers SET recheck_attempts = ?, next_recheck_at = ? WHERE fingerprint = ?', attempts, next, record.fingerprint);
+        if (next === null) this.selfRecheckUsedUp(ctx, this.store.campaign(ctx.id).declaration, this.store.blocker(record.fingerprint), now);
+      }
       return;
     }
     this.store.run("UPDATE blockers SET status = 'rechecking', probe = ?, updated_at = ? WHERE fingerprint = ?",
@@ -5454,7 +5495,9 @@ export class Controller {
       }
       for (const record of mine('resolved')) this.releaseParents(ctx, record, now);
       for (const record of mine('open')) {
-        if (record.next_recheck_at !== null && record.next_recheck_at <= now) this.recheckBlocker(ctx, record, 'timer', now);
+        // A failed outside read recorded before AW-027 has no recheck time and no attempt yet: its bounded rechecks start now.
+        const unscheduled = record.next_recheck_at === null && record.recheck_attempts === 0 && selfRechecks(record.dependency, record.identity);
+        if (unscheduled || record.next_recheck_at !== null && record.next_recheck_at <= now) this.recheckBlocker(ctx, record, 'timer', now);
       }
       for (const record of mine('open')) {
         const reminder = reminderDue(record, now);

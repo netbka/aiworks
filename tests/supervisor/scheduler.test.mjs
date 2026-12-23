@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../src/supervisor/store.mjs';
 import { campaignStart } from '../../src/supervisor/api.mjs';
-import { WAIT_REASONS, admissionCheck, hostCeiling } from '../../src/supervisor/scheduler.mjs';
+import { RESERVED_START_EVERY, STARVATION_BOUND_MS, WAIT_REASONS, admissionCheck, hostCeiling, orderCandidates, taskRank } from '../../src/supervisor/scheduler.mjs';
 import { declaration } from './helpers.mjs';
 
 const commitTask = (id, issue, extra = {}) => ({ id, issue, title: `task ${id}`, deliverable: 'commit', goal: `Produce ${id}.`,
@@ -148,4 +148,64 @@ test('host pressure stops new admission and leaves running work alone', async (t
   assert.equal(pass()?.reason, 'host-pressure');
   assert.equal(hostPressure(r.store, other, r.now())?.signal, 'memory');
   assert.equal(r.store.all("SELECT kind FROM journal WHERE kind = 'host-pressure'").length, 2, 'two episodes, two entries');
+});
+
+// AW-027. Steps are started one at a time, as admission does: order the waiting candidates, take the first, record its
+// operation. `stream` names candidates that never run out (each start is offered again); `age` moves the clock of the
+// order forward, so every campaign has waited that long.
+function startInOrder(r, candidates, count, { config = null, age = 0, stream = () => false } = {}) {
+  const waiting = [...candidates], starts = [];
+  while (starts.length < count && waiting.length) {
+    r.advance(1_000);
+    const [next] = orderCandidates(r.store, waiting, config, r.now() + age);
+    r.open(next.campaignId, next.taskId);
+    starts.push(next);
+    if (!stream(next)) waiting.splice(waiting.indexOf(next), 1);
+  }
+  return starts;
+}
+
+test('inside a project development and transfers start first, projects keep their turns, and a step that waited is never starved', (t) => {
+  const projectOf = (c) => c.declaration.target.projectId;
+  const backlog = (r) => {
+    let issue = 100;
+    const one = (campaignId, taskId, projectId) => r.candidate(r.register(campaignId, [commitTask(taskId, issue++)], { projectId }), taskId);
+    // Each project was served before, at a different time, so the project order is decided by the rows alone.
+    one('wiki-seed', 'DEVELOP', 'wiki'); r.open('wiki-seed', 'DEVELOP', 'implement', 600_000);
+    one('other-seed', 'ANALYZE', 'other'); r.open('other-seed', 'ANALYZE', 'implement', 1_200_000);
+    return [one('wiki-an-1', 'ANALYZE', 'wiki'), one('wiki-rc-1', 'RECHECK', 'wiki'), one('wiki-dev-1', 'DEVELOP', 'wiki'), one('wiki-an-2', 'ANALYZE', 'wiki'),
+      one('wiki-tr-1', 'TRANSFER_TEST', 'wiki'), one('wiki-dev-2', 'DEVELOP', 'wiki'),
+      one('other-an-1', 'ANALYZE', 'other'), one('other-an-2', 'ANALYZE', 'other'), one('other-an-3', 'ANALYZE', 'other')];
+  };
+  const classed = rig(t), plain = rig(t);
+  const withClasses = startInOrder(classed, backlog(classed), 9);
+  const without = startInOrder(plain, backlog(plain), 9, { config: { scheduler: { taskPriority: false } } });
+  assert.deepEqual(withClasses.map(projectOf), without.map(projectOf), 'which project is served next does not depend on the task classes');
+  assert.deepEqual(withClasses.map(projectOf).slice(0, 6), ['other', 'wiki', 'other', 'wiki', 'other', 'wiki'], 'the projects take turns');
+  assert.deepEqual(withClasses.filter((c) => projectOf(c) === 'wiki').map((c) => taskRank(c.taskId)), [0, 0, 0, 1, 2, 2],
+    'development and transfers, then the recheck, then the analyses');
+  assert.deepEqual(['constructor', 'toString', '__proto__', 'DEVELOP', undefined].map(taskRank), [0, 0, 0, 0, 0], 'only the listed ids are deferred');
+
+  // Development never runs out. Analyses that have not waited long stay behind it; once they have waited past the bound,
+  // each gets a start, one in every RESERVED_START_EVERY, and development keeps the others.
+  const r = rig(t);
+  let issue = 300;
+  const one = (campaignId, taskId) => r.candidate(r.register(campaignId, [commitTask(taskId, issue++)], { projectId: 'wiki' }), taskId);
+  const queue = [one('an-1', 'ANALYZE'), one('an-2', 'ANALYZE'), one('dev-1', 'DEVELOP'), one('dev-2', 'DEVELOP')];
+  const development = (c) => c.taskId === 'DEVELOP';
+  const fresh = startInOrder(r, queue, 2 * RESERVED_START_EVERY, { stream: development });
+  assert.ok(fresh.every(development), 'nothing has waited past the bound: development first');
+  const waited = startInOrder(r, queue, 2 * RESERVED_START_EVERY, { stream: development, age: STARVATION_BOUND_MS });
+  const analyses = waited.map((c, index) => (development(c) ? -1 : index)).filter((index) => index >= 0);
+  assert.equal(analyses.length, 2, 'both analyses started');
+  assert.ok(analyses[1] - analyses[0] >= RESERVED_START_EVERY, 'and they did not take the starts of development');
+
+  // The same one class down: rechecks that never run out do not starve an analysis that waited.
+  const s = rig(t);
+  const step = (campaignId, taskId) => s.candidate(s.register(campaignId, [commitTask(taskId, issue++)], { projectId: 'wiki' }), taskId);
+  const recheck = (c) => c.taskId === 'RECHECK';
+  const lower = [step('an-3', 'ANALYZE'), step('rc-1', 'RECHECK'), step('rc-2', 'RECHECK')];
+  assert.ok(startInOrder(s, lower, RESERVED_START_EVERY, { stream: recheck }).every(recheck), 'nothing has waited past the bound: rechecks first');
+  const [next] = startInOrder(s, lower, 1, { stream: recheck, age: STARVATION_BOUND_MS });
+  assert.equal(next.taskId, 'ANALYZE', 'the analysis that waited takes the next start although rechecks keep arriving');
 });

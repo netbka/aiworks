@@ -126,8 +126,13 @@ The scheduler is a function inside the existing controller, not a new process. E
 Order of candidates:
 
 1. Project (`target.tenantId` + `target.projectId`) whose most recent admitted operation is **oldest**. Projects never served come first.
-2. Within a project, the campaign whose most recent admitted operation is oldest; then campaign `created_at`, then id.
-3. Within a campaign: verify before implement; then declaration order (`ord`).
+2. Within a project, the task class (AW-027): a step that moves a change forward (development, a transfer, and any task id not listed below) before `RECHECK`, and `RECHECK` before `ANALYZE` and `LIVE_CHECK`. The class is read from the task id, so a declaration that names its steps differently is ordered as before; `config.json` `scheduler.taskPriority: false` switches the classes off.
+3. Within a class, the campaign whose most recent admitted operation is oldest; then campaign `created_at`, then id.
+4. Within a campaign: verify before implement; then declaration order (`ord`).
+
+The class never decides between projects: rule 1 is applied first and is unchanged, so a project that only has analyses keeps its turn beside one that has development.
+
+**No starvation inside a project.** A deferred step (rule 2) of a campaign registered more than `STARVATION_BOUND_MS` (4 hours) ago has waited long enough. When none of its project's last `RESERVED_START_EVERY - 1` (3) starts was a deferred step, the project's deferred steps that waited that long go first, oldest campaign first. So at least one start in four of a project goes to them while development keeps arriving, and all of them once it does not. The same holds one class down: when rechecks keep starting and none of the last 3 starts was an analysis or live check, those that waited that long go first. This is derived from the operation rows, like the rest of the order. The simpler rule, "a step that waited past the bound counts as urgent", was not taken: after an outage every waiting analysis is past the bound, and the order would vanish exactly when capacity is shortest.
 
 "Most recent admitted operation" is `MAX(operations.created_at)` grouped by project or campaign, joined to the campaign's declaration. It is derived from existing rows; there is no new fairness state to lose or repair.
 

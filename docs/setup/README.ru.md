@@ -115,14 +115,15 @@ node src/supervisor/cli.mjs serve --data C:/Work/aiworks/.local/supervisor --gov
 npm run dashboard -- --data C:/Work/aiworks/.local/supervisor --governance C:/Work/aiworks/.local/governance
 ```
 
-**Фоновые задачи** — когда ручной запуск работает. Две задачи Windows запускают AIWorks при входе в систему и каждые 5 минут, если он остановился. Окон не остаётся.
+**Фоновые задачи** — когда ручной запуск работает. Две задачи Windows запускают AIWorks при входе в систему и каждые 5 минут, если он остановился. Третья каждые 10 минут проверяет, что AIWorks работает, и сообщает вам, если нет (когда настроены оповещения владельцу). Окон не остаётся.
 
 ```powershell
 powershell -NoProfile -File scripts/supervisor/install-windows-task.ps1   -Checkout C:/Work/aiworks/.local/runtime -DataDir C:/Work/aiworks/.local/supervisor
 powershell -NoProfile -File scripts/supervisor/install-dashboard-task.ps1 -Checkout C:/Work/aiworks/.local/runtime -DataDir C:/Work/aiworks/.local/supervisor
+powershell -NoProfile -File scripts/supervisor/install-watch-task.ps1     -Checkout C:/Work/aiworks/.local/runtime -DataDir C:/Work/aiworks/.local/supervisor
 ```
 
-**Как проверить.** Открыть `http://127.0.0.1:4318` — дашборд показывает пустой список проектов. В планировщике Windows есть задачи **AIWorks Supervisor** и **AIWorks Dashboard**.
+**Как проверить.** Открыть `http://127.0.0.1:4318` — дашборд показывает пустой список проектов. В планировщике Windows есть задачи **AIWorks Supervisor**, **AIWorks Dashboard** и **AIWorks Watch**.
 
 > Хотите сначала посмотреть на экраны без настройки? `node tests/dashboard/fixtures/review-store.mjs --port 4319` открывает дашборд с выдуманными проектами на `http://127.0.0.1:4319`. Ни один агент там не работает.
 

@@ -21,8 +21,13 @@ param(
 #   -Step Start    step 5 only. -KeepStop yes leaves a STOP that was there before the rebuild, so the supervisor stays stopped.
 # Every external command runs hidden through hidden-exec.ps1 (ProcessStartInfo, no window), its output captured.
 # Both tasks repeat every 5 minutes (aiworks#18), so they are disabled for the whole deploy: no trigger can start the
-# keeper or the dashboard from a half-updated runtime. A failed deploy leaves them disabled and STOP in place, so the
-# supervisor stays stopped (and status says so) until the next deploy succeeds.
+# keeper or the dashboard from a half-updated runtime.
+# A failed deploy does not leave them disabled with STOP in place (AW-027). -Step All puts the commit that ran before
+# back when its install had begun, removes STOP unless it was there before, enables and starts both tasks, and then
+# fails with what went wrong and what was restored (Invoke-All). A single step only reports its failure:
+# `npm run rebuild`, which calls the steps, restores the same way and resumes its campaigns (src/supervisor/rebuild.mjs).
+# The task 'AIWorks Watch' (install-watch-task.ps1) is never disabled or stopped here: it is what tells the owner when
+# the supervisor stays stopped after all. -Step Start registers it once, when it is missing.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'hidden-exec.ps1')
 $data = "$Root/.local/supervisor"
@@ -129,7 +134,7 @@ function Install-Runtime([switch]$Guard) {
   $npmCli = Join-Path (Split-Path -Parent $Node) 'node_modules/npm/bin/npm-cli.js'
   $npm = if (Test-Path $npmCli) { Run $Node @($npmCli, 'ci', '--no-audit', '--no-fund', '--silent') $runtime }
     else { Run 'npm.cmd' @('ci', '--no-audit', '--no-fund', '--silent') $runtime }
-  if ($npm.exitCode -ne 0) { throw "npm ci failed (exit $($npm.exitCode)): $($npm.stderr.Trim()); the supervisor stays stopped" }
+  if ($npm.exitCode -ne 0) { throw "npm ci failed (exit $($npm.exitCode)): $($npm.stderr.Trim())" }
   $after = (Git @('-C', $runtime, 'status', '--porcelain')).stdout.Trim()
   if ($after) { Note "WARNING: runtime checkout is not clean after install: $after" }
   Note "runtime pinned at $head"
@@ -145,9 +150,9 @@ function Update-Governance {
     if ($pull.exitCode -ne 0) {
       # With local trust the network is not on the deploy's critical path: governance changes take effect only once pulled,
       # so the checkout stays at its current commit. With origin trust a failed pull stops the deploy, as before.
-      if ($Main -ne 'local') { throw "governance pull failed (exit $($pull.exitCode)); the supervisor stays stopped" }
+      if ($Main -ne 'local') { throw "governance pull failed (exit $($pull.exitCode))" }
       $gAfter = (Git @('-C', $governanceDir, 'status', '--porcelain')).stdout.Trim()
-      if ($gAfter) { throw "governance pull failed (exit $($pull.exitCode)) and left local changes: $gAfter; the supervisor stays stopped" }
+      if ($gAfter) { throw "governance pull failed (exit $($pull.exitCode)) and left local changes: $gAfter" }
       Note "WARNING: governance pull failed (exit $($pull.exitCode)); the governance checkout stays at $gHead"
     } else { Note "governance checkout at $gHead" }
   } else { Note "WARNING: no governance checkout at $governanceDir" }
@@ -162,11 +167,59 @@ function Start-Runtime {
     Enable-ScheduledTask -TaskName $name | Out-Null
     Start-ScheduledTask -TaskName $name
   }
+  # The farm watch is registered once, when it is missing; a watch the operator disabled stays as it is. Its installer
+  # comes from the checkout this script runs from, the runtime it points at is the pinned one. A failure to register it
+  # is a warning: it never fails a deploy.
+  if (-not (Get-ScheduledTask -TaskName 'AIWorks Watch' -ErrorAction SilentlyContinue)) {
+    try {
+      & (Join-Path $PSScriptRoot 'install-watch-task.ps1') -Checkout $runtime -DataDir $data | Out-Null
+      Note "task 'AIWorks Watch' registered: it tells the owner when the farm is not working"
+    } catch { Note "WARNING: task 'AIWorks Watch' was not registered: $($_.Exception.Message)" }
+  }
   Note 'done: open http://127.0.0.1:4318'
 }
 
+# The whole deploy. Once the tasks are being stopped, any failure restores what ran before and starts it again.
+function Invoke-All {
+  Select-Commit
+  $previous = if (Test-Path "$runtime/src/supervisor/cli.mjs") { (Git @('-C', $runtime, 'rev-parse', 'HEAD')).stdout.Trim() } else { '' }
+  $stopBefore = Test-Path "$data/STOP"
+  $installing = $false
+  $starting = $false
+  try {
+    Stop-Runtime
+    $installing = $true
+    Install-Runtime
+    if ($Governance -eq 'yes') { Update-Governance }
+  } catch {
+    $failure = $_.Exception.Message
+    Note "FAILED: $failure"
+    try {
+      if ($installing -and $previous -match '^[0-9a-f]{40}$') {
+        $script:Sha = $previous
+        Install-Runtime
+        Note "runtime put back at $previous"
+      }
+      if ($stopBefore) { $script:KeepStop = 'yes' }
+      $starting = $true
+      Start-Runtime
+    } catch {
+      # Said as it is: a start that failed half way may already have removed STOP and started a task.
+      $left = if ($starting) { 'starting the tasks failed, so STOP may be gone and the supervisor may or may not be running' }
+        else { 'THE SUPERVISOR IS STOPPED: STOP is in place and its tasks are disabled' }
+      throw "deploy failed: $failure. Restoring what ran before failed too: $($_.Exception.Message). So $left. Fix the cause and deploy again: a deploy stops first, whatever state it finds."
+    }
+    # Said as it is: with no earlier commit to put back (a first install), the tasks run on whatever the install left.
+    $restored = if (-not $installing) { 'What ran before was started again; the runtime was not touched' }
+      elseif ($previous -match '^[0-9a-f]{40}$') { "What ran before was started again (runtime $previous); nothing of the new commit runs" }
+      else { 'No earlier commit was known to put back, so the tasks were started on the runtime as the failed install left it: it may hold part of the new commit' }
+    throw "deploy failed: $failure. $restored. Fix the cause and deploy again."
+  }
+  Start-Runtime
+}
+
 switch ($Step) {
-  'All' { Select-Commit; Stop-Runtime; Install-Runtime; if ($Governance -eq 'yes') { Update-Governance }; Start-Runtime }
+  'All' { Invoke-All }
   'Stop' { Stop-Runtime }
   'Install' {
     if ($Sha -notmatch '^[0-9a-f]{40}$') { throw 'install refused: -Step Install needs the full -Sha the caller checked; nothing was changed' }
