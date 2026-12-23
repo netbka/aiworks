@@ -63,16 +63,38 @@ test('a failed outside read is repeated by itself, frees the work when it passes
     assert.equal(alerts().length, index + 1 < intervals.length ? 0 : 1, 'the owner is told once, after the last recheck');
   }
   assert.deepEqual([alerts(), record().next_recheck_at], [['initial'], null]);
-  assert.ok(store.get('SELECT message FROM owner_notifications').message.blocked.includes(String(intervals.length)), 'the alert says how often the read was repeated');
+  assert.match(store.get('SELECT message FROM owner_notifications').message.blocked, new RegExp(`It was repeated ${intervals.length} time\\(s\\) and failed each time`), 'the alert says how often the read was repeated');
   advance(30 * 60_000);
   controller.ownerInterventionTick(ctx);
   assert.equal(record().status, 'open', 'the rechecks are used up: it waits for the owner');
-  // The owner asks for one more recheck and it fails too: that one was not "by itself", and nothing is announced again.
+  // The owner asks for one more recheck and it fails too: the record counts it, and nothing is announced again.
   const told = record().summary;
   controller.fenced(ctx, () => controller.recheckBlocker(ctx, record(), 'owner-recheck', now));
   assert.equal(record().status, 'rechecking');
   readFails();
-  assert.deepEqual([record().status, record().summary, alerts()], ['open', told, ['initial']]);
+  assert.deepEqual([record().status, record().summary, alerts()], ['open', told.replace(`repeated ${intervals.length} time`, `repeated ${intervals.length + 1} time`), ['initial']]);
   assert.equal(store.get("SELECT COUNT(*) AS n FROM journal WHERE kind = 'blocker-self-recheck-used-up'").n, 1);
+
+  // The read works again, and fails once more later. This time the owner starts the second of the three rechecks: the
+  // words do not claim that AIWorks made all three by itself.
+  controller.fenced(ctx, () => controller.recheckBlocker(ctx, record(), 'owner-recheck', now));
+  controller.fenced(ctx, () => controller.probeSucceeded(ctx, 'T1', { detail: 'implement run returned a structured result' }, now));
+  assert.equal(record().status, 'resolved');
+  advance(60_000);
+  readFails();
+  assert.deepEqual([record().episode, record().recheck_attempts], [3, 0]);
+  for (const [index] of intervals.entries()) {
+    if (index === 1) controller.fenced(ctx, () => controller.recheckBlocker(ctx, record(), 'owner-recheck', now));
+    else { advance(record().next_recheck_at - now + 60_000); controller.ownerInterventionTick(ctx); }
+    assert.deepEqual([record().status, record().probe?.trigger], ['rechecking', index === 1 ? 'owner-recheck' : 'timer']);
+    readFails();
+  }
+  assert.deepEqual([record().recheck_attempts, record().next_recheck_at, alerts()], [intervals.length, null, ['initial', 'initial']]);
+  assert.match(record().summary, new RegExp(`It was repeated ${intervals.length} time\\(s\\) and failed each time; AIWorks does not repeat it by itself any more\\.$`));
+  assert.doesNotMatch(record().summary, /by itself \d+ time/, 'two were by timer and one was the owner\'s: no "by itself 3 times"');
+  // A record written before this wording gets the new sentence in place of the old one, not after it.
+  store.run('UPDATE blockers SET summary = ? WHERE fingerprint = ?', `${OUTSIDE_READ_UNAVAILABLE}: x AIWorks repeated the read by itself 3 time(s) and it failed each time.`, record().fingerprint);
+  controller.fenced(ctx, () => controller.selfRecheckUsedUp(ctx, decl, record(), now));
+  assert.equal(record().summary, `${OUTSIDE_READ_UNAVAILABLE}: x It was repeated ${intervals.length} time(s) and failed each time; AIWorks does not repeat it by itself any more.`);
   controller.release();
 });
