@@ -96,7 +96,8 @@ function installation() {
 }
 
 /**
- * Recorded stand-ins for Git, deploy.ps1 and the tasks. A started supervisor takes leases under the runtime's commit.
+ * Recorded stand-ins for Git, deploy.ps1 and the tasks. A started supervisor takes leases under the runtime's commit,
+ * and a stopped one's leases end: a live lease is how the rebuild knows that a supervisor runs.
  * As in the supported layout, the installation root is a separate checkout: only the runtime, a worktree of the canonical
  * repository, has the trusted commits and origin.
  */
@@ -123,7 +124,7 @@ function services(inst, { git = {}, onDeploy = () => undefined, onSleep = () => 
       }
       const out = onDeploy(step, params) ?? ok('');
       if (out.exitCode !== 0) return out;
-      if (step === 'Stop') writeFileSync(inst.paths.stop, 'stop');
+      if (step === 'Stop') { writeFileSync(inst.paths.stop, 'stop'); inst.store.run('UPDATE leases SET expires_at = ?', Date.now() - 1); }
       if (step === 'Install') runtimeHead = params.sha;
       if (step === 'Start' && !params.keepStop) {
         rmSync(inst.paths.stop, { force: true });
@@ -144,8 +145,13 @@ function services(inst, { git = {}, onDeploy = () => undefined, onSleep = () => 
 
 // Each campaign owns its own two issues, so the work-ownership check admits several.
 let issue = 500;
-const register = (store, campaignId) => campaignStart(store, declaration({ campaignId, tasks: ['T1', 'T2'].map((id, index) => ({ id, issue: issue++,
-  title: `task ${id}`, deliverable: 'commit', goal: 'Produce an artifact.', dependsOn: index ? ['T1'] : [], acceptance: ['artifact exists'], references: ['AGENTS.md'] })) }));
+// A registered campaign on a running farm: the supervisor that runs before the rebuild holds its lease.
+const register = (store, campaignId) => {
+  campaignStart(store, declaration({ campaignId, tasks: ['T1', 'T2'].map((id, index) => ({ id, issue: issue++,
+    title: `task ${id}`, deliverable: 'commit', goal: 'Produce an artifact.', dependsOn: index ? ['T1'] : [], acceptance: ['artifact exists'], references: ['AGENTS.md'] })) }));
+  store.run('INSERT OR REPLACE INTO leases (campaign_id, instance_id, generation, code_revision, acquired_at, expires_at) VALUES (?, ?, 1, ?, ?, ?)',
+    campaignId, 'supervisor-before', OLD, Date.now(), Date.now() + 3_600_000);
+};
 const openRun = (store, id, campaignId, taskId) => store.insert('operations', { id, campaign_id: campaignId, task_id: taskId, kind: 'implement', seq: 1,
   idempotency_key: id, lease_generation: 1, state: 'dispatched', session_id: id, run_dir: 'synthetic', workspace: 'synthetic', packet: {},
   packet_digest: 'synthetic', created_at: 1, updated_at: 1 });
@@ -344,6 +350,7 @@ test('a restore that fails, at whatever step, leaves a state the same command ge
 
       // The cause is gone; the operator follows the message and runs the same command again.
       broken = false;
+      inst.store.journal('alpha', 'after-the-first-backup', {}, Date.now());
       const before = svc.deploys().length;
       const summary = await rebuild(options, svc);
       assert.deepEqual(svc.deploys().slice(before), expected.again, `${cause}: an install only ever follows a stop`);
@@ -351,8 +358,86 @@ test('a restore that fails, at whatever step, leaves a state the same command ge
       assert.deepEqual(summary.resumed, ['alpha']);
       assert.equal(inst.store.campaign('alpha').control, 'registered');
       assert.ok(!existsSync(inst.paths.state) && !existsSync(inst.paths.stop));
+      // The copy of the store from before the first install survives a run that drains and backs up again.
+      const first = join(summary.evidence, 'supervisor.db');
+      const marked = (path) => { const copy = new Store(path, { readOnly: true }); try { return copy.get("SELECT COUNT(*) AS n FROM journal WHERE kind = 'after-the-first-backup'").n; } finally { copy.close(); } };
+      assert.equal(marked(first), 0, `${cause}: the first backup is the store before anything was installed`);
+      if (expected.again[0] === 'Stop') {
+        assert.deepEqual([summary.firstBackup, summary.backup], [first, join(summary.evidence, 'supervisor.after-restart.db')], `${cause}: the later copy has its own name`);
+        assert.equal(marked(summary.backup), 1);
+      } else assert.deepEqual([summary.firstBackup, summary.backup], [undefined, first], `${cause}: no second backup without a second drain`);
     } finally { inst.close(); }
   }
+});
+
+test('a run left open with no supervisor is settled by starting the runtime, not waited for until the drain limit', { skip }, async () => {
+  // The restore's start fails after the supervisor task had already recorded a run; then no supervisor runs. Nobody can
+  // finish that run, so waiting for it proves nothing: the same command starts the runtime, lets it settle the run, and goes on.
+  for (const comesBack of [true, false]) {
+    const inst = installation();
+    try {
+      register(inst.store, 'alpha');
+      let broken = true, starts = 0, clock = Date.now();
+      const supervised = () => inst.store.get('SELECT COUNT(*) AS n FROM leases WHERE expires_at > ?', Date.now()).n > 0;
+      const svc = services(inst, {
+        comesUp: () => !broken && comesBack,
+        // Time passes only while the rebuild sleeps. A supervisor that runs settles the open run (controller.mjs reconcile).
+        onSleep: () => { clock += 15_000; if (supervised()) finishRun(inst.store, 'left-open'); },
+        onDeploy: (step) => {
+          if (step !== 'Start' || !broken) return undefined;
+          rmSync(inst.paths.stop, { force: true });
+          if (++starts === 2) openRun(inst.store, 'left-open', 'alpha', 'T1');
+          return { exitCode: 1, stdout: '', stderr: 'the task did not start' };
+        },
+      });
+      svc.now = () => clock;
+      const options = { ...inst.options, startTimeoutMs: 40 };
+      await assert.rejects(rebuild(options, svc), (error) => error.code === 'START_FAILED' && error.restored === false);
+      assert.equal(inst.store.get("SELECT state FROM operations WHERE id = 'left-open'").state, 'dispatched');
+
+      broken = false;
+      const before = svc.deploys().length, began = clock;
+      if (comesBack) {
+        const summary = await rebuild(options, svc);
+        assert.deepEqual(svc.deploys().slice(before), ['Start', 'Stop', 'Install', 'Start'], 'the runtime is started to settle the run, then the rebuild goes on');
+        assert.equal(inst.store.get("SELECT state FROM operations WHERE id = 'left-open'").state, 'finished');
+        assert.deepEqual(summary.resumed, ['alpha']);
+        assert.equal(svc.exec('git', ['rev-parse', 'HEAD'], { cwd: inst.paths.runtime }).stdout, TARGET);
+      } else {
+        // Its tasks start, but still no supervisor takes the campaigns: said at once, with nothing resumed behind it.
+        const error = await rebuild(options, svc).then(() => null, (thrown) => thrown);
+        assert.equal(error?.code, 'SUPERVISOR_NOT_STARTED', error?.message);
+        assert.match(error.message, /work is open \(alpha\/T1 implement run\) and no supervisor is running to finish or record it.*Nothing was replaced/);
+        assert.deepEqual(svc.deploys().slice(before), ['Start']);
+        assert.equal(inst.store.campaign('alpha').control, 'paused');
+        assert.ok(existsSync(inst.paths.state) && !existsSync(inst.paths.lock));
+      }
+      assert.ok(clock - began < 10 * 60_000, 'far below the drain limit of four hours');
+    } finally { inst.close(); }
+  }
+});
+
+test('a STOP taken away by hand after the backup does not lead the same command into a refused install', { skip }, async () => {
+  const inst = installation();
+  try {
+    register(inst.store, 'alpha');
+    let broken = true;
+    // The new runtime does not come up, and the previous revision cannot be installed again: STOP is in place.
+    const svc = services(inst, { comesUp: () => !broken, onDeploy: (step, params) =>
+      (broken && step === 'Install' && params.sha === OLD ? { exitCode: 1, stdout: '', stderr: 'npm ci failed' } : undefined) });
+    const options = { ...inst.options, startTimeoutMs: 40 };
+    await assert.rejects(rebuild(options, svc), (error) => error.code === 'SUPERVISOR_NOT_STARTED' && error.restored === false);
+    assert.ok(existsSync(inst.paths.stop));
+    // The operator removes STOP by hand, as a stopped farm invites.
+    rmSync(inst.paths.stop);
+    broken = false;
+    const before = svc.deploys().length;
+    const summary = await rebuild(options, svc);
+    assert.deepEqual(svc.deploys().slice(before), ['Stop', 'Install', 'Start'], 'it stops again first: nothing is installed without STOP');
+    assert.deepEqual(summary.resumed, ['alpha']);
+    assert.equal(svc.exec('git', ['rev-parse', 'HEAD'], { cwd: inst.paths.runtime }).stdout, TARGET);
+    assert.ok(existsSync(summary.firstBackup) && existsSync(summary.backup) && summary.firstBackup !== summary.backup);
+  } finally { inst.close(); }
 });
 
 test('when the restore fails too, the same command continues without repeating a step and resumes only what it paused and nobody changed', { skip }, async () => {
