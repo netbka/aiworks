@@ -174,15 +174,19 @@ export const storeFault = (error) => error?.code === 'ERR_SQLITE_ERROR' && STORE
  * (`good`). A run that was already in flight when those limit runs ended proves nothing about them: it neither ends
  * the exhaustion nor moves its start (a retry every half hour would otherwise delay the first message, or read as "the
  * limit is back").
+ * The exhaustion is also only as long as somebody kept trying the worker. The supervisor tries a worker again when its
+ * limit said to (the run's own `retryAt`; without one, when the run ended), with one of the tasks that wait for it. So
+ * the worker's limit runs, whatever task they were for, are one stretch while each started no later than
+ * LIMIT_WAIT_GRACE_MS after that time. A run that started later begins a new stretch: the campaigns were paused or the
+ * farm stood still, nobody tried the worker meanwhile, and nothing says that its limit lasted. This is judged for the
+ * worker and never for one task: of several tasks that wait for a worker each is tried hours apart, while the worker
+ * is tried every half hour.
  *   ended    worker -> when its runs ended on its limit, all of the tail;
- *   series   worker -> those of them that belong to the present exhaustion;
- *   chains   task -> (worker -> the first limit run of the task's present wait for that worker, as far as it belongs to
- *            the present exhaustion). A wait is the task's limit runs on one worker, each started when the one before
- *            said to try again (the run's own `retryAt`; without one, when it ended) or within LIMIT_WAIT_GRACE_MS of
- *            that. A run that started later begins a new wait: the campaign was paused or the farm stood still, nobody
- *            tried the worker meanwhile, and nothing says that its limit lasted. A run of the task that returned a
- *            result ends all its waits, since the task has gone on; a run that ended in any other way ends the wait
- *            for that run's worker only, so a fallback worker that fails leaves the task waiting for the first one;
+ *   series   worker -> those of them that belong to the present exhaustion: after `good`, in the present stretch;
+ *   chains   task -> (worker -> the first of the task's limit runs on that worker that belongs to the present
+ *            exhaustion). A run of the task that returned a result ends its waits for every worker, since the task
+ *            has gone on; a run that ended in any other way ends the wait for that run's worker only, so a fallback
+ *            worker that fails leaves the task waiting for the first one;
  *   good     worker -> the latest start of a run of it that returned a result.
  * The limit of this derivation: a task row does not say which worker it waits for, so that is read from the task's own
  * runs. A task held before its first run (the worker's account was already waiting) names no worker and is not counted;
@@ -191,7 +195,7 @@ export const storeFault = (error) => error?.code === 'ERR_SQLITE_ERROR' && STORE
  */
 function limitRuns(store) {
   const top = store.get('SELECT MAX(seq) AS seq FROM journal').seq ?? 0;
-  const ended = new Map(), byTask = new Map(), good = new Map();
+  const ended = new Map(), byTask = new Map(), good = new Map(), stretch = new Map();
   const add = (map, key, at) => { if (!map.has(key)) map.set(key, []); map.get(key).push(at); };
   for (const row of store.all(`SELECT j.at, j.campaign_id AS campaign, json_extract(j.detail, '$.executor') AS worker,
       json_extract(j.detail, '$.class') AS class, o.task_id AS task, o.created_at AS started,
@@ -204,25 +208,24 @@ function limitRuns(store) {
     const started = row.started ?? row.at;
     if (row.class === 'quota') {
       add(ended, worker, row.at);
-      if (task) {
-        if (!byTask.has(task)) byTask.set(task, new Map());
-        const waits = byTask.get(task), wait = waits.get(worker);
-        const until = Math.max(row.at, Number.isFinite(row.retry) ? row.retry : row.at);
-        if (wait && started <= wait.until + LIMIT_WAIT_GRACE_MS) { wait.times.push(row.at); wait.until = until; }
-        else waits.set(worker, { times: [row.at], until });
-      }
+      // The worker's present stretch: `from` its first limit run, `until` the latest time one of them said to try again.
+      const until = Math.max(row.at, Number.isFinite(row.retry) ? row.retry : row.at);
+      const tried = stretch.get(worker);
+      if (tried && started <= tried.until + LIMIT_WAIT_GRACE_MS) tried.until = Math.max(tried.until, until);
+      else stretch.set(worker, { from: row.at, until });
+      if (task) { if (!byTask.has(task)) byTask.set(task, new Map()); add(byTask.get(task), worker, row.at); }
       continue;
     }
     if (task && row.class === 'result') byTask.delete(task);
     else if (task) byTask.get(task)?.delete(worker);
     if (row.class === 'result') good.set(worker, Math.max(good.get(worker) ?? -Infinity, started));
   }
-  const present = (worker, times) => times.filter((at) => at > (good.get(worker) ?? -Infinity));
+  const present = (worker, times) => times.filter((at) => at > (good.get(worker) ?? -Infinity) && at >= (stretch.get(worker)?.from ?? -Infinity));
   const series = new Map(), chains = new Map();
   for (const [worker, times] of ended) { const left = present(worker, times); if (left.length) series.set(worker, left); }
   for (const [task, workers] of byTask) {
     const chain = new Map();
-    for (const [worker, wait] of workers) { const left = present(worker, wait.times); if (left.length) chain.set(worker, left[0]); }
+    for (const [worker, times] of workers) { const left = present(worker, times); if (left.length) chain.set(worker, left[0]); }
     if (chain.size) chains.set(task, chain);
   }
   return { ended, series, chains, good };
@@ -273,9 +276,9 @@ function ask(store, now) {
  * `open` names the open episodes ({ limit: { worker, since }, 'no-progress': { since } }), so the proof is about them.
  * The limit is about the worker tasks wait for now (limitRuns): a task waits for a worker when its own latest runs ended
  * on that worker's limit, its retry time has not passed long ago (LIMIT_WAIT_GRACE_MS), and no run of the worker that
- * started after such a run has returned a result. The limit's start is the earliest such run of the present waits of the
- * tasks waiting now, so a limit run of weeks ago is neither an alarm nor a duration: not when nobody waits for it, and
- * not when the same task ended on the same limit again after a pause in which nobody tried the worker.
+ * started after such a run has returned a result. The limit's start is the earliest such run of the tasks waiting now
+ * in the worker's present stretch of limit runs, so a limit run of weeks ago is neither an alarm nor a duration: not when
+ * nobody waits for it, and not when a task ended on the same limit again after a pause in which nobody tried the worker.
  * `limitOver` is the one proof that ends a limit episode: a run of the episode's own worker returned a result, and it
  * started after the episode began and after every run of that worker that ended on the limit. Another worker's result
  * ends nothing, and neither does a run that started before a later limit run ended. One limit episode is open at a

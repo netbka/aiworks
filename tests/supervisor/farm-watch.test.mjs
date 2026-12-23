@@ -270,6 +270,23 @@ test('a limit\'s start is the start of the present wait: not a limit run from be
   await g.watch(HOUR, g.running);
   assert.deepEqual(g.kinds(), ['initial', 'initial']);
   assert.match(g.words(g.sent[1]), /limit of claude-cli has been used up for 2 d \(.*2 runs ended on it/);
+
+  // On a farm several tasks wait for one worker, and the supervisor tries it with one of them at a time: every 40
+  // minutes here, each run saying to try again in 20. So one task's own runs are 80 minutes apart, long after its last
+  // one said to try again, while the worker never went untried: it is one limit, and its start is its first run.
+  const h = farm(t);
+  h.running();
+  await h.watch(HOUR, h.running);
+  for (let run = 0; run < 6; run += 1) {
+    // Before the last of them the record is lost, so the alarm starts anew and says the limit's start once more.
+    if (run === 5) rmSync(join(h.dataDir, 'farm-watch', 'state.json'));
+    h.ran('quota', { task: run % 2 ? 'T2' : 'T1', retryIn: 20 * 60_000 });
+    h.waitsFor(run % 2 ? 'T1' : 'T2', 'camp', 20 * 60_000, 'waiting for executor availability: usage limit');
+    await h.watch(40 * 60_000, h.running);
+  }
+  assert.deepEqual(h.kinds(), ['initial', 'initial']);
+  assert.match(h.words(h.sent[0]), /limit of claude-cli has been used up for 20 min \(.*1 run ended on it/);
+  assert.match(h.words(h.sent[1]), /limit of claude-cli has been used up for 3 h 40 min \(.*6 runs ended on it.*2 tasks of 1 project wait for it/);
 });
 
 test('a run that was in flight when the limit began neither delays the first message nor reads as the limit being back', { skip }, async (t) => {
