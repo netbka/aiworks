@@ -67,5 +67,12 @@ test('a failed outside read is repeated by itself, frees the work when it passes
   advance(30 * 60_000);
   controller.ownerInterventionTick(ctx);
   assert.equal(record().status, 'open', 'the rechecks are used up: it waits for the owner');
+  // The owner asks for one more recheck and it fails too: that one was not "by itself", and nothing is announced again.
+  const told = record().summary;
+  controller.fenced(ctx, () => controller.recheckBlocker(ctx, record(), 'owner-recheck', now));
+  assert.equal(record().status, 'rechecking');
+  readFails();
+  assert.deepEqual([record().status, record().summary, alerts()], ['open', told, ['initial']]);
+  assert.equal(store.get("SELECT COUNT(*) AS n FROM journal WHERE kind = 'blocker-self-recheck-used-up'").n, 1);
   controller.release();
 });

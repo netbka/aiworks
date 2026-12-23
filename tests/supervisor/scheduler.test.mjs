@@ -184,6 +184,7 @@ test('inside a project development and transfers start first, projects keep thei
   assert.deepEqual(withClasses.map(projectOf).slice(0, 6), ['other', 'wiki', 'other', 'wiki', 'other', 'wiki'], 'the projects take turns');
   assert.deepEqual(withClasses.filter((c) => projectOf(c) === 'wiki').map((c) => taskRank(c.taskId)), [0, 0, 0, 1, 2, 2],
     'development and transfers, then the recheck, then the analyses');
+  assert.deepEqual(['constructor', 'toString', '__proto__', 'DEVELOP', undefined].map(taskRank), [0, 0, 0, 0, 0], 'only the listed ids are deferred');
 
   // Development never runs out. Analyses that have not waited long stay behind it; once they have waited past the bound,
   // each gets a start, one in every RESERVED_START_EVERY, and development keeps the others.

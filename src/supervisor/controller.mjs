@@ -53,7 +53,7 @@ import { CACHE_RULE, checkClaims, hasRunner, insertResults, offerCache, otherNod
 import { isLocalTarget, recordCandidate } from './local-candidates.mjs';
 import { checkLocalDispatch, LOCAL_ADMISSION_ON } from './local-admission.mjs';
 import { addComment, createItem, followUp, openNotDoneItems, productDefectItem, settleMergedNotDone, standingFollowUp, reviewItem, subjectLabel, WorkListError, workAuthorization, workLink } from './work-list.mjs';
-import { OWNER_CLASSES, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
+import { OWNER_CLASSES, RECHECK_SCHEDULE, blockerFingerprint, nextRecheckAt, noopTransport, ownerMessage, redact, reminderDue } from './owner-intervention.mjs';
 import { alertDecision, configuredTransport, currentAlertRules, outsideMessage, renderAlert } from './alerts.mjs';
 import { READY_PREFIX } from './farm-watch.mjs';
 import { PUBLICATION_REFUSED, cutText, privateTerms, publicationFindings, redactPrivateHosts, relativeTo } from '../shared/public-text.mjs';
@@ -108,6 +108,11 @@ const DETERMINISTIC_PROBES = new Set(['budget', 'process-ownership', 'runtime-no
 // worker run: one held task is released to repeat it. It is the owner's only once those rechecks are used up. A source
 // the declaration names wrongly (too large, unsafe, outside the checkout) does not pass by itself and stays as before.
 const selfRechecks = (dependency, identity) => dependency === 'research-context' && String(identity ?? '').startsWith(OUTSIDE_READ_UNAVAILABLE);
+// What the owner reads once those rechecks are used up. The number is the schedule's: a recheck the owner starts later is
+// not "by itself". A record keeps the sentence however often the failure is raised again. The reason before it is cut so
+// that both fit in one line of an alert (alerts.mjs renders 300 characters).
+const selfRecheckWords = (cls) => `AIWorks repeated the read by itself ${RECHECK_SCHEDULE[cls]?.intervalsMs.length ?? 0} time(s) and it failed each time.`;
+const withSelfRecheckWords = (summary, cls) => (String(summary ?? '').endsWith(selfRecheckWords(cls)) ? String(summary) : `${cutText(summary ?? '', 200)} ${selfRecheckWords(cls)}`);
 const RECHECK_PROCEDURE = {
   auth: 'Run the held task once with the same executor; a structured result proves the login works.',
   executors: 'Select an eligible executor and run the held task once; a structured result proves availability.',
@@ -5349,10 +5354,13 @@ export class Controller {
       const attempts = existing.recheck_attempts + (failed ? 1 : 0);
       const evidence = failed ? { trigger: existing.probe?.trigger ?? null, probe: 'run', pass: false,
         detail: 'the same failure recurred during the recheck run', at: now } : existing.last_evidence;
+      // Its own rechecks are used up: from then on the record says what was tried, whatever raises it again.
+      const spent = self && attempts > 0 && nextRecheckAt(cls, attempts, now) === null;
       this.store.run(`UPDATE blockers SET status = 'open', summary = ?, probe = NULL, last_seen_at = ?, occurrences = occurrences + 1,
         recheck_attempts = ?, next_recheck_at = ?, last_evidence = ?, updated_at = ? WHERE fingerprint = ?`,
-      redact(summary), now, attempts, failed && timed ? nextRecheckAt(cls, attempts, now) : existing.next_recheck_at, evidence, now, fingerprint);
-      usedUp = self && failed && nextRecheckAt(cls, attempts, now) === null;
+      redact(spent ? withSelfRecheckWords(summary, cls) : summary), now, attempts, failed && timed ? nextRecheckAt(cls, attempts, now) : existing.next_recheck_at, evidence, now, fingerprint);
+      // The owner is told once, at the failure that uses up the last scheduled recheck, not at a later one the owner started.
+      usedUp = spent && failed && nextRecheckAt(cls, existing.recheck_attempts, now) !== null;
       this.store.journal(ctx.id, failed ? 'blocker-recheck-failed' : 'blocker-deduplicated', { fingerprint, class: cls, dependency }, now);
     }
     for (const task of parents) {
@@ -5372,10 +5380,8 @@ export class Controller {
    * AW-027 keeps its one alert; only its words gain what was tried, for the reminders that follow.
    */
   selfRecheckUsedUp(ctx, decl, record, now) {
-    const tried = `AIWorks repeated the read by itself ${record.recheck_attempts} time(s) and it failed each time.`;
-    if (!String(record.summary ?? '').endsWith(tried)) {
-      this.store.run('UPDATE blockers SET summary = ?, updated_at = ? WHERE fingerprint = ?', redact(`${cutText(record.summary ?? '', 380)} ${tried}`), now, record.fingerprint);
-    }
+    const summary = redact(withSelfRecheckWords(record.summary, record.class));
+    if (summary !== record.summary) this.store.run('UPDATE blockers SET summary = ?, updated_at = ? WHERE fingerprint = ?', summary, now, record.fingerprint);
     this.store.journal(ctx.id, 'blocker-self-recheck-used-up', { fingerprint: record.fingerprint, attempts: record.recheck_attempts }, now);
     this.recordNotification(ctx, decl, this.store.blocker(record.fingerprint), 'initial', now);
   }

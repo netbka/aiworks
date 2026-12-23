@@ -204,7 +204,11 @@ function Invoke-All {
     } catch {
       throw "deploy failed: $failure. Restoring what ran before failed too: $($_.Exception.Message). THE SUPERVISOR IS STOPPED: fix the cause and deploy again."
     }
-    throw "deploy failed: $failure. What ran before was started again$(if ($installing -and $previous) { " (runtime $previous)" }); nothing of the new commit runs. Fix the cause and deploy again."
+    # Said as it is: with no earlier commit to put back (a first install), the tasks run on whatever the install left.
+    $restored = if (-not $installing) { 'What ran before was started again; the runtime was not touched' }
+      elseif ($previous -match '^[0-9a-f]{40}$') { "What ran before was started again (runtime $previous); nothing of the new commit runs" }
+      else { 'No earlier commit was known to put back, so the tasks were started on the runtime as the failed install left it: it may hold part of the new commit' }
+    throw "deploy failed: $failure. $restored. Fix the cause and deploy again."
   }
   Start-Runtime
 }

@@ -112,7 +112,7 @@ export function hostPressure(store, sampler, now) {
  * ordered exactly as before. config.json `scheduler.taskPriority: false` switches the classes off.
  */
 export const DEFERRED_TASK_RANK = Object.freeze({ RECHECK: 1, ANALYZE: 2, LIVE_CHECK: 2 });
-export const taskRank = (taskId) => DEFERRED_TASK_RANK[taskId] ?? 0;
+export const taskRank = (taskId) => (Object.hasOwn(DEFERRED_TASK_RANK, taskId) ? DEFERRED_TASK_RANK[taskId] : 0);
 /** A deferred step of a campaign registered this long ago has waited long enough to take a reserved start. */
 export const STARVATION_BOUND_MS = 4 * 3_600_000;
 /** At least one start in this many of a project goes to its deferred steps that waited past the bound. */
