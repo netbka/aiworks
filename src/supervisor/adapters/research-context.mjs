@@ -8,6 +8,12 @@ import { Store } from '../store.mjs';
 import { comments, item, items } from '../work-list.mjs';
 import { SERVER as WORK_LIST_SERVER } from '../work-list-reader.mjs';
 
+/**
+ * How a failed read of outside context is named. A blocker whose reason starts with these words rechecks by itself
+ * (controller.mjs selfRechecks, AW-027): the read failed, the declared sources are not wrong.
+ */
+export const OUTSIDE_READ_UNAVAILABLE = 'Read-only GitHub context unavailable';
+
 export const safeResearchPath = (path) => typeof path === 'string' && path.length < 512
   && !/^(?:\/|[A-Za-z]:)/.test(path) && !/[\\:%?#\x00-\x1f\x7f]/.test(path)
   && !path.split('/').some((p) => !p || p === '.' || p === '..')
@@ -47,7 +53,7 @@ export function researchContext({ gh, git, workspace, declaration, task, now, re
   }
   const api = (path, paginated = false) => {
     const out = exec(gh, ['api', '--hostname', 'github.com', '--method', 'GET', path, ...(paginated ? ['--paginate', '--slurp'] : [])], { timeoutMs: 30_000 });
-    if (!out.ok) throw new Error(`Read-only GitHub context unavailable: ${path}`);
+    if (!out.ok) throw new Error(`${OUTSIDE_READ_UNAVAILABLE}: ${path}`);
     const data = JSON.parse(out.stdout);
     const repository = path.split('/').slice(1, 3).join('/');
     const base = `https://api.github.com/repos/${repository}`.toLowerCase();

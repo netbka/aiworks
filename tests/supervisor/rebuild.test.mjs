@@ -270,7 +270,39 @@ test('earlier pauses, cancellations and STOP stay, and the resumed campaign keep
   } finally { inst.close(); }
 });
 
-test('after a failed install the same command continues without repeating a step and resumes only what it paused and nobody changed', { skip }, async () => {
+test('a rebuild that fails after the stop puts the previous runtime back, starts it and resumes its campaigns', { skip }, async () => {
+  // Install: the new revision cannot be installed. Start: it is installed but its tasks do not start.
+  for (const failing of ['Install', 'Start']) {
+    const inst = installation();
+    try {
+      for (const id of ['alpha', 'owner-paused']) register(inst.store, id);
+      campaignPause(inst.store, 'owner-paused', 'owner reason');
+      let failed = false;
+      const svc = services(inst, { onDeploy: (step, params) => {
+        if (step !== failing || failed || params?.sha === OLD) return undefined;
+        failed = true;
+        return { exitCode: 1, stdout: '', stderr: `${failing} broke` };
+      } });
+      const error = await rebuild(inst.options, svc).then(() => null, (thrown) => thrown);
+      assert.equal(error?.code, `${failing.toUpperCase()}_FAILED`);
+      assert.equal(error.restored, true, error.message);
+      assert.deepEqual(svc.deploys(), failing === 'Install' ? ['Stop', 'Install', 'Install', 'Start'] : ['Stop', 'Install', 'Start', 'Stop', 'Install', 'Start']);
+      assert.equal(svc.exec('git', ['rev-parse', 'HEAD'], { cwd: inst.paths.runtime }).stdout, OLD, 'the runtime is the one that ran before');
+      assert.ok(!existsSync(inst.paths.stop), 'STOP is gone');
+      assert.ok(inst.store.get('SELECT COUNT(*) AS n FROM leases WHERE code_revision = ? AND expires_at > ?', OLD, Date.now()).n > 0, 'the supervisor runs it');
+      assert.equal(inst.store.campaign('alpha').control, 'registered', 'the campaign this rebuild paused runs again');
+      assert.equal(inst.store.campaign('owner-paused').control, 'paused');
+      assert.equal(lastPause(inst.store, 'owner-paused'), 'owner reason');
+      assert.ok(!existsSync(inst.paths.state) && !existsSync(inst.paths.lock), 'nothing is left to continue');
+      // The next rebuild is a new one and goes through.
+      const summary = await rebuild(inst.options, svc);
+      assert.deepEqual(summary.resumed, ['alpha']);
+      assert.equal(svc.exec('git', ['rev-parse', 'HEAD'], { cwd: inst.paths.runtime }).stdout, TARGET);
+    } finally { inst.close(); }
+  }
+});
+
+test('when the restore fails too, the same command continues without repeating a step and resumes only what it paused and nobody changed', { skip }, async () => {
   const inst = installation();
   const originalGet = Store.prototype.get;
   try {
@@ -282,7 +314,8 @@ test('after a failed install the same command continues without repeating a step
     inst.store.db.exec('PRAGMA busy_timeout=0');
     const svc = services(inst, { onDeploy: (step) => {
       if (step === 'Start') competingOwner = true;
-      if (step === 'Install' && ++installs === 1) return { exitCode: 1, stdout: '', stderr: 'npm ci failed' };
+      // The install of the new revision fails, and so does putting the previous one back.
+      if (step === 'Install' && ++installs <= 2) return { exitCode: 1, stdout: '', stderr: 'npm ci failed' };
     } });
     Store.prototype.get = function (sql, ...args) {
       const row = originalGet.call(this, sql, ...args);
@@ -297,7 +330,7 @@ test('after a failed install the same command continues without repeating a step
       }
       return row;
     };
-    await assert.rejects(rebuild(inst.options, svc), (error) => error.code === 'INSTALL_FAILED');
+    await assert.rejects(rebuild(inst.options, svc), (error) => error.code === 'INSTALL_FAILED' && error.restored === false);
     assert.equal(inst.store.campaign('alpha').control, 'paused');
     assert.equal(inst.store.campaign('beta').control, 'paused');
     assert.ok(existsSync(inst.paths.state) && !existsSync(inst.paths.lock));
@@ -307,7 +340,7 @@ test('after a failed install the same command continues without repeating a step
     campaignPause(inst.store, 'beta', 'owner pause');
 
     const summary = await rebuild(inst.options, svc);
-    assert.deepEqual(svc.deploys(), ['Stop', 'Install', 'Install', 'Start']);
+    assert.deepEqual(svc.deploys(), ['Stop', 'Install', 'Install', 'Install', 'Start']);
     assert.deepEqual(summary.resumed, ['alpha']);
     assert.deepEqual(summary.kept.map((entry) => entry.id), ['beta']);
     assert.equal(inst.store.campaign('alpha').control, 'registered');

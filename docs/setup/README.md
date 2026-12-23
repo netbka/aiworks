@@ -117,14 +117,15 @@ node src/supervisor/cli.mjs serve --data C:/Work/aiworks/.local/supervisor --gov
 npm run dashboard -- --data C:/Work/aiworks/.local/supervisor --governance C:/Work/aiworks/.local/governance
 ```
 
-**Background tasks.** Set these up once the manual start works. Two Windows tasks start AIWorks when you sign in, and every 5 minutes if it has stopped. No windows are left open.
+**Background tasks.** Set these up once the manual start works. Two Windows tasks start AIWorks when you sign in, and every 5 minutes if it has stopped. A third checks every 10 minutes that AIWorks is working and alerts you when it is not (once owner alerts are set up). No windows are left open.
 
 ```powershell
 powershell -NoProfile -File scripts/supervisor/install-windows-task.ps1   -Checkout C:/Work/aiworks/.local/runtime -DataDir C:/Work/aiworks/.local/supervisor
 powershell -NoProfile -File scripts/supervisor/install-dashboard-task.ps1 -Checkout C:/Work/aiworks/.local/runtime -DataDir C:/Work/aiworks/.local/supervisor
+powershell -NoProfile -File scripts/supervisor/install-watch-task.ps1     -Checkout C:/Work/aiworks/.local/runtime -DataDir C:/Work/aiworks/.local/supervisor
 ```
 
-**How to check.** Open `http://127.0.0.1:4318`. The dashboard shows an empty list of projects. Task Scheduler has the tasks **AIWorks Supervisor** and **AIWorks Dashboard**.
+**How to check.** Open `http://127.0.0.1:4318`. The dashboard shows an empty list of projects. Task Scheduler has the tasks **AIWorks Supervisor**, **AIWorks Dashboard** and **AIWorks Watch**.
 
 > Want to see the screens first, without any setup? `node tests/dashboard/fixtures/review-store.mjs --port 4319` opens the dashboard with made-up projects at `http://127.0.0.1:4319`. No agent runs there.
 

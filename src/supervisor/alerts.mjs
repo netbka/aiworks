@@ -14,7 +14,7 @@
 // - An alert carries no authority. Its buttons are dashboard addresses on this computer; an answer is given only on the
 //   dashboard, through the same caller, CSRF, task, version, authorization and scope checks as every decision there.
 import { createHash } from 'node:crypto';
-import { canonicalJson } from './campaign.mjs';
+import { canonicalJson } from '../shared/canonical-json.mjs';
 import { redact } from './owner-intervention.mjs';
 import { redactPrivateHosts } from '../shared/public-text.mjs';
 import { containsKnownSecretValue } from '../shared/credential-metadata.mjs';
