@@ -418,26 +418,29 @@ test('a run left open with no supervisor is settled by starting the runtime, not
 });
 
 test('a STOP taken away by hand after the backup does not lead the same command into a refused install', { skip }, async () => {
-  const inst = installation();
-  try {
-    register(inst.store, 'alpha');
-    let broken = true;
-    // The new runtime does not come up, and the previous revision cannot be installed again: STOP is in place.
-    const svc = services(inst, { comesUp: () => !broken, onDeploy: (step, params) =>
-      (broken && step === 'Install' && params.sha === OLD ? { exitCode: 1, stdout: '', stderr: 'npm ci failed' } : undefined) });
-    const options = { ...inst.options, startTimeoutMs: 40 };
-    await assert.rejects(rebuild(options, svc), (error) => error.code === 'SUPERVISOR_NOT_STARTED' && error.restored === false);
-    assert.ok(existsSync(inst.paths.stop));
-    // The operator removes STOP by hand, as a stopped farm invites.
-    rmSync(inst.paths.stop);
-    broken = false;
-    const before = svc.deploys().length;
-    const summary = await rebuild(options, svc);
-    assert.deepEqual(svc.deploys().slice(before), ['Stop', 'Install', 'Start'], 'it stops again first: nothing is installed without STOP');
-    assert.deepEqual(summary.resumed, ['alpha']);
-    assert.equal(svc.exec('git', ['rev-parse', 'HEAD'], { cwd: inst.paths.runtime }).stdout, TARGET);
-    assert.ok(existsSync(summary.firstBackup) && existsSync(summary.backup) && summary.firstBackup !== summary.backup);
-  } finally { inst.close(); }
+  // Also when the operator had stopped the supervisor before the rebuild: that STOP went with it and is not written back.
+  for (const stoppedBefore of [false, true]) {
+    const inst = installation();
+    try {
+      register(inst.store, 'alpha');
+      if (stoppedBefore) writeFileSync(inst.paths.stop, 'stop');
+      let broken = true;
+      // The install fails for the new revision and for the previous one: the restore cannot finish, and STOP is in place.
+      const svc = services(inst, { onDeploy: (step) => (broken && step === 'Install' ? { exitCode: 1, stdout: '', stderr: 'npm ci failed' } : undefined) });
+      await assert.rejects(rebuild(inst.options, svc), (error) => error.code === 'INSTALL_FAILED' && error.restored === false);
+      assert.ok(existsSync(inst.paths.stop));
+      assert.equal(JSON.parse(readFileSync(inst.paths.state, 'utf8')).phase, 'backed-up');
+      // Someone removes STOP by hand, as a stopped farm invites.
+      rmSync(inst.paths.stop);
+      broken = false;
+      const before = svc.deploys().length;
+      const summary = await rebuild(inst.options, svc);
+      assert.deepEqual(svc.deploys().slice(before), ['Stop', 'Install', 'Start'], 'it stops again first: nothing is installed without STOP');
+      assert.deepEqual([summary.resumed, summary.stopKept, existsSync(inst.paths.stop)], [['alpha'], false, false]);
+      assert.equal(svc.exec('git', ['rev-parse', 'HEAD'], { cwd: inst.paths.runtime }).stdout, TARGET);
+      assert.ok(existsSync(summary.firstBackup) && existsSync(summary.backup) && summary.firstBackup !== summary.backup);
+    } finally { inst.close(); }
+  }
 });
 
 test('when the restore fails too, the same command continues without repeating a step and resumes only what it paused and nobody changed', { skip }, async () => {

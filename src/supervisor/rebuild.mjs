@@ -237,11 +237,13 @@ export async function rebuild(options, services) {
     } else log(`rebuild ${state.id}: continuing after '${state.phase}' towards ${target}`);
     // After the stop and before the start, STOP must be in place: deploy.ps1 installs nothing without it, and a supervisor
     // started meanwhile may have opened runs and changed the store. When it was taken away by hand, the rebuild goes
-    // back to the step that drains and stops; the first backup stays.
+    // back to the step that drains and stops; the first backup stays. A STOP that was there before the rebuild went with
+    // it: whoever took it away wants the supervisor to run, so it is not written back at the end.
     if (['stopped', 'backed-up'].includes(state.phase) && !existsSync(paths.stop)) {
-      log(`STOP is no longer in place after '${state.phase}': draining and stopping again before anything is installed`);
+      log(`STOP is no longer in place after '${state.phase}': draining and stopping again before anything is installed${state.stopPreexisting ? '; the STOP from before the rebuild is not kept any more' : ''}`);
       state.phase = 'draining';
       state.stopWritten = false;
+      state.stopPreexisting = false;
       save();
     }
 
@@ -428,7 +430,8 @@ export async function rebuild(options, services) {
   // ends at once and says so; it does not wait out the drain limit for a run nobody can finish.
   async function startToSettle(open) {
     const what = `work is open (${open.slice(0, 5).join(', ')}) and no supervisor is running to finish or record it`;
-    const after = 'Nothing was replaced, and the campaigns this rebuild paused stay paused. Fix the cause and run npm run rebuild again: it continues here';
+    // An earlier attempt of this rebuild may have begun an install that its restore could not undo.
+    const after = `${state.installStarted === true ? 'The runtime may be half replaced by an earlier attempt' : 'Nothing was replaced'}, and the campaigns this rebuild paused stay paused. Fix the cause and run npm run rebuild again: it continues here`;
     if (state.stopPreexisting) {
       throw new RebuildError('STOPPED_WITH_OPEN_WORK', `${what}: the supervisor was stopped (STOP) before this rebuild, and the rebuild does not start it. ${after}, once the supervisor has recorded the work`);
     }
