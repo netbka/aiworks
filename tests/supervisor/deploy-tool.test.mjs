@@ -309,7 +309,7 @@ const authorPackage = { 'package.json': JSON.stringify({ code: 'sample_solution'
 function designerRig(t) {
   const rig = setup(t);
   const stateFile = join(rig.dir, 'servers.json');
-  const hold = (test) => writeFileSync(stateFile, JSON.stringify({ [VALUES.ELMA_DEV2_CREDENTIAL_HOST]: { ...widgetFiles('new'), ...templateFile('run()', 11) },
+  const hold = (test, dev2 = { ...widgetFiles('new'), ...templateFile('run()', 11) }) => writeFileSync(stateFile, JSON.stringify({ [VALUES.ELMA_DEV2_CREDENTIAL_HOST]: dev2,
     [VALUES.ELMA_TEST_CREDENTIAL_HOST]: { ...authorPackage, ...test } }));
   hold({ ...widgetFiles('old', { version: 1, history: 'h-test' }), ...templateFile('old()', 8) });
   const elma = fakeElma({ email: 'admin@test.example.invalid', password: VALUES.ELMA_TEST_ADMIN_PASSWORD,
@@ -321,6 +321,26 @@ function designerRig(t) {
   return { ...rig, tools, unsigned, elma, hold };
 }
 const publishArgs = { server: 'test', source: 'dev2', code: 'sample_solution', dir: 'source', widgets: [`${NS}/create_form`], processes: [`${NS}/handling`], comment: 'W-477 TEST' };
+
+// W-457 (24.12.2026): the export has an empty `.server.ts`, the Designer stores no `serverScripts` — a form without a
+// server script. It was read back as another form, and the process that uses it was refused.
+test('designer_publish takes an empty script file and a script the server does not store for the same form', async (t) => {
+  const { tools, elma, hold } = designerRig(t);
+  const files = { ...widgetFiles('new'), [`widgets/entities/${NS}/create_form.server.ts`]: '' };
+  const entity = JSON.parse(files[`widgets/entities/${NS}/create_form`]); delete entity.descriptor.serverScripts; files[`widgets/entities/${NS}/create_form`] = JSON.stringify(entity);
+  hold({ ...files, ...templateFile('old()', 8) }, { ...files, ...templateFile('run()', 11) });
+  elma.state.mutate = (kind, _name, item) => { if (kind === 'widget' && !item.descriptor.serverScripts) delete item.descriptor.serverScripts; };
+  await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' });
+  await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' });
+  const result = await tools.designer_publish(publishArgs);
+  assert.equal(result.readback, 'match', JSON.stringify(result));
+  assert.deepEqual(result.results.map((item) => item.status), ['published', 'published']);
+  // Again: the form is recognised as unchanged; one that gained a server script is not.
+  assert.equal((await tools.designer_publish({ ...publishArgs, processes: [] })).results[0].status, 'same');
+  elma.state.widgets[`${NS}/create_form`].descriptor.serverScripts = 'async function other() {}';
+  const refused = await tools.designer_publish({ ...publishArgs, widgets: [] });
+  assert.match(JSON.stringify(refused), /differs from the source's/);
+});
 
 test('designer_publish writes forms and processes of the source export on an author target; verify_transfer proves them as the Designer leaves them', async (t) => {
   const { runDir, tools, elma, hold } = designerRig(t);

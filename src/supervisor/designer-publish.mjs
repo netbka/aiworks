@@ -179,6 +179,12 @@ function compileErrors(body, descriptor) {
 const GROUP_PREFIX = '$_system_catalogs$';
 const GROUP_UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const groupIds = (field) => field?.data?.filter?.value?.tf?.groupIds?.const;
+// A form without a server (or client) script: the export writes an empty `.ts` file for it, the Designer stores no such
+// field. Both mean «no script» (W-457, 24.12.2026: its process was refused over this alone).
+const SCRIPTS = ['clientScripts', 'serverScripts'];
+const comparable = (descriptor) => descriptor && typeof descriptor === 'object' && !Array.isArray(descriptor)
+  ? Object.fromEntries(Object.entries(descriptor).filter(([key, value]) => !(SCRIPTS.includes(key) && (value === '' || value === null || value === undefined)))) : descriptor;
+const formDigest = (descriptor) => digest(comparable(descriptor));
 async function compareForm(session, source, target) {
   const refs = [];
   for (const [index, field] of (Array.isArray(source?.fields) ? source.fields : []).entries()) {
@@ -190,7 +196,7 @@ async function compareForm(session, source, target) {
       }
     }
   }
-  if (!refs.length) return { same: digest(source) === digest(target) };
+  if (!refs.length) return { same: formDigest(source) === formDigest(target) };
   const blocked = { same: false, blocked: true };
   if (!Array.isArray(target?.fields)) return blocked;
   const copy = structuredClone(source);
@@ -203,7 +209,7 @@ async function compareForm(session, source, target) {
         json.namespace !== '_system_catalogs' || json.code !== code) return blocked;
     groupIds(copy.fields[index])[slot] = id;
   }
-  return digest(copy) === digest(target) ? { same: true } : blocked;
+  return formDigest(copy) === formDigest(target) ? { same: true } : blocked;
 }
 
 /**
@@ -215,7 +221,7 @@ async function compareForm(session, source, target) {
 export async function publishWidget(session, source, { comment, note = {} }) {
   const name = { namespace: source.namespace, code: source.code };
   const path = `/api/widgets/get/${encodeURIComponent(name.namespace)}/${encodeURIComponent(name.code)}`;
-  const want = digest(source.descriptor);
+  const want = formDigest(source.descriptor);
   let before = await session.call('GET', path), created = false;
   if (before.status === 200 && before.json?.draft === true) {
     note.before = before.json.version;
@@ -265,8 +271,8 @@ export async function publishWidget(session, source, { comment, note = {} }) {
   if (!ok(held.response)) return failed(name, 'widget', `publishing it failed (${brief(held.response)})${held.unlocked ? '' : `; ${NOT_RELEASED}`}`, { created, before: note.before });
   const after = await session.call('GET', path);
   const now = after.json;
-  const readback = held.unlocked && after.status === 200 && now?.__id === current.__id && now.draft === false && (created || now.version > current.version) && digest(now.descriptor) === want;
-  const differs = after.status === 200 && now?.descriptor ? Object.keys({ ...now.descriptor, ...source.descriptor })
+  const readback = held.unlocked && after.status === 200 && now?.__id === current.__id && now.draft === false && (created || now.version > current.version) && formDigest(now.descriptor) === want;
+  const differs = after.status === 200 && now?.descriptor ? Object.keys({ ...comparable(now.descriptor), ...comparable(source.descriptor) })
     .filter((key) => digest(now.descriptor[key]) !== digest(source.descriptor[key])).sort() : null;
   return { object: `${name.namespace}/${name.code}`, kind: 'widget', status: 'published', created, before: note.before,
     version: now?.version ?? null, readback: readback ? 'match' : 'differs', ...(readback ? {} : { differs, ...(held.unlocked ? {} : { reason: NOT_RELEASED }) }) };
