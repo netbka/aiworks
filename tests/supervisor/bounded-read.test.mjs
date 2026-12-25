@@ -76,56 +76,71 @@ test('a contained fetch that times out has shown its whole tree ended and keeps 
 
 const windowsOnly = { skip: !POWERSHELL && 'Windows job containment only' };
 const RUNNER = join(ROOT, 'src', 'supervisor', 'runner.mjs');
-// A run folder as execContained leaves it, whose command would write `mark`.
-function runFolder(runRoot, name, mark) {
+// A run folder as execContained leaves it, for a command given as Node source; an earlier version's has no `jobRecord`.
+function runFolder(runRoot, name, source, spec = { jobRecord: true }) {
   const runDir = join(runRoot, name);
   mkdirSync(runDir, { recursive: true });
   writeFileSync(join(runDir, 'prompt.txt'), '');
-  writeFileSync(join(runDir, 'spec.json'), JSON.stringify({ cwd: runRoot, timeoutMs: 1000, heartbeatMs: 1000,
-    argv: [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(mark)}, 'ran')`] }));
+  writeFileSync(join(runDir, 'spec.json'), JSON.stringify({ cwd: runRoot, timeoutMs: 60_000, heartbeatMs: 1000, argv: [process.execPath, '-e', source], ...spec }));
   return runDir;
 }
 
-test('a run whose runner took its lock but never recorded itself stays a receipt until its end is shown', async (t) => {
-  const runRoot = join(tempDir(t), 'runs'), lockOnly = join(runRoot, 'read-lock-only');
-  mkdirSync(lockOnly, { recursive: true });
-  writeFileSync(join(lockOnly, 'run.lock'), '');
-  // However old the folder is, time is not proof.
+test('an earlier version\'s run whose start is unknown stays a receipt until its end is shown', async (t) => {
+  const runRoot = join(tempDir(t), 'runs');
+  const runDir = runFolder(runRoot, 'read-earlier', '', {});
+  writeFileSync(join(runDir, 'run.lock'), '');
+  writeFileSync(join(runDir, 'runner.json'), JSON.stringify({ pid: 1, startedAt: 1 }));
+  // Neither its age nor a missing process is proof: its command may run in a job nothing names.
   for (let pass = 0; pass < 2; pass += 1) assert.equal(await settleContained(runRoot), 1);
-  writeFileSync(join(lockOnly, 'result.json'), JSON.stringify({ attached: false }));
+  assert.ok(existsSync(join(runDir, 'spec.json')), 'nothing is taken from it');
+  writeFileSync(join(runDir, 'result.json'), JSON.stringify({ attached: false }));
   assert.equal(await settleContained(runRoot), 0);
-  assert.deepEqual(readdirSync(runRoot), []);
 });
 
-test('a run no runner has started is settled, and a runner that comes late starts nothing', windowsOnly, async (t) => {
+test('a run that recorded no job is settled, and a runner that comes late or was still starting runs nothing', windowsOnly, async (t) => {
   const dir = tempDir(t), runRoot = join(dir, 'runs'), mark = join(dir, 'ran');
-  const runDir = runFolder(runRoot, 'read-spec-only', mark);
+  const source = `require('node:fs').writeFileSync(${JSON.stringify(mark)}, 'ran')`;
   // The folder is some process's working directory, as a late runner's would be, so Windows cannot remove it yet.
-  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: runDir, stdio: 'ignore', windowsHide: true });
-  const released = new Promise((resolve) => { holder.once('exit', resolve); });
-  let late;
+  const unstarted = runFolder(runRoot, 'read-unstarted', source), locked = runFolder(runRoot, 'read-locked', source);
+  writeFileSync(join(locked, 'run.lock'), '');
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: unstarted, stdio: 'ignore', windowsHide: true });
+  // This one has its lock and its spec read, and is on its way to its job.
+  const starting = runFolder(runRoot, 'read-starting', source);
+  const runner = spawn(process.execPath, [RUNNER, starting], { cwd: dir, stdio: 'ignore', windowsHide: true });
+  const over = [holder, runner].map((child) => new Promise((resolve) => { child.once('exit', resolve); }));
   try {
+    while (!existsSync(join(starting, 'runner.json')) && runner.exitCode === null) await sleep(5);
+    assert.equal(existsSync(join(starting, 'job.json')), false, 'the runner has not come to its job');
     assert.equal(await settleContained(runRoot), 0);
-    late = spawnSync(process.execPath, [RUNNER, runDir], { windowsHide: true, timeout: 30_000 });
-  } finally { holder.kill(); await released; }
-  assert.notEqual(late.status, 0);
-  assert.equal(existsSync(mark), false, 'the late runner never started the command');
+    const late = spawnSync(process.execPath, [RUNNER, unstarted], { windowsHide: true, timeout: 30_000 });
+    assert.notEqual(late.status, 0);
+    await over[1];
+    assert.equal(existsSync(mark), false, 'no command ran');
+  } finally { holder.kill(); runner.kill(); await Promise.all(over); }
 });
 
-test('a runner that recorded itself but not its job is settled once it is gone, and never while it runs', windowsOnly, async (t) => {
-  const runRoot = join(tempDir(t), 'runs'), startedAt = Date.now();
-  const runner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
-  t.after(() => { try { runner.kill(); } catch { /* gone */ } });
-  const record = (name, value) => { const runDir = runFolder(runRoot, name, join(runRoot, 'ran')); writeFileSync(join(runDir, 'run.lock'), ''); writeFileSync(join(runDir, 'runner.json'), JSON.stringify(value)); };
-  record('read-live', { pid: runner.pid, startedAt });
-  // The same live process cannot be a runner that recorded itself an hour before that process was created.
-  record('read-reused-pid', { pid: runner.pid, startedAt: startedAt - 3_600_000 });
-  assert.equal(await settleContained(runRoot), 1);
-  assert.deepEqual(readdirSync(runRoot), ['read-live']);
-  const ended = new Promise((resolve) => { runner.once('exit', resolve); });
-  runner.kill();
-  await ended;
-  assert.equal(await settleContained(runRoot), 0);
+test('a run whose runner ended before it recorded its attached job is settled only with its command stopped', windowsOnly, async (t) => {
+  const dir = tempDir(t), runRoot = join(dir, 'runs'), beat = join(dir, 'beat');
+  const runDir = runFolder(runRoot, 'read-attached', `const fs = require('node:fs'), fd = fs.openSync(${JSON.stringify(beat)}, 'w'); for (;;) fs.writeSync(fd, process.hrtime.bigint() + '\\n');`);
+  // The runner stalls in its second runner.json write, the one that names the job: the command runs meanwhile.
+  const stall = join(dir, 'stall.cjs');
+  writeFileSync(stall, `const fs = require('node:fs'), rename = fs.renameSync; let writes = 0;
+fs.renameSync = function (from, to) {
+  if (String(to).endsWith('runner.json') && ++writes === 2) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60000);
+  return rename.apply(this, arguments);
+};
+require('node:module').syncBuiltinESMExports();`);
+  const runner = spawn(process.execPath, ['--require', stall, RUNNER, runDir], { stdio: 'ignore', windowsHide: true });
+  const over = new Promise((resolve) => { runner.once('exit', resolve); });
+  try {
+    while (!existsSync(beat) || !readFileSync(beat, 'utf8')) { assert.equal(runner.exitCode, null); await sleep(20); }
+    assert.equal(runnerIdentified(readJsonIfExists(join(runDir, 'runner.json'))), false, 'only its pid is recorded by the runner');
+    runner.kill();
+    while (await settleContained(runRoot)) await sleep(1);
+    const settled = process.hrtime.bigint();
+    await sleep(500);
+    assert.ok(BigInt(readFileSync(beat, 'utf8').trim().split('\n').at(-1)) < settled, 'the command wrote nothing after its run was settled');
+  } finally { runner.kill(); await over; }
 });
 
 test('a checkout with a fetch not shown ended is not read again until its end is shown', { skip: skipWithoutSqlite || (!POWERSHELL && 'Windows job containment only') }, async (t) => {
@@ -145,10 +160,11 @@ test('a checkout with a fetch not shown ended is not read again until its end is
   t.after(() => { try { runner.kill(); } catch { /* gone */ } });
   while (!runnerIdentified(readJsonIfExists(join(leftover, 'runner.json'))) || !existsSync(pidFile)) await sleep(100);
   const helper = Number(readFileSync(pidFile, 'utf8'));
-  // And a run whose runner recorded itself but not its job, with no result: its end cannot be shown.
+  // And an earlier version's run whose runner recorded itself but not its job, with no result: its end cannot be shown.
   const unproven = join(runRoot, 'read-unproven');
   mkdirSync(unproven);
   writeFileSync(join(unproven, 'run.lock'), '');
+  writeFileSync(join(unproven, 'spec.json'), JSON.stringify({ cwd: env.tmp, argv: [] }));
   writeFileSync(join(unproven, 'runner.json'), JSON.stringify({ pid: process.pid, startedAt: Date.now() }));
 
   const sha = git(env.repo, 'rev-parse', 'HEAD');

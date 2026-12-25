@@ -3,7 +3,7 @@
 // it again. Removal is only the non-forced worktree remove and branch -d below; which ones may go is cleanup.mjs's rule.
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,7 +11,7 @@ import { GATE_FILES } from '../gate.mjs';
 import { DEVELOPMENT_ENV } from '../development-policy.mjs';
 import { githubRemote } from '../project-preflight.mjs';
 import { environmentExamplePath, safeEnvironmentExample } from '../environment-example.mjs';
-import { POWERSHELL, processCreationTime, readJsonIfExists, readTextIfExists, runnerIdentified, stopOwnedRunAsync } from '../proc.mjs';
+import { POWERSHELL, readJsonIfExists, runnerIdentified, stopOwnedRunAsync } from '../proc.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
 // The supervisor's own git reads and checkouts see the real objects of a commit, never local replace refs: the
@@ -171,6 +171,8 @@ async function groupGone(group, ms) {
   }
 }
 
+// A run's folder while its spec is still being written.
+const UNNAMED = 'new-';
 const RUNNER = fileURLToPath(new URL('../runner.mjs', import.meta.url));
 // Runs as the job's command: the command itself with no output at all, so nothing it or a helper prints reaches the
 // runner's files, which have no size limit. Its exit status is the command's.
@@ -203,11 +205,22 @@ const removeRun = (runDir) => { try { rmSync(runDir, { recursive: true, force: t
 export async function execContained(command, args, { cwd, runRoot, timeoutMs = 30_000, overheadMs = 120_000, killMs = 10_000, active = new Set() } = {}) {
   const failed = (error, contained = true) => ({ ok: false, status: null, stdout: '', stderr: '', error, ...(contained ? {} : { contained: false }) });
   let runDir;
-  try { mkdirSync(runRoot, { recursive: true }); runDir = mkdtempSync(join(runRoot, 'read-')); } catch { return failed('ESPAWN'); }
-  active.add(runDir);
+  // A run's folder appears under its name only with its spec complete: one without a spec is then a settled one.
+  try {
+    mkdirSync(runRoot, { recursive: true });
+    const made = mkdtempSync(join(runRoot, UNNAMED));
+    if (POWERSHELL) {
+      writeFileSync(join(made, 'prompt.txt'), '');
+      writeFileSync(join(made, 'spec.json'), JSON.stringify({ cwd, timeoutMs, heartbeatMs: 1000, jobRecord: true,
+        argv: [process.execPath, '-e', QUIET, command[0], ...command.slice(1), ...args] }));
+    }
+    runDir = join(runRoot, basename(made).replace(UNNAMED, 'read-'));
+    active.add(runDir);
+    renameSync(made, runDir);
+  } catch { active.delete(runDir); return failed('ESPAWN'); }
   try {
     // Elsewhere the group's id is recorded as soon as it exists, so a controller that dies mid-read still leaves its receipt.
-    const result = POWERSHELL ? await underJob(command, args, { cwd, runDir, timeoutMs, overheadMs, killMs, failed })
+    const result = POWERSHELL ? await underJob({ runDir, timeoutMs, overheadMs, killMs, failed })
       : await execBounded(command, args, { cwd, timeoutMs, killMs, maxBytes: 1024 * 1024,
         onSpawn: (pid) => writeFileSync(join(runDir, 'receipt.json'), JSON.stringify({ group: pid })) });
     if (result.contained !== false) removeRun(runDir);
@@ -215,12 +228,9 @@ export async function execContained(command, args, { cwd, runRoot, timeoutMs = 3
   } finally { active.delete(runDir); }
 }
 
-async function underJob(command, args, { cwd, runDir, timeoutMs, overheadMs, killMs, failed }) {
+async function underJob({ runDir, timeoutMs, overheadMs, killMs, failed }) {
   let runner = null;
   try {
-    writeFileSync(join(runDir, 'prompt.txt'), '');
-    writeFileSync(join(runDir, 'spec.json'), JSON.stringify({ cwd, timeoutMs, heartbeatMs: 1000,
-      argv: [process.execPath, '-e', QUIET, command[0], ...command.slice(1), ...args] }));
     runner = spawn(process.execPath, [RUNNER, runDir], { cwd: runDir, windowsHide: true, stdio: 'ignore', env: { ...process.env, ...DEVELOPMENT_ENV } });
   } catch { return failed('ESPAWN', runner === null); }
   runner.on('error', () => { /* shown by its exit, or by its missing result */ });
@@ -228,7 +238,7 @@ async function underJob(command, args, { cwd, runDir, timeoutMs, overheadMs, kil
   if (runner.pid === undefined) return failed('ESPAWN');
   if (await exits(runner, timeoutMs + overheadMs)) {
     const proof = jobResult(runDir);
-    if (!proof) return failed('ECONTAINMENT', !existsSync(join(runDir, 'runner.json')));
+    if (!proof) return failed('ECONTAINMENT', neverStarts(runDir));
     if (proof.spawnError) return failed('ESPAWN');
     if (proof.timedOut) return failed('ETIMEDOUT');
     return { ok: proof.exitCode === 0, status: proof.exitCode, error: undefined };
@@ -236,9 +246,8 @@ async function underJob(command, args, { cwd, runDir, timeoutMs, overheadMs, kil
   // The runner itself is past its bound: stop its job by the identity it recorded, which also ends the runner.
   const stopped = await stopRun(runDir);
   if (!stopped) { try { runner.kill(); } catch { /* gone */ } } // closing its job handle kills the job, but that is not shown
-  // A runner seen to exit before it recorded itself had not come to its command. One that had is judged by the next settle.
-  const gone = await exits(runner, killMs);
-  return failed('ETIMEDOUT', stopped || gone && !existsSync(join(runDir, 'runner.json')));
+  await exits(runner, killMs);
+  return failed('ETIMEDOUT', stopped || neverStarts(runDir));
 }
 
 /** The runner's result when it shows its job stopped empty, else null. */
@@ -247,45 +256,32 @@ function jobResult(runDir) {
   return result?.containment === 'windows-job-v1' && result.containmentStopped === true ? result : null;
 }
 
-/** Stops a run's job by the runner identity it recorded; true when the job is shown stopped or no longer running. */
+/** The job identity a run recorded: its runner's, or the one written before its job could exist (job.json), else null. */
+const recordedJob = (runDir) => [readJsonIfExists(join(runDir, 'runner.json')), readJsonIfExists(join(runDir, 'job.json'))].find(runnerIdentified) ?? null;
+
+/** Stops a run's job by the identity it recorded; true when the job is shown stopped or no longer running. */
 async function stopRun(runDir) {
-  const identity = readJsonIfExists(join(runDir, 'runner.json'));
-  if (!runnerIdentified(identity)) return false;
-  return ['stopped', 'not-running'].includes(await stopOwnedRunAsync(identity));
-}
-
-const CLAIMED = 'settled: no runner may start here';
-// How much later than the runner's own start another process must have been created to be told apart from it.
-const REUSED_PID_MS = 60_000;
-
-/**
- * Whether the runner that recorded `{ pid, startedAt }` is shown ended: no process has its pid, or the one that has was
- * created well after the runner recorded itself. Anything that cannot be read is not proof. The runner's end is the run's
- * end: the helper starts the command only inside a kill-on-close job whose one lasting handle the runner holds, and it
- * cannot give that handle to a runner that is gone.
- */
-async function runnerGone(runner) {
-  if (!Number.isSafeInteger(runner?.pid) || runner.pid <= 0 || !Number.isFinite(runner.startedAt)) return false;
-  try { process.kill(runner.pid, 0); } catch (error) { if (error.code === 'ESRCH') return true; }
-  const created = await processCreationTime(runner.pid); // Windows FILETIME: 100 ns units since 1601
-  return created !== null && Number(BigInt(created) / 10_000n) - 11_644_473_600_000 > runner.startedAt + REUSED_PID_MS;
+  const identity = recordedJob(runDir);
+  return identity !== null && ['stopped', 'not-running'].includes(await stopOwnedRunAsync(identity));
 }
 
 /**
- * Takes a run's `run.lock` in the runner's place. A runner takes it before anything else and exits when it is taken, so
- * once this holds it no command was started from the folder and none can be. False when a runner took it first.
+ * Whether the run at `runDir` never started its command and, from now on, never can. Its spec is taken away first; a
+ * runner, or the helper it starts, that comes later finds no command to run. The runner records its job (job.json) before
+ * it starts that helper, so with the spec gone and no job recorded, no helper has read it. A spec without `jobRecord` was
+ * written by an earlier version, whose runner recorded no job in time: nothing is taken from it and nothing is shown.
  */
-function claimUnstarted(runDir) {
-  const lock = join(runDir, 'run.lock');
-  try { writeFileSync(lock, CLAIMED, { flag: 'wx' }); } catch { if (readTextIfExists(lock) !== CLAIMED) return false; }
-  // Gone before the lock is, so a late runner never finds one without the other while the folder is removed.
-  rmSync(join(runDir, 'spec.json'), { force: true });
-  return true;
+function neverStarts(runDir) {
+  const spec = join(runDir, 'spec.json');
+  if (!POWERSHELL || existsSync(spec) && readJsonIfExists(spec)?.jobRecord !== true) return false;
+  try { rmSync(spec, { force: true }); } catch { return false; }
+  return !existsSync(spec) && !existsSync(join(runDir, 'job.json')) && !runnerIdentified(readJsonIfExists(join(runDir, 'runner.json')));
 }
 
 /**
  * Whether every process of the run at `runDir` (execContained) is shown ended now. Only proof counts, never the folder's
- * age: the job's drained result, the end of the recorded runner or group, or a start that never happened and no longer can.
+ * age or a missing process id: the job's drained result, the recorded job or group stopped, or a command that never
+ * started and no longer can.
  */
 async function runEnded(runDir) {
   const receipt = readJsonIfExists(join(runDir, 'receipt.json'));
@@ -293,13 +289,10 @@ async function runEnded(runDir) {
   if (jobResult(runDir)) return true;
   // A runner that records itself but never its job started no command: its result says so (`attached: false`).
   if (readJsonIfExists(join(runDir, 'result.json'))?.attached === false) return true;
-  const runner = readJsonIfExists(join(runDir, 'runner.json'));
-  // With its job recorded, the job is stopped and judged; a pid that now names another process shows the runner ended.
-  // A stop that failed stays unproven even when the runner is gone: its processes may still be ending.
-  if (runnerIdentified(runner)) return ['stopped', 'not-running', 'identity-mismatch'].includes(await stopOwnedRunAsync(runner));
-  if (runner) return runnerGone(runner);
-  // Outside Windows the command has no runner: a folder without its receipt says nothing about its start.
-  return Boolean(POWERSHELL) && claimUnstarted(runDir);
+  const identity = recordedJob(runDir);
+  // The runner's pid naming another process now shows the runner ended, and its job's only lasting handle with it.
+  if (identity) return ['stopped', 'not-running', 'identity-mismatch'].includes(await stopOwnedRunAsync(identity));
+  return neverStarts(runDir);
 }
 
 /**
@@ -313,6 +306,8 @@ export async function settleContained(runRoot, active = new Set()) {
   for (const name of names) {
     const runDir = join(runRoot, name);
     if (active.has(runDir)) continue;
+    // A folder left before its run had a name: nothing was started in it.
+    if (name.startsWith(UNNAMED)) { removeRun(runDir); continue; }
     let ended = false;
     try { ended = await runEnded(runDir); } catch { ended = false; }
     if (ended) removeRun(runDir); else open += 1;
@@ -322,15 +317,16 @@ export async function settleContained(runRoot, active = new Set()) {
 
 /**
  * The receipts under `runRoot` that settleContained left, as { since, identified }: when each was made, and whether a group or
- * runner was ever recorded for it (without one only a result can show its end). Read-only; the proof itself stays in runEnded. Never throws.
+ * runner identity was ever recorded for it (one that was not has no automatic proof: only a recorded identity or a result
+ * can show its end). Read-only; the proof itself stays in runEnded. Never throws.
  */
 export function heldContained(runRoot, active = new Set()) {
   try {
-    return readdirSync(runRoot).map((name) => join(runRoot, name)).filter((dir) => !active.has(dir)).map((dir) => {
+    return readdirSync(runRoot).filter((name) => !name.startsWith(UNNAMED)).map((name) => join(runRoot, name)).filter((dir) => !active.has(dir)).map((dir) => {
       const receipt = readJsonIfExists(join(dir, 'receipt.json'));
       const stat = statSync(dir);
       return { since: Math.round(stat.birthtimeMs || stat.mtimeMs),
-        identified: Number.isSafeInteger(receipt?.group) && receipt.group > 0 || Number.isSafeInteger(readJsonIfExists(join(dir, 'runner.json'))?.pid) };
+        identified: Number.isSafeInteger(receipt?.group) && receipt.group > 0 || recordedJob(dir) !== null };
     });
   } catch { return []; }
 }

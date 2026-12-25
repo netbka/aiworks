@@ -2782,8 +2782,8 @@ export class Controller {
 
   /**
    * A checkout whose base read is refused as uncontained (#144) is shown on the dashboard from its marker (readBaseContained).
-   * One holding a receipt whose runner took its lock but never recorded itself has no proof AIWorks may take: after
-   * config.baseHoldFollowUpMs a follow-up item for AIWorks's own work list names it. Nothing is cleared here, whatever the age. Never throws.
+   * One holding a receipt whose start was never recorded has no proof AIWorks may take: after config.baseHoldFollowUpMs a
+   * follow-up item for AIWorks's own work list names it. Nothing is cleared here, whatever the age. Never throws.
    */
   trackBaseHold(repoPath, base) {
     try {
@@ -2795,9 +2795,9 @@ export class Controller {
       standingFollowUp(this.store, { key, now,
         title: `Settle the unresolved base-read custody of checkout ${basename(repoPath)}`,
         body: [`Base reads of ${base} in the checkout ${repoPath} have been refused as uncontained since ${new Date(since).toISOString()}.`,
-          `${runs.length} receipt(s) under ${root} took the run's lock but never recorded a runner or process identity, so AIWorks has no proof their processes ended and clears nothing by age or approval.`,
+          `${runs.length} receipt(s) under ${root} never recorded a runner or process identity, so AIWorks has no proof their processes ended and clears nothing by age, lock absence or approval.`,
           'A receipt that recorded an identity is checked again on every read and clears by itself once the process is shown gone.',
-          'Needed: evidence that the runner ended (for example a host start later than the receipt). Until then the checkout stays held and the dashboard says so.'].join('\n\n') });
+          'Needed: an evidence source for unknown-start receipts (for example the runner pid with its creation time recorded at spawn, or a host start later than the receipt). Until then the checkout stays held and the dashboard says so.'].join('\n\n') });
     } catch { /* a missing work list or a refused text never changes the read's refusal */ }
   }
 

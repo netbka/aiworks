@@ -71,6 +71,9 @@ if (spec.deployEnv) {
     await finish({ spawnError: /^WEB_DEPLOY_ENV_[A-Z_]+$/.test(error?.code ?? '') ? error.code : 'WEB_DEPLOY_ENV_UNRESOLVED' });
   }
 }
+// A base fetch (adapters/git.mjs execContained) names its job before the helper that starts the command exists, so no
+// moment is left in which its command runs and nothing says in which job.
+if (spec.jobRecord) writeAtomic(file('job.json'), JSON.stringify({ pid: process.pid, startedAt, creationTime, jobName, containment: 'windows-job-v1' }));
 const helper = spawn(POWERSHELL, windowsHelperArgs('Run', jobName, { runDir, pid: process.pid, creationTime }),
 { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'], env });
 helper.on('error', () => finish({ spawnError: 'containment-helper-unavailable' }));
