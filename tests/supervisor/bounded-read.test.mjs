@@ -74,22 +74,58 @@ test('a contained fetch that times out has shown its whole tree ended and keeps 
   assert.equal(existsSync(late), false, 'nothing the read started writes after it settled');
 });
 
-test('an old run whose start is unknown stays a receipt until its end is shown', async (t) => {
-  const runRoot = join(tempDir(t), 'runs');
-  // A runner may have been spawned and not yet taken its lock: a folder with only its spec, and one with only the lock.
-  const specOnly = join(runRoot, 'read-spec-only'), lockOnly = join(runRoot, 'read-lock-only');
-  mkdirSync(specOnly, { recursive: true }); mkdirSync(lockOnly);
-  writeFileSync(join(specOnly, 'prompt.txt'), '');
-  writeFileSync(join(specOnly, 'spec.json'), JSON.stringify({ cwd: runRoot, timeoutMs: 1000, heartbeatMs: 1000, argv: [process.execPath, '-e', ''] }));
+const windowsOnly = { skip: !POWERSHELL && 'Windows job containment only' };
+const RUNNER = join(ROOT, 'src', 'supervisor', 'runner.mjs');
+// A run folder as execContained leaves it, whose command would write `mark`.
+function runFolder(runRoot, name, mark) {
+  const runDir = join(runRoot, name);
+  mkdirSync(runDir, { recursive: true });
+  writeFileSync(join(runDir, 'prompt.txt'), '');
+  writeFileSync(join(runDir, 'spec.json'), JSON.stringify({ cwd: runRoot, timeoutMs: 1000, heartbeatMs: 1000,
+    argv: [process.execPath, '-e', `require('node:fs').writeFileSync(${JSON.stringify(mark)}, 'ran')`] }));
+  return runDir;
+}
+
+test('a run whose runner took its lock but never recorded itself stays a receipt until its end is shown', async (t) => {
+  const runRoot = join(tempDir(t), 'runs'), lockOnly = join(runRoot, 'read-lock-only');
+  mkdirSync(lockOnly, { recursive: true });
   writeFileSync(join(lockOnly, 'run.lock'), '');
-  await sleep(50);
-  // However old the folder is (the former age bound is passed as zero, so both are past it), time is not proof.
-  for (let pass = 0; pass < 2; pass += 1) assert.equal(await settleContained(runRoot, new Set(), { boundMs: 0 }), 2, 'neither run is retryable');
-  assert.deepEqual(readdirSync(runRoot).sort(), ['read-lock-only', 'read-spec-only'], 'both receipts stay');
-  // The runner's own result is proof: one that never attached its job started nothing.
+  // However old the folder is, time is not proof.
+  for (let pass = 0; pass < 2; pass += 1) assert.equal(await settleContained(runRoot), 1);
   writeFileSync(join(lockOnly, 'result.json'), JSON.stringify({ attached: false }));
+  assert.equal(await settleContained(runRoot), 0);
+  assert.deepEqual(readdirSync(runRoot), []);
+});
+
+test('a run no runner has started is settled, and a runner that comes late starts nothing', windowsOnly, async (t) => {
+  const dir = tempDir(t), runRoot = join(dir, 'runs'), mark = join(dir, 'ran');
+  const runDir = runFolder(runRoot, 'read-spec-only', mark);
+  // The folder is some process's working directory, as a late runner's would be, so Windows cannot remove it yet.
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { cwd: runDir, stdio: 'ignore', windowsHide: true });
+  const released = new Promise((resolve) => { holder.once('exit', resolve); });
+  let late;
+  try {
+    assert.equal(await settleContained(runRoot), 0);
+    late = spawnSync(process.execPath, [RUNNER, runDir], { windowsHide: true, timeout: 30_000 });
+  } finally { holder.kill(); await released; }
+  assert.notEqual(late.status, 0);
+  assert.equal(existsSync(mark), false, 'the late runner never started the command');
+});
+
+test('a runner that recorded itself but not its job is settled once it is gone, and never while it runs', windowsOnly, async (t) => {
+  const runRoot = join(tempDir(t), 'runs'), startedAt = Date.now();
+  const runner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore', windowsHide: true });
+  t.after(() => { try { runner.kill(); } catch { /* gone */ } });
+  const record = (name, value) => { const runDir = runFolder(runRoot, name, join(runRoot, 'ran')); writeFileSync(join(runDir, 'run.lock'), ''); writeFileSync(join(runDir, 'runner.json'), JSON.stringify(value)); };
+  record('read-live', { pid: runner.pid, startedAt });
+  // The same live process cannot be a runner that recorded itself an hour before that process was created.
+  record('read-reused-pid', { pid: runner.pid, startedAt: startedAt - 3_600_000 });
   assert.equal(await settleContained(runRoot), 1);
-  assert.deepEqual(readdirSync(runRoot), ['read-spec-only']);
+  assert.deepEqual(readdirSync(runRoot), ['read-live']);
+  const ended = new Promise((resolve) => { runner.once('exit', resolve); });
+  runner.kill();
+  await ended;
+  assert.equal(await settleContained(runRoot), 0);
 });
 
 test('a checkout with a fetch not shown ended is not read again until its end is shown', { skip: skipWithoutSqlite || (!POWERSHELL && 'Windows job containment only') }, async (t) => {
