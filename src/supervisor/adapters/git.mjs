@@ -11,7 +11,7 @@ import { GATE_FILES } from '../gate.mjs';
 import { DEVELOPMENT_ENV } from '../development-policy.mjs';
 import { githubRemote } from '../project-preflight.mjs';
 import { environmentExamplePath, safeEnvironmentExample } from '../environment-example.mjs';
-import { POWERSHELL, readJsonIfExists, runnerIdentified, stopOwnedRunAsync } from '../proc.mjs';
+import { POWERSHELL, readJsonIfExists, runnerIdentified, stopOwnedRunAsync, writeAtomic } from '../proc.mjs';
 
 const SHA = /^[0-9a-f]{40}$/;
 // The supervisor's own git reads and checkouts see the real objects of a commit, never local replace refs: the
@@ -211,7 +211,8 @@ export async function execContained(command, args, { cwd, runRoot, timeoutMs = 3
     const made = mkdtempSync(join(runRoot, UNNAMED));
     if (POWERSHELL) {
       writeFileSync(join(made, 'prompt.txt'), '');
-      writeFileSync(join(made, 'spec.json'), JSON.stringify({ cwd, timeoutMs, heartbeatMs: 1000, jobRecord: true,
+      // Flushed: a spec lost with the computer's power would leave a receipt that says nothing of its start.
+      writeAtomic(join(made, 'spec.json'), JSON.stringify({ cwd, timeoutMs, heartbeatMs: 1000, jobRecord: true,
         argv: [process.execPath, '-e', QUIET, command[0], ...command.slice(1), ...args] }));
     }
     runDir = join(runRoot, basename(made).replace(UNNAMED, 'read-'));
