@@ -1,10 +1,11 @@
 // The AGY browser worker for web acceptance tasks: declaration rules, routing, per-run isolation, result
 // classification and one synthetic end-to-end run. No model, browser, network or GitHub access.
 import assert from 'node:assert/strict';
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import fs, { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BROWSER_SERVER, BUILD_RETRY_NOTE, CODE_PERMISSION_MODE, DENY, RUN_COMMAND_LIMIT, TOOLS, deniedCommand, webScope } from '../../src/supervisor/adapters/agy.mjs';
@@ -473,6 +474,11 @@ test('agy code mode takes only report tasks, only under agy.codeRoles, in a sand
   assert.equal(settings.toolPermission, CODE_PERMISSION_MODE, 'a sandboxed command runs; leaving the sandbox needs an approval print mode refuses');
   assert.ok(!settings.permissions.allow.some((rule) => rule.startsWith('command(')), 'a command allow rule would also approve leaving the sandbox');
   for (const rule of ['write_file(*)', 'mcp(*)', 'read_url(*)']) assert.ok(settings.permissions.deny.includes(rule));
+  // Model a clean filesystem outside the fixture. An enclosing developer checkout may itself have .agents.
+  const exists = fs.existsSync;
+  const probe = t.mock.method(fs, 'existsSync', (path) => path.startsWith(above + sep) && exists(path));
+  t.after(() => { probe.mock.restore(); syncBuiltinESMExports(); });
+  syncBuiltinESMExports();
   assert.equal(unavailableReason(agy, workspace, null, {}), null, 'code mode needs no browser');
   // agy loads project hooks, which run outside the sandbox and the audit, from any of four folders, even above the checkout.
   for (const name of ['.agents', '.agent', '_agents', '_agent']) {
