@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { rest } from '../../src/supervisor/adapters/github.mjs';
-import { assertNoWorkflowChange, exec, pushVerified } from '../../src/supervisor/adapters/git.mjs';
+import { assertNoWorkflowChange, exec, prepareImplementWorkspace, publicationHistory, pushVerified } from '../../src/supervisor/adapters/git.mjs';
 import { pushTrustedTip } from '../../src/supervisor/github-backup.mjs';
 import { workerEnv } from '../../src/supervisor/proc.mjs';
 
@@ -103,6 +103,57 @@ else if (args.includes('ls-remote')) process.stdout.write('${'a'.repeat(40)}\\tr
   process.env.SYNTHETIC_URLS = dir;
   pushVerified(push);
   assert.equal(pushTrustedTip(backup).kind, 'backup-pushed', 'offline local directory transports remain available');
+});
+
+test('only clean history can reach a push, PR, merge or backup after private documents were removed', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'aiworks-history-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...args) => {
+    const result = exec(['git'], ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', ...args], { cwd: dir });
+    assert.ok(result.ok, result.stderr);
+    return result.stdout;
+  };
+  function save(path, text) {
+    writeFileSync(join(dir, path), text);
+    git('add', path);
+    git('commit', '-qm', 'example');
+    return git('rev-parse', 'HEAD');
+  }
+  git('init', '-q', '-b', 'main');
+  const old = save('private.md', 'private');
+  const blob = git('rev-parse', 'HEAD:private.md');
+  git('checkout', '--orphan', 'clean');
+  git('rm', '-f', 'private.md');
+  const anchor = save('readme', 'public');
+  const clean = save('source', 'ok');
+  const renamed = save('copy', 'private');
+  const removed = save('copy', 'public');
+  git('checkout', '--detach', clean);
+  const reused = save('PRIVATE.md', 'new content');
+  const repository = 'example-org/sampleapp';
+  const history = publicationHistory({ publicationHistory: { [repository]: { anchor, paths: ['private.md'], blobs: [blob] } } }, repository.toUpperCase());
+  const opts = { git: ['git'], repoPath: dir, repository, history, base: anchor, branch: 'feature' };
+  git('branch', 'campaign/sample/T1', old);
+  const worktreeRoot = join(dir, 'worktrees');
+  mkdirSync(worktreeRoot);
+  const fresh = prepareImplementWorkspace({ ...opts, worktreeRoot, campaignId: 'sample', taskId: 'T1', baseSha: clean });
+  assert.equal(fresh.head, clean);
+  assert.equal(git('rev-parse', 'campaign/sample/T1'), old);
+  const remote = join(dir, 'offline.git');
+  git('init', '--bare', remote);
+  git('remote', 'add', 'origin', remote);
+  const gh = [process.execPath, '-e', "process.stdout.write('{}')"];
+  const merge = ['--method', 'PUT', 'repos/example-org/sampleapp/pulls/1/merge'];
+  for (const sha of [old, renamed, removed, reused]) {
+    assert.throws(() => pushVerified({ ...opts, sha }), { code: 'UNSAFE_HISTORY' });
+  }
+  assert.equal(pushTrustedTip({ ...opts, remote: 'origin', tip: removed }).kind, 'backup-refused');
+  assert.throws(() => rest(gh, 'PR', ['--method', 'POST', 'repos/example-org/sampleapp/pulls'],
+    { local: { ...opts, head: removed } }), { code: 'UNSAFE_HISTORY' });
+  assert.throws(() => rest(gh, 'merge', merge, { local: { ...opts, head: clean, tree: git('rev-parse', renamed + '^{tree}') } }), { code: 'UNSAFE_HISTORY' });
+  assert.equal(git('ls-remote', 'origin'), '');
+  pushVerified({ ...opts, sha: clean });
+  assert.ok(git('ls-remote', 'origin').startsWith(clean));
 });
 
 test('a base that gained a workflow after the fork does not block the head, and the head changing a workflow still does', (t) => {

@@ -37,12 +37,12 @@ export function backupBase({ git, repoPath, remote, branch, pushedTip }) {
  * local folder does not exist (yet): that is tried again after the interval, while a refusal waits for the next merge.
  * A push that adds or changes a workflow file relative to the remote's last known tip (backupBase, local facts only) is refused before the push.
  */
-export function pushTrustedTip({ git = ['git'], gh = ['gh'], repository, repoPath, remote, branch, tip, pushedTip = null }) {
+export function pushTrustedTip({ git = ['git'], gh = ['gh'], repository, repoPath, remote, branch, tip, pushedTip = null, history }) {
   if (!SHA.test(tip ?? '') || !REF_NAME.test(remote ?? '') || !REF_NAME.test(branch ?? '')) {
     return { kind: 'backup-failed', reason: 'a backup needs a full commit SHA and plain remote and branch names' };
   }
   try {
-    assertPushDestination({ git, repoPath, remote, base: backupBase({ git, repoPath, remote, branch, pushedTip }), head: tip });
+    assertPushDestination({ git, repoPath, remote, base: backupBase({ git, repoPath, remote, branch, pushedTip }), head: tip, history });
   }
   catch (error) {
     if (/push destination could not be verified/.test(error.message) && missingLocalDestination(git, repoPath, remote)) return { kind: 'backup-failed', reason: 'the backup folder does not exist on this computer' };
@@ -95,7 +95,7 @@ function due(history, tip, now) {
  * campaign's lease. Entries go to the campaign of the newest `gate-merge` ledger row. Returns the result kind, or null
  * when nothing was due. Never throws for a remote's answer; its result never decides a merge.
  */
-export function backupStep({ store, settings, git = ['git'], gh = ['gh'], repoPath, repository, now, write, log = () => {} }) {
+export function backupStep({ store, settings, git = ['git'], gh = ['gh'], repoPath, repository, history: policy, now, write, log = () => {} }) {
   if (!settings?.backup?.enabled || !trustsLocalMain(settings, repository)) return null;
   const merge = mainLedger(store, repository).reverse().find((row) => row.kind === 'gate-merge');
   if (!merge) return null;
@@ -107,7 +107,7 @@ export function backupStep({ store, settings, git = ['git'], gh = ['gh'], repoPa
   const detail = { repository: String(repository).toLowerCase(), tip: tip.tip, remote, branch };
   // The request is committed before the push, so a crash or a restart still waits the full interval.
   if (!write(merge.campaign_id, () => store.journal(merge.campaign_id, 'backup-requested', detail, now))) return null;
-  const result = pushTrustedTip({ git, gh, repository, repoPath, remote, branch, tip: tip.tip, pushedTip: history.pushedTip });
+  const result = pushTrustedTip({ git, gh, repository, repoPath, remote, branch, tip: tip.tip, pushedTip: history.pushedTip, history: policy });
   write(merge.campaign_id, () => store.journal(merge.campaign_id, result.kind, { ...detail, ...(result.reason ? { reason: result.reason } : {}) }, now));
   log(result.kind === 'backup-pushed' ? `backed up ${tip.tip} to ${remote} ${branch}` : `backup of ${tip.tip} to ${remote} ${branch}: ${result.kind}: ${result.reason}`);
   return result.kind;

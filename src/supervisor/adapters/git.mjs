@@ -4,7 +4,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { devNull, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { GATE_FILES } from '../gate.mjs';
@@ -401,7 +401,8 @@ function must(result, what) {
   return result.stdout;
 }
 
-export const branchName = (campaignId, taskId) => `campaign/${campaignId}/${taskId}`;
+export const branchName = (campaignId, taskId, workspace) =>
+  `campaign/${campaignId}/${taskId}${workspace?.endsWith('+clean') ? '+clean' : ''}`;
 
 // Legal IDs reach 64 characters each, and a worktree folder named after both leaves too little of the 260-character Windows
 // path for Git and a worker's own tools. A longer pair keeps a readable prefix and a digest of the whole pair; '+' is no ID
@@ -487,10 +488,21 @@ function verificationCheckoutClean(git, path) {
  * created from that commit without a fetch; `track` then gives a new branch origin/<base> as its upstream, as a branch
  * started from origin/<base> gets (git branch -d judges a merged branch against it).
  */
-function* implementWorkspace({ git, repoPath, worktreeRoot, campaignId, taskId, baseBranch, baseSha, track = false }) {
+function* implementWorkspace({ git, repoPath, worktreeRoot, campaignId, taskId, baseBranch, baseSha, track = false, history }) {
   if (baseSha !== undefined && !SHA.test(baseSha)) throw new Error('implementation base must be a full SHA');
-  const path = workspacePath(worktreeRoot, campaignId, taskId);
-  const branch = branchName(campaignId, taskId);
+  let path = workspacePath(worktreeRoot, campaignId, taskId);
+  let branch = branchName(campaignId, taskId);
+  if (history !== undefined) {
+    assertPublicationHistory({ git, repoPath, head: baseSha, history });
+    // Never reset an old checkout. A task from a rewritten repository can start separately on the fetched base.
+    const prior = yield [git, ['rev-parse', '--verify', '--quiet', 'refs/heads/' + branch], { cwd: repoPath }];
+    if (!prior.ok && prior.status !== 1) refuseHistory();
+    const clean = workspacePath(worktreeRoot, campaignId, taskId, '+clean');
+    if (existsSync(clean) || (prior.ok && !isAncestor({ git, path: repoPath, ancestor: history.anchor, descendant: prior.stdout }))) {
+      path = clean;
+      branch = branchName(campaignId, taskId, path);
+    }
+  }
   assertManagedWorktree(worktreeRoot, path);
   if (existsSync(path)) {
     const current = must(yield [git, ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: path }], 'inspect worktree branch');
@@ -503,6 +515,7 @@ function* implementWorkspace({ git, repoPath, worktreeRoot, campaignId, taskId, 
     if (!hasBranch && baseSha && track) yield [git, ['branch', `--set-upstream-to=origin/${baseBranch}`, branch], { cwd: repoPath }];
   }
   const head = must(yield [git, ['rev-parse', 'HEAD'], { cwd: path }], 'read worktree head');
+  assertPublicationHistory({ git, repoPath, head, history });
   return { path, branch, head };
 }
 export const prepareImplementWorkspace = (options) => runSync(implementWorkspace(options));
@@ -590,6 +603,45 @@ export function checkVerification({ git, path, targetSha }) {
 /** Git's empty tree: the base when nothing was published before, so every workflow file counts as added. */
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
+function refuseHistory() {
+  throw Object.assign(new Error('Publication history is unsafe or could not be verified. Start from the clean base and verify again.'), { code: 'UNSAFE_HISTORY' });
+}
+
+export function publicationHistory(config, repository) {
+  const rules = config.publicationHistory;
+  if (rules === undefined) return;
+  if (!rules || typeof rules !== 'object' || Array.isArray(rules)) refuseHistory();
+  const matches = Object.keys(rules).filter((key) => key.toLowerCase() === repository.toLowerCase());
+  if (matches.length > 1) refuseHistory();
+  if (matches.length) return rules[matches[0]];
+}
+
+// A tip diff misses documents added then removed, and old parents of a clean-looking merge.
+export function assertPublicationHistory({ git, repoPath, head, tree, history }) {
+  if (history === undefined) return;
+  const { anchor, paths, blobs } = history ?? {};
+  const sha = (s) => typeof s === 'string' && SHA.test(s);
+  if (!sha(head) || !sha(anchor) || (tree != null && !sha(tree)) ||
+      !Array.isArray(blobs) || !blobs.length || !blobs.every(sha) ||
+      !Array.isArray(paths) || !paths.length || !paths.every((p) => typeof p === 'string' && !/[\\\0]/.test(p) &&
+        p.split('/').every((part) => part && part !== '.' && part !== '..'))) refuseHistory();
+  const read = (...args) => {
+    const result = exec(git, args, { cwd: repoPath, timeoutMs: 15_000, env: { GIT_GRAFT_FILE: devNull, GIT_NO_LAZY_FETCH: '1' } });
+    if (!result.ok) refuseHistory();
+    return result.stdout;
+  };
+  if (read('rev-parse', '--is-shallow-repository') !== 'false') refuseHistory();
+  read('merge-base', '--is-ancestor', anchor, head);
+  const names = paths.map((path) => `:(top,literal,icase)${path}`);
+  if (read('rev-list', '--max-parents=0', head, '^' + anchor) ||
+      read('log', '--full-history', '-1', '--format=%H', head, '--', ...names) ||
+      (tree && read('ls-tree', '-r', '-z', tree).split('\0').some((entry) =>
+        paths.some((path) => entry.slice(entry.indexOf('\t') + 1).toLowerCase() === path.toLowerCase())))) refuseHistory();
+  const forbidden = new Set(blobs);
+  const objects = read('rev-list', '--objects', '--no-object-names', head, ...(tree ? [tree] : []));
+  if (!objects || objects.split(/\r?\n/).some((id) => forbidden.has(id))) refuseHistory();
+}
+
 /**
  * AIWorks never uses GitHub Actions (owner directive, 2 November 2026) and does not read the repository's Actions setting
  * from GitHub. A push, backup push, pull request or merge that adds, changes, deletes or renames a path under
@@ -612,7 +664,8 @@ export function assertNoWorkflowChange({ git, repoPath, base, head, tree = null 
 }
 
 /** A push goes only to a GitHub remote or an offline local folder. A push to a GitHub remote also must not change workflow files between `base` and `head`; an offline folder cannot run Actions. */
-export function assertPushDestination({ git, repoPath, remote, expectedRepository = null, base, head }) {
+export function assertPushDestination({ git, repoPath, remote, expectedRepository = null, base, head, history }) {
+  assertPublicationHistory({ git, repoPath, head, history });
   const out = exec(git, ['remote', 'get-url', '--push', '--all', remote], { cwd: repoPath });
   const refuse = () => { throw Object.assign(new Error('LOCAL_DEVELOPMENT_ONLY: push destination could not be verified'), { code: 'LOCAL_DEVELOPMENT_ONLY' }); };
   if (!out.ok || !out.stdout) refuse();
@@ -631,10 +684,10 @@ export function assertPushDestination({ git, repoPath, remote, expectedRepositor
 }
 
 /** Push exactly the verified SHA (not a moving HEAD) to the campaign branch. `base` is the commit the task started from. */
-function* pushSteps({ git, repository, repoPath, branch, sha, base }) {
+function* pushSteps({ git, repository, repoPath, branch, sha, base, history }) {
   // The destination and workflow checks are quick local reads, made before anything goes over the network.
-  assertPushDestination({ git, repoPath, remote: 'origin', expectedRepository: repository, base, head: sha });
-  must(yield [git, ['push', 'origin', `${sha}:refs/heads/${branch}`], { cwd: repoPath }], 'push verified commit');
+  assertPushDestination({ git, repoPath, remote: 'origin', expectedRepository: repository, base, head: sha, history });
+  must(yield [git, ['push', '--no-follow-tags', '--recurse-submodules=no', 'origin', `${sha}:refs/heads/${branch}`], { cwd: repoPath }], 'push verified commit');
   const remote = must(yield [git, ['ls-remote', 'origin', `refs/heads/${branch}`], { cwd: repoPath }], 'read remote branch');
   if (!remote.startsWith(sha)) throw new Error(`remote ${branch} is not at verified ${sha}`);
 }

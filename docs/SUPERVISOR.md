@@ -574,6 +574,26 @@ For SampleApp, `config.json` keeps `repositories["example-org/sampleapp"].path` 
 - **Single host.** If workstation is off, nothing runs. On restart it resumes from the store without any owner message. This is not high availability.
 - **Other machines.** The owner's second PC (workstation) runs its own older supervisor and dashboard from the build used before AIWorks was split out. AIWorks does not manage it ([AW-006](DECISIONS.md#aw-006---no-cross-machine-dashboard-view), [AW-007](DECISIONS.md#aw-007---aiworks-is-a-standalone-product-separate-from-governance)).
 
+### After removing private files from repository history
+
+Pause affected campaigns, drain operations and cancel work tied to the old history, including post-completion automation. Preserve evidence privately. Keep an offline archive of old branch tips without file contents (`git bundle create --version=3 <file> --filter=blob:none <refs...>`). Never push the archive. In the private supervisor config, set `publicationHistory` by repository before restarting. Use the full commit ID of a known clean base and the Git blob IDs of **every removed version**. This example uses synthetic IDs.
+
+```json
+{
+  "publicationHistory": {
+    "example-org/sampleapp": {
+      "anchor": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "paths": ["private/example.txt"],
+      "blobs": ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+    }
+  }
+}
+```
+
+The supervisor checks the ancestry, historical paths and reachable object IDs before a task push, pull request, merge or backup. A shallow or unreadable history stops publication. A stale local implementation branch stays untouched. A fresh assignment can use a separate `+clean` workspace from the fetched base and still requires independent verification. A published repair cannot discard its verified parent. For a blocked task, preserve the old evidence and register only the authorized remainder on the clean base. Review changes for rewritten copies too. The checks cover exact blobs and paths, and apply only to AIWorks operations.
+
+For a release delivered outside AIWorks, record its evidenced full commit ID under `release.deployedRevisions[projectId][destinationId]` in the private config. Only a strict descendant of the pending merge on the current base retires an unstarted, eligible release. This records a refusal and never grants release authority or marks a deployment successful.
+
 ### Governance checkout
 
 AIWorks does not carry the portfolio registry or policies. It reads them from governance provider through a governance checkout: a plain clone of `example-org/governance` at main. These are the only files read from it:

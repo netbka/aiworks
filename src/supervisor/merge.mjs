@@ -432,7 +432,7 @@ function backup(controller, key) {
     if (!campaign || !['registered', 'finished'].includes(campaign.control)) return;
     const decl = campaign.declaration;
     backupStep({ store: controller.store, settings: controller.selfHosting, git: controller.cmd.git, gh: controller.cmd.gh, repoPath: controller.repo(decl).path,
-      repository: decl.target.repository, now: controller.now(), log: (line) => controller.log(line),
+      repository: decl.target.repository, history: gitA.publicationHistory(controller.config, decl.target.repository), now: controller.now(), log: (line) => controller.log(line),
       write: (campaignId, fn) => {
         const ctx = lease(controller, campaignId);
         return ctx ? (controller.fenced(ctx, fn), true) : false;
@@ -817,7 +817,8 @@ export function mergeNow(controller, item, baseSha, repoPath = null, tree = null
   controller.injectFault('before-merge');
   try {
     controller.fenced(ctx, () => {
-      const { mergeCommit } = mergeWithMergeCommit({ gh, repository, number, sha, local: { git: controller.cmd.git, repoPath: repoPath ?? controller.repo(decl).path, base: baseSha, head: sha, tree } });
+      const { mergeCommit } = mergeWithMergeCommit({ gh, repository, number, sha, local: { git: controller.cmd.git, repoPath: repoPath ?? controller.repo(decl).path,
+        base: baseSha, head: sha, tree, history: gitA.publicationHistory(controller.config, repository) } });
       controller.injectFault('after-merge');
       record(controller, ctx, item, mergeCommit, { reconciled: false, requested: true });
     });

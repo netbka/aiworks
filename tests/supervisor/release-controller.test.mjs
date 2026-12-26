@@ -90,6 +90,23 @@ appendFileSync(at('calls.log'),${JSON.stringify(name + '\n')}); ${body}`);
   return r;
 }
 
+test('a recorded descendant already deployed from main retires the old candidate without running any command', { skip: skipWithoutSqlite }, async (t) => {
+  const r = rig(t), p = r.project('sample-site');
+  git(p.repo, 'commit', '--allow-empty', '-qm', 'newer delivery');
+  const deployed = git(p.repo, 'rev-parse', 'HEAD');
+  git(p.repo, 'push', '-q', 'origin', 'main');
+  r.config.release.deployedRevisions = { [p.id]: { prod: deployed } };
+  r.c = r.controller();
+  for (let i = 0; i < 2; i++) {
+    r.clock += 61000;
+    await releasePass(r.c);
+    await r.c.drainReleases();
+  }
+  assert.deepEqual(p.calls(), []);
+  assert.deepEqual(r.store.all('SELECT state FROM releases').map((row) => row.state), ['refused']);
+  assert.equal(r.store.get("SELECT detail FROM journal WHERE kind='release-superseded'").detail.by, deployed);
+});
+
 test('the production continuation releases two finished projects exactly once and keeps their command work asynchronous', { skip: skipWithoutSqlite }, async (t) => {
   const r = rig(t), one = r.project('sample-one'), two = r.project('sample-two'); r.c = r.controller();
   const older = declaration({ campaignId: 'previous-wave', tasks: [{ id: 'T0', issue: 2, title: 'base project', deliverable: 'commit',

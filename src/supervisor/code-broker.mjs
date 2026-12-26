@@ -144,7 +144,7 @@ export function settleCodeProposal({ git, op, outcome, task, deniedPaths }) {
   }
   const applied = applyEdits({ git, workspace: op.workspace, runDir: op.run_dir, operationId: op.id,
     sessionId: op.session_id, packetDigest: op.packet_digest, baseSha: op.base_sha, snapshotDigest: saved.snapshot.digest,
-    edits: proposal.edits, allowedPaths: paths, deniedPaths, expectedBranch: branchName(op.campaign_id, op.task_id) });
+    edits: proposal.edits, allowedPaths: paths, deniedPaths, expectedBranch: branchName(op.campaign_id, op.task_id, op.workspace) });
   return { ...outcome, value: { ...outcome.value, headSha: applied.headSha, report: proposal.report }, codeBroker: applied.receipt };
 }
 

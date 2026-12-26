@@ -4258,6 +4258,7 @@ export class Controller {
       }
       const spec = specOf(this.store, ctx.id, task.task_id, decl);
       const repo = local ? local.checkout : this.repo(decl);
+      const history = local ? undefined : gitA.publicationHistory(this.config, decl.target.repository);
       const seq = task.attempts + 1;
       const opId = `${ctx.id}.${task.task_id}.${kind}.${seq}`;
       let workspace;
@@ -4311,7 +4312,7 @@ export class Controller {
         }
         // An integration or CI repair continues the published branch: a missing worktree and branch are recreated at the verified head.
         // A local plan starts from the baseline of AIWorks's copy it names, so nothing is fetched.
-        const prepare = { git: this.cmd.git, repoPath: repo.path, worktreeRoot: repo.worktreeRoot,
+        const prepare = { git: this.cmd.git, repoPath: repo.path, worktreeRoot: repo.worktreeRoot, history,
           campaignId: ctx.id, taskId: task.task_id, baseBranch: decl.target.baseBranch,
           baseSha: repair ? repair.verified : local ? decl.target.baseline.commit : integrationBase,
           track: !repair && !local && !this.selfHosted(decl.target.repository) };
@@ -4334,6 +4335,7 @@ export class Controller {
         revision = ws.head;
       } else {
         targetSha = task.head_sha;
+        gitA.assertPublicationHistory({ git: this.cmd.git, repoPath: repo.path, head: targetSha, history });
         const prepare = { git: this.cmd.git, repoPath: repo.path, worktreeRoot: repo.worktreeRoot,
           campaignId: ctx.id, taskId: task.task_id, targetSha, attempt: seq };
         workspace = ready(`verify\u0000${JSON.stringify(prepare)}`, () => gitA.prepareVerifyWorkspaceAsync(prepare)).path;
@@ -4443,7 +4445,7 @@ export class Controller {
         : publicationNote && kind !== 'verify' ? publicationNote : [baseNote, publicationNote].filter(Boolean).join(' ') || null;
       let prompt = executors.buildPrompt({ executorKind: executor.kind, web: spec.web ?? null, role,
         deliverable: codePolicy && kind !== 'verify' && !proof ? 'report' : spec.deliverable, packet, packetDigest: digest, repository: local ? decl.target.projectId : decl.target.repository,
-        issue: spec.issue, branch: gitA.branchName(ctx.id, task.task_id), baseSha: kind === 'verify' ? baseSha : revision, targetSha,
+        issue: spec.issue, branch: gitA.branchName(ctx.id, task.task_id, workspace), baseSha: kind === 'verify' ? baseSha : revision, targetSha,
         report, reportDigest, note, publicationRewrite: Boolean(proof), instructions: [...decisions, ...instructions].map((item) => ({ id: item.seq, text: item.payload.text })), stage: this.stageOf(decl, task.task_id, kind), guide,
         // AW-026: the supervisor runs the full gate of this head on the required test host; the verifier does not.
         testHost: kind === 'verify' ? this.requiredHost(decl)?.name ?? null : null });
@@ -4604,6 +4606,10 @@ export class Controller {
       }
       attachInstructions(this.store, [...instructions, ...decisions.filter((item) => !item.payload.delivery)], opId, now);
       return this.store.get('SELECT * FROM operations WHERE id = ?', opId);
+    }).catch((error) => {
+      if (error.code !== 'UNSAFE_HISTORY') throw error;
+      this.blockUnsafeHistory(ctx, task, error);
+      return null;
     });
     if (!op) return null;
     this.injectFault('after-record');
@@ -4665,6 +4671,16 @@ export class Controller {
     this.log(`dispatched ${op.id} (session ${op.session_id})${confirmed ? '' : ' - runner not yet confirmed'}`);
   }
 
+  blockUnsafeHistory(ctx, task, error) {
+    this.fenced(ctx, () => {
+      if (this.store.task(ctx.id, task.task_id)?.version !== task.version || this.store.campaign(ctx.id).control !== 'registered') return;
+      const now = this.now();
+      this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version,
+        { blocked: { class: 'stalled', reason: error.message, at: now }, retry_at: null }, now);
+      this.store.journal(ctx.id, 'publication-history-refused', { task: task.task_id }, now);
+    });
+  }
+
   async publish(ctx, campaign, task) {
     const decl = campaign.declaration;
     const spec = specOf(this.store, ctx.id, task.task_id, decl);
@@ -4681,13 +4697,14 @@ export class Controller {
     // A task that never recorded the commit it started from is compared with its merge-base with the remote base; when
     // that cannot be read either, the guard refuses (fail closed).
     const forkPoint = task.base_sha ?? gitA.exec(this.cmd.git, ['merge-base', task.verified_sha, `origin/${decl.target.baseBranch}`], { cwd: repo.path }).stdout?.trim();
-    const gitLocal = { git: this.cmd.git, repoPath: repo.path, base: forkPoint, head: task.verified_sha };
+    const history = gitA.publicationHistory(this.config, decl.target.repository);
+    const gitLocal = { git: this.cmd.git, repoPath: repo.path, base: forkPoint, head: task.verified_sha, history };
     const branch = gitA.branchName(ctx.id, task.task_id);
     const bodyFile = join(this.dataDir, 'runs', `${ctx.id}.${task.task_id}.publish.md`);
     // The push of exactly the verified SHA runs outside the transaction (fencedPrepared, aiworks#39); everything the body
     // decided before it is decided again under the write lock before anything is recorded or opened. A pass that then
     // stops early (paused, changed, refused, no open PR) after the push finished records that push: push-unrecorded.
-    const pushOptions = { git: this.cmd.git, repository: decl.target.repository, repoPath: repo.path, branch, sha: task.verified_sha, base: forkPoint };
+    const pushOptions = { git: this.cmd.git, repository: decl.target.repository, repoPath: repo.path, branch, sha: task.verified_sha, base: forkPoint, history };
     const pushKey = `push\u0000${JSON.stringify(pushOptions)}`;
     const push = (ready) => ready(pushKey, () => gitA.pushVerifiedAsync(pushOptions));
     // Read before the fence: the private terms the target's base already holds, never its verified head (presentTerms).
@@ -4843,6 +4860,7 @@ export class Controller {
     } catch (error) {
       if (error instanceof FencedError) throw error;
       this.log(`publish ${task.task_id} failed: ${error.message}`);
+      if (error.code === 'UNSAFE_HISTORY') return this.blockUnsafeHistory(ctx, task, error);
       // The adapter's own check refused a text the preflight passed: the same bounded correction, never a timed retry.
       if (error.code === PUBLICATION_REFUSED) {
         this.fenced(ctx, () => {
