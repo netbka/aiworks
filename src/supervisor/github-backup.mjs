@@ -48,7 +48,7 @@ export function pushTrustedTip({ git = ['git'], gh = ['gh'], repository, repoPat
     if (/push destination could not be verified/.test(error.message) && missingLocalDestination(git, repoPath, remote)) return { kind: 'backup-failed', reason: 'the backup folder does not exist on this computer' };
     return { kind: 'backup-refused', reason: redact(error.message, 300) };
   }
-  const out = exec(git, ['-c', `remote.${remote}.mirror=false`, 'push', '--porcelain', '--no-follow-tags', remote, `${tip}:refs/heads/${branch}`],
+  const out = exec(git, ['-c', `remote.${remote}.mirror=false`, 'push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', remote, `${tip}:refs/heads/${branch}`],
     { cwd: repoPath, timeoutMs: BACKUP_TIMEOUT_MS });
   if (out.ok) return { kind: 'backup-pushed' };
   // --porcelain marks a rejected ref with `!`, followed by Git's reason, such as "[rejected] (non-fast-forward)".

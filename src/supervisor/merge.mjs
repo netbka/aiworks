@@ -527,7 +527,7 @@ export function inspect(controller, item, settings, repoPath, baseSha) {
     }
     controller.mergePassReads?.set(key, pr);
   }
-  const branch = gitA.branchName(campaignId, task.task_id);
+  const branch = gitA.taskBranch(controller.store, campaignId, task.task_id);
   if (pr.merged) {
     if (pr.url !== url || pr.headSha !== sha || pr.baseRef !== base || pr.headRef !== branch || !SHA.test(pr.mergeCommit ?? '')) {
       return not(wait(controller, item, `merged on GitHub at ${pr.headSha ?? 'an unknown head'}, not as verified`));
@@ -903,7 +903,7 @@ export function localBlocker(controller, item, settings, repoPath) {
   if (settings.held.has(url.toLowerCase())) return 'held by the owner (merges.held)';
   const review = reviewItem(controller.store, { campaignId, taskId: task.task_id });
   if (!review || workLink(review.number) !== url) return `${url} is not the review item recorded for this task`;
-  const branch = gitA.branchName(campaignId, task.task_id), head = commitAt(controller.cmd.git, repoPath, `refs/heads/${branch}`);
+  const branch = gitA.taskBranch(controller.store, campaignId, task.task_id), head = commitAt(controller.cmd.git, repoPath, `refs/heads/${branch}`);
   if (head !== sha) return `the local branch ${branch} is at ${head ?? 'no commit'}, not the verified ${sha}`;
   return null;
 }
@@ -924,7 +924,7 @@ export async function mergeLocal(controller, item, settings, repoPath, step = nu
   const git = controller.cmd.git, sha = task.verified_sha, url = task.pr_url, repository = decl.target.repository;
   const blocked = localBlocker(controller, item, settings, repoPath);
   if (blocked) return wait(controller, item, blocked);
-  const branch = gitA.branchName(campaignId, task.task_id);
+  const branch = gitA.taskBranch(controller.store, campaignId, task.task_id);
   const tip = trustedTip(store, { git, repoPath, repository });
   // The message of the merge commit the gate writes; `gated` is the refresh gate's tree, if any.
   const mergeMessage = (gated) => `Merge ${task.task_id} of campaign ${campaignId} (${url})\n\nVerified ${sha} on ${branch}, merged under the local merge gate` +

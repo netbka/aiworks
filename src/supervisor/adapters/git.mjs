@@ -404,6 +404,11 @@ function must(result, what) {
 export const branchName = (campaignId, taskId, workspace) =>
   `campaign/${campaignId}/${taskId}${workspace?.endsWith('+clean') ? '+clean' : ''}`;
 
+export function taskBranch(store, campaignId, taskId) {
+  const op = store.get("SELECT workspace FROM operations WHERE campaign_id = ? AND task_id = ? AND kind = 'implement' ORDER BY seq DESC LIMIT 1", campaignId, taskId);
+  return branchName(campaignId, taskId, op?.workspace);
+}
+
 // Legal IDs reach 64 characters each, and a worktree folder named after both leaves too little of the 260-character Windows
 // path for Git and a worker's own tools. A longer pair keeps a readable prefix and a digest of the whole pair; '+' is no ID
 // character, so the result is never another pair's full name. Shorter pairs keep their names.
@@ -488,12 +493,13 @@ function verificationCheckoutClean(git, path) {
  * created from that commit without a fetch; `track` then gives a new branch origin/<base> as its upstream, as a branch
  * started from origin/<base> gets (git branch -d judges a merged branch against it).
  */
-function* implementWorkspace({ git, repoPath, worktreeRoot, campaignId, taskId, baseBranch, baseSha, track = false, history }) {
+function* implementWorkspace({ git, repoPath, worktreeRoot, campaignId, taskId, baseBranch, baseSha, track = false, history, boundBase }) {
   if (baseSha !== undefined && !SHA.test(baseSha)) throw new Error('implementation base must be a full SHA');
   let path = workspacePath(worktreeRoot, campaignId, taskId);
   let branch = branchName(campaignId, taskId);
   if (history !== undefined) {
     assertPublicationHistory({ git, repoPath, head: baseSha, history });
+    if (boundBase && boundBase !== baseSha) assertPublicationHistory({ git, repoPath, head: boundBase, history });
     // Never reset an old checkout. A task from a rewritten repository can start separately on the fetched base.
     const prior = yield [git, ['rev-parse', '--verify', '--quiet', 'refs/heads/' + branch], { cwd: repoPath }];
     if (!prior.ok && prior.status !== 1) refuseHistory();

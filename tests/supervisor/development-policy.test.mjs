@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { rest } from '../../src/supervisor/adapters/github.mjs';
-import { assertNoWorkflowChange, exec, prepareImplementWorkspace, publicationHistory, pushVerified } from '../../src/supervisor/adapters/git.mjs';
+import { assertNoWorkflowChange, exec, prepareImplementWorkspace, publicationHistory, pushVerified, taskBranch } from '../../src/supervisor/adapters/git.mjs';
 import { pushTrustedTip } from '../../src/supervisor/github-backup.mjs';
 import { workerEnv } from '../../src/supervisor/proc.mjs';
 
@@ -136,7 +136,9 @@ test('only clean history can reach a push, PR, merge or backup after private doc
   git('branch', 'campaign/sample/T1', old);
   const worktreeRoot = join(dir, 'worktrees');
   mkdirSync(worktreeRoot);
-  const fresh = prepareImplementWorkspace({ ...opts, worktreeRoot, campaignId: 'sample', taskId: 'T1', baseSha: clean });
+  const workspace = { ...opts, worktreeRoot, campaignId: 'sample', taskId: 'T1', baseSha: clean };
+  assert.throws(() => prepareImplementWorkspace({ ...workspace, boundBase: old }), { code: 'UNSAFE_HISTORY' });
+  const fresh = prepareImplementWorkspace(workspace);
   assert.equal(fresh.head, clean);
   assert.equal(git('rev-parse', 'campaign/sample/T1'), old);
   const remote = join(dir, 'offline.git');
@@ -152,8 +154,12 @@ test('only clean history can reach a push, PR, merge or backup after private doc
     { local: { ...opts, head: removed } }), { code: 'UNSAFE_HISTORY' });
   assert.throws(() => rest(gh, 'merge', merge, { local: { ...opts, head: clean, tree: git('rev-parse', renamed + '^{tree}') } }), { code: 'UNSAFE_HISTORY' });
   assert.equal(git('ls-remote', 'origin'), '');
-  pushVerified({ ...opts, sha: clean });
-  assert.ok(git('ls-remote', 'origin').startsWith(clean));
+  git('push', 'origin', 'campaign/sample/T1');
+  const branch = taskBranch({ get: () => ({ workspace: fresh.path }) }, 'sample', 'T1');
+  assert.equal(branch, fresh.branch);
+  pushVerified({ ...opts, sha: clean, branch });
+  assert.ok(git('ls-remote', 'origin', 'refs/heads/' + branch).startsWith(clean));
+  assert.ok(git('ls-remote', 'origin', 'refs/heads/campaign/sample/T1').startsWith(old));
 });
 
 test('a base that gained a workflow after the fork does not block the head, and the head changing a workflow still does', (t) => {

@@ -274,7 +274,7 @@ async function closePulls(ctl, c, bases, report, state) {
     const present = await ctl.presentTerms(decl);
     const ctx = lease(ctl, c.id);
     if (!ctx) continue;
-    const ours = pr.headRef === gitA.branchName(c.id, task.task_id);
+    const ours = pr.headRef === gitA.taskBranch(ctl.store, c.id, task.task_id);
     if (pr.merged || pr.state !== 'open' || !ours) {
       ctl.fenced(ctx, () => ctl.store.journal(c.id, 'pr-closed', { subject: 'pull', task: task.task_id, url,
         outcome: pr.merged ? 'merged' : !ours ? 'not-ours' : 'already-closed' }, ctl.now()));
@@ -294,7 +294,7 @@ async function closePulls(ctl, c, bases, report, state) {
     const words = why === 'cancelled' ? `campaign \`${c.id}\` was cancelled, so AIWorks will not merge this change`
       : why === 'not-done' ? `step \`${task.task_id}\` of campaign \`${c.id}\` ended without being done, so AIWorks will not merge this change`
         : `campaign \`${c.id}\` is finished and its verified head \`${task.verified_sha}\` is already in \`${decl.target.baseBranch}\`: the change landed through another merge`;
-    const body = `AIWorks closes this pull request: ${words}. Nothing was deleted; the branch \`${gitA.branchName(c.id, task.task_id)}\` stays.`;
+    const body = `AIWorks closes this pull request: ${words}. Nothing was deleted; the branch \`${gitA.taskBranch(ctl.store, c.id, task.task_id)}\` stays.`;
     const { outcome, comment, reason } = commentAndClose(ctl, decl, { issue: number, key: `${c.id}:${task.task_id}:pr-closed:${number}`, body, reason: null, present });
     ctl.fenced(ctx, () => ctl.store.journal(c.id, 'pr-closed', { subject: 'pull', started, task: task.task_id, url, outcome, why, comment, reason }, ctl.now()));
     if (outcome === 'closed') report.pulls.push(url);
