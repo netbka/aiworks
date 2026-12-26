@@ -260,13 +260,21 @@ async function drive(c, ctx, initial, repo) {
     const fresh = () => checkedGrant(c, ctx, decl, repo);
     let grant = await fresh();
     const newest = newestMerge(c, row.project, repo, grant.base);
-    if (newest && (newest.campaign_id !== row.campaign_id || newest.detail.sha !== row.verified_sha)) {
+    // A release made outside the supervisor can only retire work, never authorize it or count as acceptance.
+    const deployed = c.config.release?.deployedRevisions?.[row.project]?.[row.destination];
+    const merged = newest?.detail.mergeCommit;
+    const superseded = row.state === 'eligible' && !row.history.length && !grant.reason &&
+      newest?.campaign_id === row.campaign_id && newest.detail.sha === row.verified_sha &&
+      typeof deployed === 'string' && /^[0-9a-f]{40}$/.test(deployed) && deployed !== merged &&
+      ancestor(c, repo, merged, deployed) && ancestor(c, repo, deployed, grant.base);
+    if (superseded || (newest && (newest.campaign_id !== row.campaign_id || newest.detail.sha !== row.verified_sha))) {
       const record = readJsonIfExists(join(c.dataDir, 'releases', row.id, 'deploy.json'));
       if ((!record && row.history.length === 0) || record?.deploy === 'not-started') {
         c.fenced(ctx, () => {
-          c.store.run("UPDATE releases SET state='refused', reason=?, updated_at=? WHERE id=?", 'Superseded by a newer verified merge before deployment started', c.now(), row.id);
+          const reason = superseded ? 'Superseded by a recorded later deployment' : 'Superseded by a newer verified merge before deployment started';
+          c.store.run("UPDATE releases SET state='refused', reason=?, updated_at=? WHERE id=?", reason, c.now(), row.id);
           c.store.run('DELETE FROM release_locks WHERE release_id=?', row.id);
-          c.store.journal(ctx.id, 'release-superseded', { release: row.id, by: newest.detail.sha }, c.now());
+          c.store.journal(ctx.id, 'release-superseded', { release: row.id, by: superseded ? deployed : newest.detail.sha }, c.now());
         });
         return;
       }

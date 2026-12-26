@@ -4,7 +4,7 @@
 // Every call is REST (gh api), never GraphQL: the account's GraphQL quota is shared with the
 // dashboard and other tools, and a spent quota must not stall publication (AIWorks).
 import { readFileSync, writeFileSync } from 'node:fs';
-import { assertNoWorkflowChange, exec, execBounded } from './git.mjs';
+import { assertNoWorkflowChange, assertPublicationHistory, exec, execBounded } from './git.mjs';
 import { assertPublishable, redactPrivateHosts } from '../../shared/public-text.mjs';
 
 // The bound of one asynchronous read (restAsync) when its caller gives none, as the blocking reads have.
@@ -63,7 +63,10 @@ export function rest(gh, what, args, { timeoutMs, local } = {}) {
       throw developmentRefusal('only pull requests, issue comments, issue updates and authorized merges may write to GitHub');
     }
     // A pull request or merge publishes code: it must not add or change a workflow file (comments and issue updates need no check).
-    if (method === 'PUT' || method === 'POST' && /\/pulls$/.test(route)) assertNoWorkflowChange(local ?? {});
+    if (method === 'PUT' || method === 'POST' && /\/pulls$/.test(route)) {
+      assertPublicationHistory(local ?? {});
+      assertNoWorkflowChange(local ?? {});
+    }
     sent = publicFields(args);
   }
   return answer(what, exec(gh, ['api', '--include', ...sent], { timeoutMs }));

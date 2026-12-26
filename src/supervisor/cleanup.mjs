@@ -149,13 +149,14 @@ async function cleanRepository(ctl, repo, report, keep) {
   for (const c of repo.campaigns) {
     const terminal = ['finished', 'cancelled'].includes(c.control), foreign = foreignLease(ctl, c.id), local = isLocalTarget(c.declaration);
     for (const task of ctl.store.tasks(c.id)) {
-      const ops = ctl.store.all('SELECT workspace, state, run_dir FROM operations WHERE campaign_id = ? AND task_id = ? ORDER BY created_at', c.id, task.task_id);
+      const ops = ctl.store.all('SELECT workspace, state, run_dir, kind FROM operations WHERE campaign_id = ? AND task_id = ? ORDER BY seq', c.id, task.task_id);
+      const branch = gitA.branchName(c.id, task.task_id, ops.findLast((op) => op.kind === 'implement')?.workspace);
       // A done task of an active campaign is finished once main contains its verified commit. That decides something only
       // for a registered worktree of the task or a branch of it, so main is asked about no other task.
-      const removable = () => ops.some((op) => registered.has(key(op.workspace))) || (!local && Boolean(branches?.tips.has(gitA.branchName(c.id, task.task_id))));
+      const removable = () => ops.some((op) => registered.has(key(op.workspace))) || (!local && Boolean(branches?.tips.has(branch)));
       const finished = !foreign && !ops.some((op) => OPEN.includes(op.state)) && (terminal || (task.state === 'done' && removable() && await contained(task.verified_sha)));
       for (const op of ops) owners.set(key(op.workspace), { campaignId: c.id, task: task.task_id, finished, runDir: op.run_dir, path: op.workspace });
-      if (finished && !local) finishedTasks.push({ campaignId: c.id, task: task.task_id });
+      if (finished && !local) finishedTasks.push({ campaignId: c.id, task: task.task_id, branch });
     }
   }
   for (const [path, wt] of registered) {
@@ -182,8 +183,8 @@ async function cleanRepository(ctl, repo, report, keep) {
   // Without the listing nothing is deleted this pass: no branch is judged from a failed or partial read.
   if (!branches) { keep(null, { path: repo.path, reason: 'branch-list-unreadable' }); return; }
   const checkedOut = new Set((await gitA.worktreeListAsync({ git, repoPath: repo.path }) ?? list).map((wt) => wt.branch).filter(Boolean));
-  for (const { campaignId, task } of finishedTasks) {
-    const branch = gitA.branchName(campaignId, task), tip = branches.tips.get(branch);
+  for (const { campaignId, task, branch } of finishedTasks) {
+    const tip = branches.tips.get(branch);
     if (!tip) continue;
     if (checkedOut.has(branch)) { keep(campaignId, { branch, task, reason: 'checked-out' }); continue; }
     if (!branches.merged.has(branch)) { keep(campaignId, { branch, task, reason: 'not-in-main' }); continue; }

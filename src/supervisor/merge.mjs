@@ -432,7 +432,7 @@ function backup(controller, key) {
     if (!campaign || !['registered', 'finished'].includes(campaign.control)) return;
     const decl = campaign.declaration;
     backupStep({ store: controller.store, settings: controller.selfHosting, git: controller.cmd.git, gh: controller.cmd.gh, repoPath: controller.repo(decl).path,
-      repository: decl.target.repository, now: controller.now(), log: (line) => controller.log(line),
+      repository: decl.target.repository, history: gitA.publicationHistory(controller.config, decl.target.repository), now: controller.now(), log: (line) => controller.log(line),
       write: (campaignId, fn) => {
         const ctx = lease(controller, campaignId);
         return ctx ? (controller.fenced(ctx, fn), true) : false;
@@ -527,7 +527,7 @@ export function inspect(controller, item, settings, repoPath, baseSha) {
     }
     controller.mergePassReads?.set(key, pr);
   }
-  const branch = gitA.branchName(campaignId, task.task_id);
+  const branch = gitA.taskBranch(controller.store, campaignId, task.task_id);
   if (pr.merged) {
     if (pr.url !== url || pr.headSha !== sha || pr.baseRef !== base || pr.headRef !== branch || !SHA.test(pr.mergeCommit ?? '')) {
       return not(wait(controller, item, `merged on GitHub at ${pr.headSha ?? 'an unknown head'}, not as verified`));
@@ -817,7 +817,8 @@ export function mergeNow(controller, item, baseSha, repoPath = null, tree = null
   controller.injectFault('before-merge');
   try {
     controller.fenced(ctx, () => {
-      const { mergeCommit } = mergeWithMergeCommit({ gh, repository, number, sha, local: { git: controller.cmd.git, repoPath: repoPath ?? controller.repo(decl).path, base: baseSha, head: sha, tree } });
+      const { mergeCommit } = mergeWithMergeCommit({ gh, repository, number, sha, local: { git: controller.cmd.git, repoPath: repoPath ?? controller.repo(decl).path,
+        base: baseSha, head: sha, tree, history: gitA.publicationHistory(controller.config, repository) } });
       controller.injectFault('after-merge');
       record(controller, ctx, item, mergeCommit, { reconciled: false, requested: true });
     });
@@ -902,7 +903,7 @@ export function localBlocker(controller, item, settings, repoPath) {
   if (settings.held.has(url.toLowerCase())) return 'held by the owner (merges.held)';
   const review = reviewItem(controller.store, { campaignId, taskId: task.task_id });
   if (!review || workLink(review.number) !== url) return `${url} is not the review item recorded for this task`;
-  const branch = gitA.branchName(campaignId, task.task_id), head = commitAt(controller.cmd.git, repoPath, `refs/heads/${branch}`);
+  const branch = gitA.taskBranch(controller.store, campaignId, task.task_id), head = commitAt(controller.cmd.git, repoPath, `refs/heads/${branch}`);
   if (head !== sha) return `the local branch ${branch} is at ${head ?? 'no commit'}, not the verified ${sha}`;
   return null;
 }
@@ -923,7 +924,7 @@ export async function mergeLocal(controller, item, settings, repoPath, step = nu
   const git = controller.cmd.git, sha = task.verified_sha, url = task.pr_url, repository = decl.target.repository;
   const blocked = localBlocker(controller, item, settings, repoPath);
   if (blocked) return wait(controller, item, blocked);
-  const branch = gitA.branchName(campaignId, task.task_id);
+  const branch = gitA.taskBranch(controller.store, campaignId, task.task_id);
   const tip = trustedTip(store, { git, repoPath, repository });
   // The message of the merge commit the gate writes; `gated` is the refresh gate's tree, if any.
   const mergeMessage = (gated) => `Merge ${task.task_id} of campaign ${campaignId} (${url})\n\nVerified ${sha} on ${branch}, merged under the local merge gate` +

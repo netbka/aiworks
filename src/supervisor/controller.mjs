@@ -1646,7 +1646,7 @@ export class Controller {
     if ((this.recheckReadAt.get(key) ?? -Infinity) > now || this.githubSilent()) return undefined;
     this.recheckReadAt.set(key, now + this.config.pollMs);
     let pr;
-    try { pr = await github.findOpenPullRequestAsync({ ...this.githubReads(), repository: decl.target.repository, branch: gitA.branchName(ctx.id, task.task_id) }); } catch (error) {
+    try { pr = await github.findOpenPullRequestAsync({ ...this.githubReads(), repository: decl.target.repository, branch: gitA.taskBranch(this.store, ctx.id, task.task_id) }); } catch (error) {
       if (error instanceof github.RateLimitError && Number.isFinite(error.resetAt)) {
         this.recheckReadAt.set(key, Math.min(Math.max(error.resetAt, now), now + RATE_LIMIT_MAX_WAIT_MS) + this.config.rateLimitMarginMs);
       }
@@ -2921,7 +2921,7 @@ export class Controller {
       const limits = effectiveLimits(this.store, decl);
       let open = 0;
       for (const task of published(this.store.tasks(ctx.id))) {
-        const sha = task.verified_sha, branch = gitA.branchName(ctx.id, task.task_id);
+        const sha = task.verified_sha, branch = gitA.taskBranch(this.store, ctx.id, task.task_id);
         if (heads.get(`refs/heads/${branch}`) !== sha) continue;
         if (gitA.isAncestor({ git, path: repo.path, ancestor: sha, descendant: baseSha })) continue;
         const merge = gitA.mergeCheck({ git, repoPath: repo.path, baseSha, sha });
@@ -3090,7 +3090,7 @@ export class Controller {
       const spec = specOf(this.store, ctx.id, fresh.task_id, decl), title = spec?.title ? `${fresh.task_id}: ${spec.title}` : fresh.task_id;
       const item = followUp(this.store, { campaignId: ctx.id, taskId: fresh.task_id, key: `unpublished-${repaired.slice(0, 12)}`, now,
         title: `Compare the unpublished repair of ${title}`.slice(0, 256),
-        body: `${fresh.pr_url} was merged at \`${sha}\` while AIWorks verified its integration repair \`${repaired}\`; that repair was never pushed and stays on the local task branch \`${gitA.branchName(ctx.id, fresh.task_id)}\`. Compare it with the base and plan again only what the base still lacks.`,
+        body: `${fresh.pr_url} was merged at \`${sha}\` while AIWorks verified its integration repair \`${repaired}\`; that repair was never pushed and stays on the local task branch \`${gitA.taskBranch(this.store, ctx.id, fresh.task_id)}\`. Compare it with the base and plan again only what the base still lacks.`,
         fallback: 'The pull request was merged while AIWorks verified its integration repair; that repair was never pushed. Compare it with the base and plan again only what the base still lacks.' });
       this.store.journal(ctx.id, 'integration-repair-superseded', { task: fresh.task_id, merged: sha, repair: repaired, item: item.number }, now);
     }
@@ -3172,7 +3172,7 @@ export class Controller {
     try {
       const git = this.cmd.git, repoPath = this.repo(decl).path;
       const path = this.store.get("SELECT workspace FROM operations WHERE campaign_id = ? AND task_id = ? AND kind = 'implement' ORDER BY seq DESC LIMIT 1", ctx.id, task.task_id)?.workspace ?? null;
-      const work = gitA.branchWork({ git, repoPath, branch: gitA.branchName(ctx.id, task.task_id), path });
+      const work = gitA.branchWork({ git, repoPath, branch: gitA.branchName(ctx.id, task.task_id, path), path });
       if (!work) return null;
       if (work.tip === task.verified_sha) return work.tip;
       if (!work.own) return null;
@@ -3237,7 +3237,7 @@ export class Controller {
         read = await github.commitChecksAsync({ ...this.githubReads(), repository: decl.target.repository, sha: task.verified_sha,
           baseBranch: decl.target.baseBranch, noHostedChecks: this.noHostedChecks.has(String(decl.target.repository).toLowerCase()) });
         // A PR merged, closed or pushed by someone else since publication is not repaired: its head is no longer ours to fix.
-        if (read.state === 'failure') read.pr = await github.findOpenPullRequestAsync({ ...this.githubReads(), repository: decl.target.repository, branch: gitA.branchName(ctx.id, task.task_id) });
+        if (read.state === 'failure') read.pr = await github.findOpenPullRequestAsync({ ...this.githubReads(), repository: decl.target.repository, branch: gitA.taskBranch(this.store, ctx.id, task.task_id) });
       } catch (error) {
         // A rate-limit refusal waits for its reset; any other failure is read again after ciPollMs. CI stays unknown.
         if (error instanceof github.RateLimitError && Number.isFinite(error.resetAt)) {
@@ -4258,6 +4258,7 @@ export class Controller {
       }
       const spec = specOf(this.store, ctx.id, task.task_id, decl);
       const repo = local ? local.checkout : this.repo(decl);
+      const history = local ? undefined : gitA.publicationHistory(this.config, decl.target.repository);
       const seq = task.attempts + 1;
       const opId = `${ctx.id}.${task.task_id}.${kind}.${seq}`;
       let workspace;
@@ -4311,7 +4312,7 @@ export class Controller {
         }
         // An integration or CI repair continues the published branch: a missing worktree and branch are recreated at the verified head.
         // A local plan starts from the baseline of AIWorks's copy it names, so nothing is fetched.
-        const prepare = { git: this.cmd.git, repoPath: repo.path, worktreeRoot: repo.worktreeRoot,
+        const prepare = { git: this.cmd.git, repoPath: repo.path, worktreeRoot: repo.worktreeRoot, history, boundBase: task.base_sha,
           campaignId: ctx.id, taskId: task.task_id, baseBranch: decl.target.baseBranch,
           baseSha: repair ? repair.verified : local ? decl.target.baseline.commit : integrationBase,
           track: !repair && !local && !this.selfHosted(decl.target.repository) };
@@ -4334,6 +4335,8 @@ export class Controller {
         revision = ws.head;
       } else {
         targetSha = task.head_sha;
+        if (task.base_sha) gitA.assertPublicationHistory({ git: this.cmd.git, repoPath: repo.path, head: task.base_sha, history });
+        gitA.assertPublicationHistory({ git: this.cmd.git, repoPath: repo.path, head: targetSha, history });
         const prepare = { git: this.cmd.git, repoPath: repo.path, worktreeRoot: repo.worktreeRoot,
           campaignId: ctx.id, taskId: task.task_id, targetSha, attempt: seq };
         workspace = ready(`verify\u0000${JSON.stringify(prepare)}`, () => gitA.prepareVerifyWorkspaceAsync(prepare)).path;
@@ -4443,7 +4446,8 @@ export class Controller {
         : publicationNote && kind !== 'verify' ? publicationNote : [baseNote, publicationNote].filter(Boolean).join(' ') || null;
       let prompt = executors.buildPrompt({ executorKind: executor.kind, web: spec.web ?? null, role,
         deliverable: codePolicy && kind !== 'verify' && !proof ? 'report' : spec.deliverable, packet, packetDigest: digest, repository: local ? decl.target.projectId : decl.target.repository,
-        issue: spec.issue, branch: gitA.branchName(ctx.id, task.task_id), baseSha: kind === 'verify' ? baseSha : revision, targetSha,
+        issue: spec.issue, branch: kind === 'verify' ? gitA.taskBranch(this.store, ctx.id, task.task_id) : gitA.branchName(ctx.id, task.task_id, workspace),
+        baseSha: kind === 'verify' ? baseSha : revision, targetSha,
         report, reportDigest, note, publicationRewrite: Boolean(proof), instructions: [...decisions, ...instructions].map((item) => ({ id: item.seq, text: item.payload.text })), stage: this.stageOf(decl, task.task_id, kind), guide,
         // AW-026: the supervisor runs the full gate of this head on the required test host; the verifier does not.
         testHost: kind === 'verify' ? this.requiredHost(decl)?.name ?? null : null });
@@ -4604,6 +4608,10 @@ export class Controller {
       }
       attachInstructions(this.store, [...instructions, ...decisions.filter((item) => !item.payload.delivery)], opId, now);
       return this.store.get('SELECT * FROM operations WHERE id = ?', opId);
+    }).catch((error) => {
+      if (error.code !== 'UNSAFE_HISTORY') throw error;
+      this.blockUnsafeHistory(ctx, task, error);
+      return null;
     });
     if (!op) return null;
     this.injectFault('after-record');
@@ -4665,6 +4673,16 @@ export class Controller {
     this.log(`dispatched ${op.id} (session ${op.session_id})${confirmed ? '' : ' - runner not yet confirmed'}`);
   }
 
+  blockUnsafeHistory(ctx, task, error) {
+    this.fenced(ctx, () => {
+      if (this.store.task(ctx.id, task.task_id)?.version !== task.version || this.store.campaign(ctx.id).control !== 'registered') return;
+      const now = this.now();
+      this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version,
+        { blocked: { class: 'stalled', reason: error.message, at: now }, retry_at: null }, now);
+      this.store.journal(ctx.id, 'publication-history-refused', { task: task.task_id }, now);
+    });
+  }
+
   async publish(ctx, campaign, task) {
     const decl = campaign.declaration;
     const spec = specOf(this.store, ctx.id, task.task_id, decl);
@@ -4681,13 +4699,14 @@ export class Controller {
     // A task that never recorded the commit it started from is compared with its merge-base with the remote base; when
     // that cannot be read either, the guard refuses (fail closed).
     const forkPoint = task.base_sha ?? gitA.exec(this.cmd.git, ['merge-base', task.verified_sha, `origin/${decl.target.baseBranch}`], { cwd: repo.path }).stdout?.trim();
-    const gitLocal = { git: this.cmd.git, repoPath: repo.path, base: forkPoint, head: task.verified_sha };
-    const branch = gitA.branchName(ctx.id, task.task_id);
+    const history = gitA.publicationHistory(this.config, decl.target.repository);
+    const gitLocal = { git: this.cmd.git, repoPath: repo.path, base: forkPoint, head: task.verified_sha, history };
+    const branch = gitA.taskBranch(this.store, ctx.id, task.task_id);
     const bodyFile = join(this.dataDir, 'runs', `${ctx.id}.${task.task_id}.publish.md`);
     // The push of exactly the verified SHA runs outside the transaction (fencedPrepared, aiworks#39); everything the body
     // decided before it is decided again under the write lock before anything is recorded or opened. A pass that then
     // stops early (paused, changed, refused, no open PR) after the push finished records that push: push-unrecorded.
-    const pushOptions = { git: this.cmd.git, repository: decl.target.repository, repoPath: repo.path, branch, sha: task.verified_sha, base: forkPoint };
+    const pushOptions = { git: this.cmd.git, repository: decl.target.repository, repoPath: repo.path, branch, sha: task.verified_sha, base: forkPoint, history };
     const pushKey = `push\u0000${JSON.stringify(pushOptions)}`;
     const push = (ready) => ready(pushKey, () => gitA.pushVerifiedAsync(pushOptions));
     // Read before the fence: the private terms the target's base already holds, never its verified head (presentTerms).
@@ -4843,6 +4862,7 @@ export class Controller {
     } catch (error) {
       if (error instanceof FencedError) throw error;
       this.log(`publish ${task.task_id} failed: ${error.message}`);
+      if (error.code === 'UNSAFE_HISTORY') return this.blockUnsafeHistory(ctx, task, error);
       // The adapter's own check refused a text the preflight passed: the same bounded correction, never a timed retry.
       if (error.code === PUBLICATION_REFUSED) {
         this.fenced(ctx, () => {
@@ -5005,7 +5025,7 @@ export class Controller {
    */
   recordLocalReview(ctx, decl, spec, task, { repair, integration, repairKind }) {
     const now = this.now(), links = { campaignId: ctx.id, taskId: task.task_id, verifiedSha: task.verified_sha };
-    const branch = gitA.branchName(ctx.id, task.task_id);
+    const branch = gitA.taskBranch(this.store, ctx.id, task.task_id);
     if (repair) {
       const review = reviewItem(this.store, { campaignId: ctx.id, taskId: task.task_id });
       if (!review) {
@@ -5036,7 +5056,7 @@ export class Controller {
     if (repair) return `**${task.task_id}** (#${spec.issue}) ${repair.id === OWNER_CHANGES ? 'had changes requested by the owner at' : 'failed CI at'} \`${repair.verified}\`. A repair round ${repair.id === OWNER_CHANGES ? 'made them' : 'fixed it'}, a fresh independent verification accepted \`${task.verified_sha}\`, and it is recorded on the same review item: ${url}. Nothing was pushed; not merged; merge follows ${decl.target.repository}'s release gate.`;
     if (spec.deliverable === 'commit' && defectsOf(task)) return `**${task.task_id}** (#${spec.issue}) is delivered as it is, with ${defectsOf(task).length} known defects the verifier found; its full check passed. Recorded in the work list: ${url} at \`${task.verified_sha}\`. A follow-up item lists the defects. Nothing was pushed; not merged; merge follows ${decl.target.repository}'s release gate.`;
     return spec.deliverable === 'commit'
-      ? `**${task.task_id}** (#${spec.issue}) passed independent verification and is recorded for review in the work list: ${url} at \`${task.verified_sha}\` on the local branch \`${gitA.branchName(decl.campaignId, task.task_id)}\`. Nothing was pushed; not merged; merge follows ${decl.target.repository}'s release gate.`
+      ? `**${task.task_id}** (#${spec.issue}) passed independent verification and is recorded for review in the work list: ${url} at \`${task.verified_sha}\` on the local branch \`${gitA.taskBranch(this.store, decl.campaignId, task.task_id)}\`. Nothing was pushed; not merged; merge follows ${decl.target.repository}'s release gate.`
       : `**${task.task_id}** (#${spec.issue}) ${passedWords(task)}; the verified report is recorded in the work list: ${url} (revision \`${task.verified_sha}\`).`;
   }
 
@@ -5178,8 +5198,8 @@ export class Controller {
       '',
       `Refs #${spec.issue}. Campaign \`${decl.campaignId}\` (parent plan #${decl.target.trackingIssue}), run by the AIWorks supervisor (AIWorks).`,
       '',
-      defectsOf(task) ? `**Delivered with known defects:** \`${task.verified_sha}\`. A separate fresh verifier session checked exactly this SHA and rejected it; its full check passed, so AIWorks delivers it as it is with the findings below as known defects; ${local ? `it is on the local branch \`${gitA.branchName(decl.campaignId, task.task_id)}\` and nothing was pushed` : 'the branch was pushed at that SHA'}.` :
-      `**Verified commit:** \`${task.verified_sha}\`. A separate fresh verifier session accepted exactly this SHA; ${local ? `it is on the local branch \`${gitA.branchName(decl.campaignId, task.task_id)}\` and nothing was pushed` : 'the branch was pushed at that SHA'}.`,
+      defectsOf(task) ? `**Delivered with known defects:** \`${task.verified_sha}\`. A separate fresh verifier session checked exactly this SHA and rejected it; its full check passed, so AIWorks delivers it as it is with the findings below as known defects; ${local ? `it is on the local branch \`${gitA.taskBranch(this.store, decl.campaignId, task.task_id)}\` and nothing was pushed` : 'the branch was pushed at that SHA'}.` :
+      `**Verified commit:** \`${task.verified_sha}\`. A separate fresh verifier session accepted exactly this SHA; ${local ? `it is on the local branch \`${gitA.taskBranch(this.store, decl.campaignId, task.task_id)}\` and nothing was pushed` : 'the branch was pushed at that SHA'}.`,
       '',
       '### Implementer report',
       '',
