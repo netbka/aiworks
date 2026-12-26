@@ -12,9 +12,12 @@ const clone = (value) => JSON.parse(JSON.stringify(value));
  * `state.held` (a set of ids someone holds locked) and `state.mutate(kind, key, stored)` (a server that changes what it
  * stores) shape the answers. `requests` lists every call: { method, path, lockHash, body }.
  */
-export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw-0001', widgets = {}, templates = {} } = {}) {
+export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw-0001', widgets = {}, templates = {}, documents = {} } = {}) {
   const token = `SYNTH-session-${randomBytes(4).toString('hex')}`;
-  const state = { widgets: {}, templates: {}, published: {}, locks: {}, held: new Set(), compileErrors: {}, validateErrors: [], mutate: null };
+  const state = { widgets: {}, templates: {}, published: {}, locks: {}, held: new Set(), compileErrors: {}, validateErrors: [], mutate: null, documents: clone(documents), files: {}, failDocument: null };
+  // `documents`: { code: { __id, __name, namespace, extension, fileName, text, variables } }; the variables of a file are its {$names}.
+  const stored = (text) => { const hash = `f-${randomBytes(4).toString('hex')}`; state.files[hash] = text; return hash; };
+  for (const item of Object.values(state.documents)) item.hash = stored(item.text);
   for (const [key, value] of Object.entries(widgets)) {
     const [namespace, code] = [key.slice(0, key.lastIndexOf('/')), key.slice(key.lastIndexOf('/') + 1)];
     state.widgets[key] = { __id: `w-${randomBytes(4).toString('hex')}`, namespace, code, hidden: false, draft: false, ...clone(value) };
@@ -31,9 +34,14 @@ export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw
   const lockFor = (id, hash) => state.locks[id] && state.locks[id] === hash;
 
   async function fetchImpl(url, options = {}) {
-    const { pathname } = new URL(url);
+    const { pathname, origin } = new URL(url);
     const method = (options.method ?? 'GET').toUpperCase();
     const headers = options.headers ?? {};
+    if (origin === 'https://storage.example.invalid') {
+      if (headers.cookie) return json(400, { error: 'a cookie was sent to the storage' });
+      if (method === 'PUT') { state.files[pathname.slice(1)] = Buffer.from(options.body).toString('utf8'); return json(200, {}); }
+      return new Response(state.files[pathname.slice(1)]);
+    }
     const body = typeof options.body === 'string' ? JSON.parse(options.body) : undefined;
     requests.push({ method, path: pathname, lockHash: headers['Lock-Hash'] ?? null, body });
     if (method === 'POST' && pathname === '/guard/login') {
@@ -43,6 +51,25 @@ export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw
     if (!String(headers.cookie ?? '').includes(`token=${token}`)) return json(401, { error: 'no session' });
     if (method === 'POST' && pathname === '/guard/logout') return json(200, {});
     let m;
+    const paper = (id) => Object.values(state.documents).find((item) => item.__id === id);
+    const row = (item) => ({ __id: item.__id, code: item.code, __name: item.__name, namespace: item.namespace, extension: item.extension, fileId: `file-${item.__id}`, variables: clone(item.variables) });
+    if (method === 'GET' && (m = /^\/api\/templater\/doctemplates\/bynamespace\/([^/]+)$/.exec(pathname))) return json(200, Object.values(state.documents).filter((item) => item.namespace === m[1]).map(row));
+    if (method === 'PUT' && pathname === '/api/templater/doctemplates/parse') {
+      return json(200, { variables: Object.fromEntries([...state.files[body.hash].matchAll(/\{\$(\w+)\}/g)].map((hit) => [`$${hit[1]}`, 'simple'])) });
+    }
+    if ((m = /^\/api\/templater\/doctemplates\/([^/]+)$/.exec(pathname)) && paper(m[1])) {
+      const item = paper(m[1]);
+      if (method === 'GET') return json(200, row(item));
+      if (state.failDocument === item.code && state.files[body.file_hash] !== item.text) return json(500, { error: 'refused' });
+      Object.assign(item, { __name: body.name, fileName: body.file_name, hash: body.file_hash, variables: clone(body.variables) });
+      return json(200, {});
+    }
+    if (method === 'GET' && pathname === '/api/disk/files/putlink') { const hash = stored(''); return json(200, { hash, link: `https://storage.example.invalid/${hash}` }); }
+    if (method === 'GET' && (m = /^\/api\/disk\/files\/([^/]+)\/getlink$/.exec(pathname))) return json(200, { link: `https://storage.example.invalid/${m[1]}` });
+    if (method === 'GET' && (m = /^\/api\/disk\/files\/file-(.+)$/.exec(pathname))) {
+      const item = paper(m[1]);
+      return json(200, { __name: item.fileName, hash: item.hash, size: Buffer.byteLength(state.files[item.hash]) });
+    }
     if (method === 'GET' && (m = /^\/api\/widgets\/get\/([^/]+)\/([^/]+)$/.exec(pathname))) {
       const item = state.widgets[`${decodeURIComponent(m[1])}/${decodeURIComponent(m[2])}`];
       return item ? json(200, clone(item)) : json(404, { error: 'not found' });

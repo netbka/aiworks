@@ -13,6 +13,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { variableShape } from './doc-templates.mjs';
 
 const refusal = (message) => Object.assign(new Error(message), { refusal: true });
 const stable = (value) => value && typeof value === 'object'
@@ -120,7 +121,7 @@ export async function designerSession({ origin, email, password, fetchImpl = fet
     try { json = text ? JSON.parse(text) : null; } catch { json = null; }
     return { status: response.status, json, text };
   };
-  return { call, close: async () => { try { await call('POST', '/guard/logout'); } catch { /* best effort */ } } };
+  return { call, origin, fetchImpl, close: async () => { try { await call('POST', '/guard/logout'); } catch { /* best effort */ } } };
 }
 
 const ok = (response) => response.status >= 200 && response.status < 300;
@@ -414,8 +415,9 @@ export function semanticHashes(dir, files) {
   const out = {};
   for (const path of files) {
     const entity = /^widgets\/entities\/[^/]+\/[^/.]+$/.test(path), template = /^processor\/entities\/[^/]+\/template\/[^/]+\.json$/.test(path);
-    const manifest = path === 'widgets/manifest.json';
-    if (!entity && !template && !manifest) continue;
+    const manifest = path === 'widgets/manifest.json' || path === 'templates/manifest.json';
+    const document = /^templates\/entities\/[^/]+\/[^/]+$/.test(path);
+    if (!entity && !template && !manifest && !document) continue;
     let data;
     try { data = readJson(join(dir, ...path.split('/'))); } catch { continue; }
     if (!data || typeof data !== 'object') continue;
@@ -432,6 +434,8 @@ export function semanticHashes(dir, files) {
     }
     if (template && isFile(join(dir, ...path.replace(/\.json$/, '.ts').split('/')))) { const { scripts, ...rest } = data; data = rest; }
     if (template) data = { ...data, forms: (data.forms ?? []).map((form) => ({ ...form, widget: form?.widget ? { ...form.widget, version: null } : form?.widget })) };
+    // Each server fills its own defaults into a document template's variables: only code, type and list are the template's.
+    if (document) data = { name: data.__name, namespace: data.namespace, code: data.code, extension: data.extension, variables: variableShape(data.variables) };
     if (manifest) data = { ...data, entities: (data.entities ?? []).map(({ history, ...rest }) => rest) };
     out[path] = digest(data);
   }
