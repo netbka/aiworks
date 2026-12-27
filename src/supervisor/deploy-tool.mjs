@@ -333,6 +333,7 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     if (!(key in first)) writeFileSync(firstFile, JSON.stringify({ ...first, [key]: files }));
     const documents = Object.fromEntries(Object.values(exportedDocTemplates(out)).map(({ code: id, digest, history }) => [id, { digest, history }]));
     writeExport(key, { locked, widgets, files, semantic: back?.semantic ?? null, dir, raw, documents });
+    if (tier === 'dev2') rememberDocuments(documents);
   };
   // Per `${tier}:${code}`: the files of this run's last deploy and what its deploys changed on the server.
   const deploysFile = join(state, 'deploys.json');
@@ -615,11 +616,27 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
   const designerFile = join(state, 'designer.json');
   const readDesigner = () => { try { return JSON.parse(readFileSync(designerFile, 'utf8')); } catch { return {}; } };
   let designing = 0, verifying = 0;
-  // Per `${tier}:${template code}`, kept between runs: the digest the last transfer left there. What differs from it, and
-  // from the source's own history, was changed on the target.
+  // Kept between runs. Per `${tier}:${template code}`: the digest the last transfer left there. Per `seen:${template code}`:
+  // the digests the template had in the exports of DEV2, which tell a target no transfer is recorded for from one changed
+  // by hand. A file that cannot be read stops the call: read as empty, the next write would drop every other entry.
   const ledgerFile = config.docTemplateLedger ?? join(state, 'doc-template-ledger.json');
-  const readLedger = () => { try { return JSON.parse(readFileSync(ledgerFile, 'utf8')); } catch { return {}; } };
-  const writeLedger = (entries) => writeFileSync(ledgerFile, JSON.stringify({ ...readLedger(), ...entries }, null, 1));
+  const readLedger = () => {
+    if (!existsSync(ledgerFile)) return {};
+    try { return JSON.parse(readFileSync(ledgerFile, 'utf8')); } catch { throw refusal('The record of transferred document templates (doc-template-ledger.json) cannot be read: report it.'); }
+  };
+  const writeLedger = (entries) => {
+    const next = `${ledgerFile}.${process.pid}.tmp`;
+    writeFileSync(next, JSON.stringify({ ...readLedger(), ...entries }, null, 1));
+    renameSync(next, ledgerFile);
+  };
+  // An export never fails for the record: without it a transfer is refused, not wrong.
+  function rememberDocuments(documents) {
+    try {
+      const ledger = readLedger();
+      const fresh = Object.entries(documents).filter(([id, item]) => !ledger[`seen:${id}`]?.includes(item.digest));
+      if (fresh.length) writeLedger(Object.fromEntries(fresh.map(([id, item]) => [`seen:${id}`, [...(ledger[`seen:${id}`] ?? []), item.digest].slice(-50)])));
+    } catch { /* see above */ }
+  }
 
   /**
    * Publishes forms, screens and process templates of this run's export of the source server on the target the way the
@@ -683,8 +700,9 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     try {
       session = await designerSession({ origin: target.origin, email, password, fetchImpl });
       // Every template is checked and its file staged before the first write: a refusal leaves the target untouched.
+      const ledger = papers.length ? readLedger() : {};
       for (const item of papers) ready.push(await prepareDocTemplate(session, item, { target: targetExport.documents?.[item.code] ?? null,
-        known: readLedger()[`${tier}:${item.code}`] ?? null, settled: settledDocuments.includes(item.code) }));
+        known: ledger[`${tier}:${item.code}`] ?? null, seen: ledger[`seen:${item.code}`] ?? [], settled: settledDocuments.includes(item.code) }));
       let going = true;
       for (const item of sources) if (going) going = await one(item, 'widget', (note) => publishWidget(session, item, { comment, note }));
       for (const [at, item] of templates.entries()) if (going) going = await one(item, 'process', (note) => publishTemplate(session, item, { comment, forms: forms[at], note }));
@@ -697,7 +715,9 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
         }
         if (!going) for (const item of replaced.reverse()) {
           const back = await restoreDocTemplate(session, item).catch(() => false);
-          results.push({ object: item.label, kind: 'document template', status: 'failed', reason: back ? 'put back as it was: a template of this call was not replaced' : 'NOT put back: read it on the target; its file before the call is kept with the run' });
+          // In its own row: a template put back is not published, and those never begun stay in notAttempted.
+          const row = results.find((result) => result.object === item.label && result.kind === 'document template');
+          Object.assign(row, { status: 'failed', reason: `${row.reason ? `${row.reason}; ` : ''}${back ? 'put back as it was: a template of this call was not replaced' : 'NOT put back: read it on the target; its file before the call is kept with the run'}` });
         } else if (ready.length) writeLedger(Object.fromEntries(ready.map((item) => [`${tier}:${item.source.code}`, item.source.digest])));
       }
     } catch (error) {

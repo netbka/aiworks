@@ -37,7 +37,9 @@ function rig(t, target = OLD, source = NEW) {
   hold(target);
   const tools = createDeployTools({ scratch, state, runId: 'run-1', home: dir, node: process.execPath, elmaWorktree: dir, elmaTaskId: 'aiworks-deploy',
     packer: { command: [process.execPath, join(here, 'fixtures', 'fake-packer.mjs')], hostEnv: 'PACKER_HOST', tokenEnv: 'PACKER_TOKEN' } }, env, { fetchImpl: elma.fetch });
-  const exports = async () => { await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' }); await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' }); };
+  // A run before this one exported DEV2 when it held the older templates: they are DEV2's own, not a change by hand.
+  const earlier = async () => { hold(target, OLD); await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'earlier' }); hold(target); };
+  const exports = async ({ seen = true } = {}) => { if (seen) await earlier(); await tools.export_solution({ server: 'dev2', code: 'sample_solution', dir: 'source' }); await tools.export_solution({ server: 'test', code: 'sample_solution', dir: 'target' }); };
   const publish = (extra = {}) => tools.designer_publish({ server: 'test', source: 'dev2', code: 'sample_solution', dir: 'source', documents: [A, B], comment: 'W-553', ...extra });
   const texts = () => Object.values(elma.state.documents).map((item) => elma.state.files[item.hash]);
   const writes = () => elma.requests.filter((item) => item.method === 'PUT' && /doctemplates\/id-/.test(item.path)).length;
@@ -66,12 +68,39 @@ test('a template changed by hand on the target stops the call before any write; 
   const { state, exports, publish, texts, writes } = rig(t, byHand);
   await exports();
   const refused = await publish();
-  assert.match(JSON.stringify(refused), /Act: the template on the target was changed there/);
+  assert.match(JSON.stringify(refused), /Act: the template on the target holds content no recorded transfer or DEV2 export had/);
   assert.equal(writes(), 0);
   assert.deepEqual(texts(), ['old {$name}', 'by hand {$name}']);
   const digest = JSON.parse(readFileSync(join(state, 'exports.json'), 'utf8'))['test:sample_solution'].documents[B].digest;
-  writeFileSync(join(state, 'doc-template-ledger.json'), JSON.stringify({ [`test:${B}`]: digest }));
+  const ledger = join(state, 'doc-template-ledger.json'), kept = JSON.parse(readFileSync(ledger, 'utf8'));
+  writeFileSync(ledger, JSON.stringify({ ...kept, [`test:${B}`]: digest }));
   assert.equal((await publish()).readback, 'match');
+});
+
+test('a change by hand that added no version is refused, and so is DEV2 content put over a recorded transfer', async (t) => {
+  const { exports, publish, texts, writes } = rig(t, [OLD[0], { ...OLD[1], body: 'by hand {$name}' }]);
+  await exports();
+  assert.match(JSON.stringify(await publish()), /Act: the template on the target holds content no recorded/);
+  assert.equal(writes(), 0);
+  assert.equal((await publish({ settledDocuments: [B] })).readback, 'match');
+  assert.deepEqual(texts(), ['new {$name} {$director}', 'new act {$name}']);
+
+  const recorded = rig(t);
+  await recorded.exports();
+  const ledger = join(recorded.state, 'doc-template-ledger.json');
+  writeFileSync(ledger, JSON.stringify({ ...JSON.parse(readFileSync(ledger, 'utf8')), [`test:${B}`]: 'what the last transfer left' }));
+  assert.match(JSON.stringify(await recorded.publish()), /Act: the template on the target was changed there/);
+  writeFileSync(ledger, '{ torn');
+  assert.match(JSON.stringify(await recorded.publish()), /cannot be read/);
+  assert.equal(recorded.writes(), 0);
+  assert.equal(readFileSync(ledger, 'utf8'), '{ torn');
+});
+
+test('without a record of the target\'s content nothing is replaced', async (t) => {
+  const { exports, publish, writes } = rig(t);
+  await exports({ seen: false });
+  assert.match(JSON.stringify(await publish()), /holds content no recorded/);
+  assert.equal(writes(), 0);
 });
 
 test('when one template is not replaced, the one replaced before it is put back', async (t) => {
@@ -81,6 +110,7 @@ test('when one template is not replaced, the one replaced before it is put back'
   const result = await publish();
   assert.equal(result.readback, 'not proved');
   assert.match(JSON.stringify(result), /put back as it was/);
+  assert.deepEqual(result.results.map((item) => item.status), ['failed', 'failed']);
   assert.deepEqual(texts(), ['old {$name}', 'old act {$name}']);
 });
 
