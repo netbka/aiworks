@@ -86,17 +86,20 @@ async function read(session, id) {
 
 /**
  * Reads the target's template and stages the source's file, writing nothing the target uses. `target` is the template in
- * this run's export of the target; `known`, the digest the last transfer left there. A target changed by hand is refused:
- * its last version is not in the source's history, and it is not what the last transfer left.
+ * this run's export of the target; `known`, the digest the last transfer left there; `seen`, the digests this template had
+ * in the exports of DEV2. Only the content decides: a server can change a template and add no version, so equal version
+ * marks prove nothing. The target is replaced when it holds what the last transfer left or, before the first recorded
+ * transfer, content DEV2 had; `settled` allows any other.
  */
-export async function prepareDocTemplate(session, source, { target, known = null, settled = false }) {
+export async function prepareDocTemplate(session, source, { target, known = null, seen = [], settled = false }) {
   const label = `${source.namespace}/${source.name}`;
   const before = await live(session, source);
-  if (before.digest === source.digest && before.value.__name === source.name) return { source, label, before, same: true };
+  const alike = before.digest === source.digest;
+  if (alike && before.value.__name === source.name && before.fileName === source.fileName) return { source, label, before, same: true };
   if (!target || target.digest !== before.digest) throw refusal(`${label}: the target's template is not the one in this run's export of the target: export it again.`);
-  const inSource = target.history.length > 0 && source.history.includes(target.history.at(-1));
-  if (!inSource && known !== before.digest && !settled) {
-    throw refusal(`${label}: the template on the target was changed there, not by a transfer (file ${before.fileName}, last version ${target.history.at(-1) ?? 'unknown'}). It is not replaced: report the difference.`);
+  if (!alike && !settled && !(known ? known === before.digest : seen.includes(before.digest))) {
+    const why = known ? 'was changed there, not by a transfer' : 'holds content no recorded transfer or DEV2 export had: it may have been changed there';
+    throw refusal(`${label}: the template on the target ${why} (file ${before.fileName}, last version ${target.history.at(-1) ?? 'unknown'}). It is not replaced: report the difference.`);
   }
   const bytes = readFileSync(source.path), extension = extname(source.fileName).slice(1).toLowerCase();
   if (!bytes.length || bytes.length > MAX_BYTES || sha256(bytes) !== source.sha256) throw refusal(`${label}: the source file is empty, too large or changed.`);
@@ -106,7 +109,9 @@ export async function prepareDocTemplate(session, source, { target, known = null
   if (!ok(parsed)) throw refusal(`${label}: the target could not read the file (HTTP ${parsed.status}).`);
   if (parsed.json?.templateError) throw refusal(`${label}: an error in the template text: ${String(parsed.json.templateError.location ?? 'place not named').slice(0, 200)}.`);
   const types = new Map(source.variables.map((item) => [item.code, item]));
-  const untyped = Object.keys(parsed.json?.variables ?? {}).map((code) => code.replace(/^\$/, '')).filter((code) => !types.has(code) || types.get(code).type === 'JSON');
+  // JSON is what the server gives a variable nobody chose a type for; one the target already holds so is no change.
+  const kept = new Set((before.value.variables ?? []).filter((item) => item.type === 'JSON').map((item) => item.code));
+  const untyped = Object.keys(parsed.json?.variables ?? {}).map((code) => code.replace(/^\$/, '')).filter((code) => !types.has(code) || (types.get(code).type === 'JSON' && !kept.has(code)));
   if (untyped.length) throw refusal(`${label}: the source holds no type for ${untyped.slice(0, 10).join(', ')}. Choose it on the source server and export again.`);
   return { source, label, before, hash, same: false };
 }
@@ -121,8 +126,11 @@ export async function replaceDocTemplate(session, prepared, { backupDir, note = 
   if (same) return { ...base, status: 'same' };
   if ((await read(session, before.id)).digest !== before.digest) throw refusal(`${label}: the template changed while the call ran.`);
   mkdirSync(backupDir, { recursive: true });
-  writeFileSync(join(backupDir, `${source.code}${extname(before.fileName)}`), before.bytes);
-  writeFileSync(join(backupDir, `${source.code}.json`), JSON.stringify({ id: before.id, name: before.value.__name, fileName: basename(before.fileName), sha256: before.sha256, variables: before.value.variables ?? [] }, null, 1));
+  // The first copy of the run is the one to go back to: a later replacement gets a number.
+  let copy = source.code;
+  for (let at = 2; existsSync(join(backupDir, `${copy}.json`)); at += 1) copy = `${source.code}.${at}`;
+  writeFileSync(join(backupDir, `${copy}${extname(before.fileName)}`), before.bytes);
+  writeFileSync(join(backupDir, `${copy}.json`), JSON.stringify({ id: before.id, name: before.value.__name, fileName: basename(before.fileName), sha256: before.sha256, variables: before.value.variables ?? [] }, null, 1));
   note.writing = true;
   const saved = await put(session, before.id, { name: source.name, fileName: source.fileName, hash, variables: source.variables });
   const after = await read(session, before.id);
