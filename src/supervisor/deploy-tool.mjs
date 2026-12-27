@@ -21,6 +21,8 @@ import { ALLOW_PROD, cutSecrets, DEPLOY_ENV_KEY, hostOrigin, secretsOf } from '.
 import { designerSession, objectName, pinProblems, publishTemplate, publishWidget, semanticHashes, sourceTemplate, sourceWidget, templateForms,
   templatePaths, widgetPaths } from './designer-publish.mjs';
 
+import { docTemplatePaths, exportedDocTemplates, prepareDocTemplate, replaceDocTemplate, restoreDocTemplate } from './doc-templates.mjs';
+
 export const DEPLOY_SERVER = 'aiworks_deploy';
 export const DEPLOY_TOOLS = ['export_solution', 'unpack', 'pack', 'list_files', 'read_file', 'write_file', 'copy', 'compare', 'deploy', 'designer_publish', 'verify_transfer'];
 const SCRIPT = fileURLToPath(import.meta.url);
@@ -83,6 +85,7 @@ export function deployToolPrompt(spec, available) {
     'The tools hold the server credentials; you never see or need them. Every export and deploy is recorded. In the report name each deploy: server, Solution, archive sha256, exit code and the command\'s result lines. ' +
     'After the last change of a Solution call verify_transfer with every file or folder of it that the packet transfers: the program takes a fresh export of the target and compares it with the source, so do not export and compare again yourself. Put its result in the report. ' +
     'A Solution the target holds as its author (its export says settings.locked: false) takes no changed form or process by deploy: deploy the rest (fields, new objects), then publish the changed and new forms, screens and widgets, and after them the processes, with designer_publish from the source export folder; it pins each process\'s forms to the target\'s own versions. ' +
+    'A changed document template (.docx, under templates/) goes the same way: name it in documents of the designer_publish call that publishes the process filling it. A template changed by hand on the target is refused: report it. ' +
     'Exit code 0 is not acceptance: check the change on the pages afterwards.\n';
 }
 
@@ -95,7 +98,7 @@ export function deployToolServer({ runDir, settings, runId, home }) {
   mkdirSync(scratch, { recursive: true });
   mkdirSync(state, { recursive: true });
   const file = join(runDir, 'deploy-tool.json');
-  writeFileSync(file, JSON.stringify({ ...settings, scratch, state, runId, home, node: process.execPath }, null, 2));
+  writeFileSync(file, JSON.stringify({ ...settings, scratch, state, runId, home, node: process.execPath, docTemplateLedger: join(dirname(dirname(runDir)), 'doc-template-ledger.json') }, null, 2));
   return { command: process.execPath, args: [SCRIPT, file] };
 }
 
@@ -328,7 +331,8 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     const widgets = files && Object.fromEntries(Object.entries(files).filter(([path]) => path.startsWith('widgets/')));
     const key = `${tier}:${code}`, first = readFirst();
     if (!(key in first)) writeFileSync(firstFile, JSON.stringify({ ...first, [key]: files }));
-    writeExport(key, { locked, widgets, files, semantic: back?.semantic ?? null, dir, raw });
+    const documents = Object.fromEntries(Object.values(exportedDocTemplates(out)).map(({ code: id, digest, history }) => [id, { digest, history }]));
+    writeExport(key, { locked, widgets, files, semantic: back?.semantic ?? null, dir, raw, documents });
   };
   // Per `${tier}:${code}`: the files of this run's last deploy and what its deploys changed on the server.
   const deploysFile = join(state, 'deploys.json');
@@ -611,13 +615,18 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
   const designerFile = join(state, 'designer.json');
   const readDesigner = () => { try { return JSON.parse(readFileSync(designerFile, 'utf8')); } catch { return {}; } };
   let designing = 0, verifying = 0;
+  // Per `${tier}:${template code}`, kept between runs: the digest the last transfer left there. What differs from it, and
+  // from the source's own history, was changed on the target.
+  const ledgerFile = config.docTemplateLedger ?? join(state, 'doc-template-ledger.json');
+  const readLedger = () => { try { return JSON.parse(readFileSync(ledgerFile, 'utf8')); } catch { return {}; } };
+  const writeLedger = (entries) => writeFileSync(ledgerFile, JSON.stringify({ ...readLedger(), ...entries }, null, 1));
 
   /**
    * Publishes forms, screens and process templates of this run's export of the source server on the target the way the
    * Designer does (designer-publish.mjs), signed in as the target's administrator. Widgets first, then processes; the
    * first failure stops the call and is named. The source folder must be exactly as export_solution wrote it.
    */
-  async function designerPublish({ server: tier, source: from, code, dir, widgets = [], processes = [], comment }) {
+  async function designerPublish({ server: tier, source: from, code, dir, widgets = [], processes = [], documents = [], settledDocuments = [], comment }) {
     if (!['test', 'prod'].includes(tier)) throw refusal('server is test or prod.');
     if (!['dev2', 'test'].includes(from) || from === tier) throw refusal('source is another server: dev2 or test.');
     if (!CODE.test(code ?? '')) throw refusal('code is a Solution code: letters, digits and _.');
@@ -625,7 +634,7 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     if (typeof comment !== 'string' || !comment.trim() || comment.length > 500) throw refusal('comment is the version comment: 1 to 500 characters.');
     const names = (list, kind) => list.map((item) => objectName(item) ?? (() => { throw refusal(`${kind} are namespace/code, like contract_management.contracts/create_form.`); })());
     const widgetNames = names(widgets, 'widgets'), processNames = names(processes, 'processes');
-    if (!widgetNames.length && !processNames.length) throw refusal('Name at least one widget or process.');
+    if (!widgetNames.length && !processNames.length && !documents.length) throw refusal('Name at least one widget, process or document template.');
     const recorded = readExports()[`${from}:${code}`];
     if (!recorded?.raw || recorded.dir !== dir) throw refusal(`Export ${code} from ${from} into ${dir} with export_solution first: only that export is published.`);
     const folder = confined(scratch, dir);
@@ -635,6 +644,9 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     const sources = widgetNames.map((name) => sourceWidget(folder, name) ?? (() => { throw refusal(`${name.namespace}/${name.code} is not a widget of the ${from} export.`); })());
     const templates = processNames.map((name) => sourceTemplate(folder, name) ?? (() => { throw refusal(`${name.namespace}/${name.code} is not a process of the ${from} export.`); })());
     const forms = templates.map((item) => templateForms(folder, item));
+    const held = exportedDocTemplates(folder);
+    const papers = [...new Set(documents)].map((id) => held[id] ?? (() => { throw refusal(`${id} is not a document template of the ${from} export: documents are the file names under templates/entities/<namespace>/.`); })());
+    const total = sources.length + templates.length + papers.length;
     const key = `${tier}:${code}`, first = readFirst()[key] ?? null, targetExport = readExports()[key] ?? null;
     // Only on the Solution's author, and only measured: the target exported before this call, so verify_transfer can tell
     // what the writes changed.
@@ -652,15 +664,16 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     const record = readDesigner();
     record[key] = { before: record[key]?.before ?? first, paths: record[key]?.paths ?? [], attempted: record[key]?.attempted ?? [] };
     writeFileSync(designerFile, JSON.stringify(record));
-    const id = started({ tool: 'designer_publish', server: tier, origin: target.origin, code, objects: sources.length + templates.length });
+    const id = started({ tool: 'designer_publish', server: tier, origin: target.origin, code, objects: total });
     const results = [], wrote = [];
-    let session = null;
+    let session = null, ready = [];
+    const good = (item) => item.status === 'same' || (item.status === 'published' && item.readback === 'match');
     // One object: a throw keeps its name and the version before it, and whether a write may have reached the target.
     const one = async (item, kind, publish) => {
       const note = {};
       let result;
       try { result = await publish(note); } catch (error) {
-        result = { object: `${item.namespace}/${item.code}`, kind, status: 'failed', before: note.before ?? null,
+        result = { object: `${item.namespace}/${papers.includes(item) ? item.name : item.code}`, kind, status: 'failed', before: note.before ?? null,
           reason: `${error?.refusal ? error.message : `the call failed: ${String(error?.message ?? error).slice(0, 300)}`}${note.writing ? '; a write may have reached the target: read it in the Designer' : ''}` };
       }
       if (note.writing) wrote.push(item);
@@ -669,33 +682,47 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
     };
     try {
       session = await designerSession({ origin: target.origin, email, password, fetchImpl });
+      // Every template is checked and its file staged before the first write: a refusal leaves the target untouched.
+      for (const item of papers) ready.push(await prepareDocTemplate(session, item, { target: targetExport.documents?.[item.code] ?? null,
+        known: readLedger()[`${tier}:${item.code}`] ?? null, settled: settledDocuments.includes(item.code) }));
       let going = true;
       for (const item of sources) if (going) going = await one(item, 'widget', (note) => publishWidget(session, item, { comment, note }));
       for (const [at, item] of templates.entries()) if (going) going = await one(item, 'process', (note) => publishTemplate(session, item, { comment, forms: forms[at], note }));
+      // Right after the processes that fill them, and only when every one of those was published.
+      if (going && results.every(good)) {
+        const replaced = [];
+        for (const item of ready) {
+          if (!going) break;
+          going = await one(item.source, 'document template', async (note) => { try { return await replaceDocTemplate(session, item, { backupDir: join(state, 'doc-templates', tier), note }); } finally { if (note.writing) replaced.push(item); } }) && good(results.at(-1));
+        }
+        if (!going) for (const item of replaced.reverse()) {
+          const back = await restoreDocTemplate(session, item).catch(() => false);
+          results.push({ object: item.label, kind: 'document template', status: 'failed', reason: back ? 'put back as it was: a template of this call was not replaced' : 'NOT put back: read it on the target; its file before the call is kept with the run' });
+        } else if (ready.length) writeLedger(Object.fromEntries(ready.map((item) => [`${tier}:${item.source.code}`, item.source.digest])));
+      }
     } catch (error) {
       results.push({ status: 'failed', reason: error?.refusal ? error.message : `the call failed: ${String(error?.message ?? error).slice(0, 300)}` });
     } finally {
       await session?.close().catch(() => null);
       release();
       designing -= 1;
-      const good = (item) => item.status === 'same' || (item.status === 'published' && item.readback === 'match');
-      const named = (list) => list.map((item) => `${item.namespace}/${item.code}`);
+      const named = (list) => list.map((item) => `${item.namespace}/${papers.includes(item) ? item.name : item.code}`);
       const done = new Set(results.filter(good).map((item) => item.object));
-      const pathsOf = (item) => sources.includes(item) ? [...widgetPaths(item), 'widgets/manifest.json'] : templatePaths(item);
+      const pathsOf = (item) => papers.includes(item) ? [...docTemplatePaths(item), 'templates/manifest.json'] : sources.includes(item) ? [...widgetPaths(item), 'widgets/manifest.json'] : templatePaths(item);
       // What verify_transfer compares as the Designer leaves it (see semanticHashes), whatever later calls add; and what a
       // call began to write, which it always checks.
       const all = readDesigner();
-      all[key].paths = [...new Set([...all[key].paths, ...[...sources, ...templates].filter((item) => done.has(named([item])[0])).flatMap(pathsOf)])].sort();
-      all[key].attempted = [...new Set([...all[key].attempted, ...wrote.flatMap(pathsOf).filter((path) => path !== 'widgets/manifest.json')])].sort();
+      all[key].paths = [...new Set([...all[key].paths, ...[...sources, ...templates, ...papers].filter((item) => done.has(named([item])[0])).flatMap(pathsOf)])].sort();
+      all[key].attempted = [...new Set([...all[key].attempted, ...wrote.flatMap(pathsOf).filter((path) => !isManifest(path))])].sort();
       writeFileSync(designerFile, JSON.stringify(all));
-      const readback = results.length === sources.length + templates.length && results.every(good) ? 'match' : results.some((item) => item.status === 'failed') ? 'failed' : 'differs';
+      const readback = results.length === total && results.every(good) ? 'match' : results.some((item) => item.status === 'failed') ? 'failed' : 'differs';
       event({ id, phase: 'end', tool: 'designer_publish', server: tier, origin: target.origin, code, readback,
         published: results.filter((item) => item.status === 'published').length, same: results.filter((item) => item.status === 'same').length,
         failed: results.filter((item) => item.status === 'failed').length });
     }
-    const readback = results.length === sources.length + templates.length && results.every((item) => item.status === 'same' || (item.status === 'published' && item.readback === 'match'));
+    const readback = results.length === total && results.every((item) => item.status === 'same' || (item.status === 'published' && item.readback === 'match'));
     return JSON.parse(cut(JSON.stringify({ server: tier, source: from, code, readback: readback ? 'match' : 'not proved', results,
-      ...(results.length < sources.length + templates.length ? { notAttempted: [...widgets, ...processes].slice(results.length) } : {}),
+      ...(results.length < total ? { notAttempted: [...widgets, ...processes, ...documents].slice(results.length) } : {}),
       note: 'Rollback: each result names the version before; restore it in the Designer\'s history. After the last write call verify_transfer.' })));
   }
 
@@ -744,7 +771,7 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
       const bases = [...(sent ? [sent.before] : []), ...(design ? [design.before] : [])];
       const before = bases.length && bases.every(Boolean) ? bases[0] : null;
       // What designer_publish wrote is always checked; the manifest only when asked or changed, as for a deploy.
-      const written = [...new Set([...asked, ...[...designed].filter((path) => path !== 'widgets/manifest.json'), ...(design?.attempted ?? []), ...(before ? differing(now, before) : [])])];
+      const written = [...new Set([...asked, ...[...designed].filter((path) => !isManifest(path)), ...(design?.attempted ?? []), ...(before ? differing(now, before) : [])])];
       // Each task form of a checked process is checked with it, as the Designer leaves it: a pin names a version by number,
       // and the number alone does not say that the form there is the source's.
       const formPaths = new Set(written.filter((path) => /^processor\/entities\/[^/]+\/template\/[^/]+\.json$/.test(path) && now[path]).flatMap((path) => {
@@ -878,7 +905,7 @@ const DESCRIPTIONS = {
   copy: 'Copy a file or folder of the scratch folder to another place in it, replacing what is there.',
   compare: 'Compare two folders (names of the changed files and of those only in one) or two text files (changed lines) of the scratch folder. Use it instead of reading both.',
   deploy: 'Import an archive this run packed (by its name) into the test or prod server through the platform\'s own `elma-dev deploy`, which proves the server and takes a rollback snapshot first. Every call is recorded.',
-  designer_publish: 'Publish forms, screens and process templates of this run\'s export of the source server on the test or prod server the way the Designer does, signed in as its administrator: for a Solution the target holds as its author (settings.locked: false), where the import refuses or skips a changed form and an imported process keeps the source\'s form version numbers. Widgets (namespace/code) are compiled on the target, locked, published and read back; then each process is saved as a draft and published, as the Designer does (the target builds the code a process runs only from a draft, also when the source already equals the target\'s), with every form pinned to the version the target holds, after its forms were checked to equal the source\'s. A process the target does not hold yet comes by deploy first. Every call is recorded.',
+  designer_publish: 'Publish forms, screens and process templates of this run\'s export of the source server on the test or prod server the way the Designer does, signed in as its administrator: for a Solution the target holds as its author (settings.locked: false), where the import refuses or skips a changed form and an imported process keeps the source\'s form version numbers. Widgets (namespace/code) are compiled on the target, locked, published and read back; then each process is saved as a draft and published, as the Designer does (the target builds the code a process runs only from a draft, also when the source already equals the target\'s), with every form pinned to the version the target holds, after its forms were checked to equal the source\'s. A process the target does not hold yet comes by deploy first. documents are document templates (the file names under templates/entities/<namespace>/ of the source export): each is checked before the first write, replaced with its file and variable types right after the processes, read back, and put back when one fails; one changed by hand on the target is refused, unless settledDocuments names it, which you do only when the packet says that change may be replaced. Every call is recorded.',
   verify_transfer: 'After the transfer: take a fresh export of the test or prod server and compare the given files or folders of the Solution, and everything this run deployed, with this run\'s export of the source server. Call it last, once per Solution.',
 };
 
@@ -899,7 +926,8 @@ async function serve(configFile) {
     compare: z.strictObject({ a: rel, b: rel }),
     deploy: z.strictObject({ server: z.enum(['test', 'prod']), archive: rel }),
     designer_publish: z.strictObject({ server: z.enum(['test', 'prod']), source: z.enum(['dev2', 'test']), code: z.string().regex(CODE), dir: rel,
-      widgets: z.array(z.string().min(3).max(200)).max(100).optional(), processes: z.array(z.string().min(3).max(200)).max(50).optional(), comment: z.string().min(1).max(500) }),
+      widgets: z.array(z.string().min(3).max(200)).max(100).optional(), processes: z.array(z.string().min(3).max(200)).max(50).optional(),
+      documents: z.array(z.string().uuid()).max(50).optional(), settledDocuments: z.array(z.string().uuid()).max(50).optional(), comment: z.string().min(1).max(500) }),
     verify_transfer: z.strictObject({ server: z.enum(['test', 'prod']), source: z.enum(['dev2', 'test', 'prod']), code: z.string().regex(CODE), paths: z.array(rel).min(1).max(200) }),
   };
   const create = () => {
