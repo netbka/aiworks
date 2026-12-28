@@ -284,6 +284,12 @@ export async function publishWidget(session, source, { comment, note = {} }) {
 
 const PARTS = ['process', 'context', 'scripts', 'settings', 'manualRun', 'hideInList'];
 const parts = (template) => Object.fromEntries(PARTS.map((key) => [key, template[key] ?? null]));
+// Wiki W-553 (28.12.2026): a variable the source deleted is stamped by the target when it stores the deletion (when and by
+// whom). The stamps are the server's own, so what two servers hold is compared without them; what is sent is not changed.
+const STAMPS = ['__deletedAt', '__deletedBy'];
+const unstamped = (context) => Array.isArray(context) ? context.map((field) => field && typeof field === 'object'
+  ? Object.fromEntries(Object.entries(field).filter(([key]) => !STAMPS.includes(key))) : field) : context;
+const partsDigest = (template) => { const held = parts(template); return digest({ ...held, context: unstamped(held.context) }); };
 /** Comments are left out first: a new process carries only a commented-out sample, and nothing is built from it. */
 const hasFunctions = (source) => typeof source === 'string'
   && /\bfunction\b|=>/.test(source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1'));
@@ -369,8 +375,8 @@ export async function publishTemplate(session, source, { comment, forms: sources
     for (const next of bodies) {
       const saved = await session.call('PUT', `/api/bpm/templates/${id}`, { draft: true, ...next }, { 'Lock-Hash': hash });
       if (!ok(saved)) return { ...saved, stage: 'draft' };
-      const wanted = digest(parts(next));
-      if (!await read((now) => now?.draft === true && digest(parts(now)) === wanted)) return { status: 0, text: '', stage: 'unseen' };
+      const wanted = partsDigest(next);
+      if (!await read((now) => now?.draft === true && partsDigest(now) === wanted)) return { status: 0, text: '', stage: 'unseen' };
       response = await session.call('PUT', `/api/bpm/templates/${id}`, { draft: false, ...next, comment, protocol: { version: 1 } }, { 'Lock-Hash': hash });
       if (!ok(response)) return response;
       // The publication is answered with 202 too: read it back once the target shows it published.
@@ -394,7 +400,7 @@ export async function publishTemplate(session, source, { comment, forms: sources
   if (!ok(held.response)) return failed(name, 'process', `publishing it failed (${brief(held.response)}); ${left}${released}`, { before: current.version });
   const now = after?.json;
   const published = Number.isInteger(now?.version) ? await session.call('GET', `/api/bpm/templates/public/${id}/${now.version}`) : null;
-  const same = (template) => Boolean(template) && digest(parts(template)) === digest(parts(body)) && digest(pins(template.forms)) === digest(pins(forms));
+  const same = (template) => Boolean(template) && partsDigest(template) === partsDigest(body) && digest(pins(template.forms)) === digest(pins(forms));
   const readback = held.unlocked && after?.status === 200 && now?.draft === false && now.version > current.version && same(now) && published?.status === 200 && same(published.json);
   return { object: `${name.namespace}/${name.code}`, kind: 'process', status: 'published', before: current.version, version: now?.version ?? null,
     pins: pins(forms), readback: readback ? 'match' : 'differs', ...(held.unlocked ? {} : { reason: NOT_RELEASED }) };
@@ -429,9 +435,9 @@ export async function pinProblems(session, names) {
 /**
  * Hashes of an exported Solution's files as a Designer publication leaves them comparable with the source: a widget's
  * entity file without `runtime` (each server compiles its own), `version` and the copy of its scripts; a process template
- * without its forms' pinned versions (each server numbers its own; verify_transfer checks them on the target) and the copy
- * of its scripts; the widget manifest without history marks. The scripts themselves are the `.ts` files beside them,
- * compared as they are. Path -> sha256; a file that is not JSON is left out (it is then compared as it is).
+ * without its forms' pinned versions (each server numbers its own; verify_transfer checks them on the target), the stamps
+ * of its deleted variables and the copy of its scripts; the widget manifest without history marks. The scripts themselves
+ * are the `.ts` files beside them, compared as they are. Path -> sha256; a file that is not JSON is left out (it is then compared as it is).
  */
 export function semanticHashes(dir, files) {
   const out = {};
@@ -455,7 +461,7 @@ export function semanticHashes(dir, files) {
       }
     }
     if (template && isFile(join(dir, ...path.replace(/\.json$/, '.ts').split('/')))) { const { scripts, ...rest } = data; data = rest; }
-    if (template) data = { ...data, forms: (data.forms ?? []).map((form) => ({ ...form, widget: form?.widget ? { ...form.widget, version: null } : form?.widget })) };
+    if (template) data = { ...data, ...(data.context === undefined ? {} : { context: unstamped(data.context) }), forms: (data.forms ?? []).map((form) => ({ ...form, widget: form?.widget ? { ...form.widget, version: null } : form?.widget })) };
     // Each server fills its own defaults into a document template's variables: only code, type and list are the template's.
     if (document) data = { name: data.__name, namespace: data.namespace, code: data.code, extension: data.extension, variables: variableShape(data.variables) };
     if (manifest) data = { ...data, entities: (data.entities ?? []).map(({ history, ...rest }) => rest) };
