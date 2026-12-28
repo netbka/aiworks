@@ -1,5 +1,7 @@
 # AIWorks delivery supervisor
 
+[Connect a private farm](setup/PORTAL.md) from the farm operator’s terminal. This optional client runs separately from the supervisor and the local dashboard.
+
 Work-state authority: [example-org/aiworks#2](https://github.com/example-org/aiworks/issues/2). This runbook covers durable campaign state, controller ownership, bounded workers, independent verification, restart recovery, merging and automatic project deployment. GitHub webhooks and further owner-notification recovery remain open ([example-org/aiworks#1](https://github.com/example-org/aiworks/issues/1)). The project deploy adapter is connected (section 12); real installation and destination evidence belong to each operator's private records.
 
 The supervisor applies the portfolio [CONTINUATION.md](https://github.com/example-org/governance/blob/main/docs/CONTINUATION.md) contract and this repository's [WORKER_CONTEXT_LIFECYCLE.md](WORKER_CONTEXT_LIFECYCLE.md). It does not redefine them. It reuses the C0 helpers in `scripts/lib/worker-context.mjs` (`validatePacket`, `packetDigest`, `planContext`, `acceptsLease`) and keeps no second packet or lease model.
