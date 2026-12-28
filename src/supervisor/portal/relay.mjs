@@ -4,7 +4,7 @@ import WebSocket from 'ws';
 import { command, snapshot } from './control.mjs';
 import { pairing } from './operator.mjs';
 
-const LIMIT = 2 * 1024 * 1024;
+const LIMIT = 1024 * 1024;
 function encode(value) {
   const data = JSON.stringify(value);
   if (Buffer.byteLength(data) > LIMIT) throw new Error('Portal frame too large.');

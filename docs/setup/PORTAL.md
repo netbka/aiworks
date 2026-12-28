@@ -21,7 +21,7 @@ Replace angle-bracket placeholders before running commands. Keep the connector r
 
 ## Share one project
 
-Use a repository name or a local project ID with a running or paused goal. Only shared projects appear. The alias is public to permitted people, so keep it free of customer details. The portal gets counts by state using opaque task IDs, versions and timestamps for active and paused goals. It receives no task titles, source, logs or reports.
+Use a repository name or a local project ID with a running or paused goal. Only shared projects appear. The alias is public to permitted people, so keep it free of customer details. The portal gets counts by state using opaque task IDs, versions and timestamps for active and paused goals. It receives no task titles, source, logs or reports. If the full snapshot exceeds 1 MiB or a project has over 2,000 tasks, the connector stops without sending a partial snapshot. Reduce sharing before reconnecting.
 
 In **People → Project access**, the owner selects **No access**, **View only** or **Manage** for each person and project. Management also requires explicit farm-side permission. Verify the person’s ID next to their name in **People**. The ID identifies the account and is not a login credential. Use the same procedure for the owner to control their own project. A role in the company is insufficient.
 
