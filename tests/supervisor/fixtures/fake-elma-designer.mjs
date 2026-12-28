@@ -124,9 +124,9 @@ export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw
         if (!lockFor(item.__id, headers['Lock-Hash'])) return json(409, { error: 'lock' });
         for (const key of ['process', 'context', 'scripts', 'settings', 'manualRun', 'hideInList', 'forms']) item[key] = clone(body[key]);
         // Like the platform, it builds the code a process runs (`runtime`) only from a saved draft: a publication straight
-        // from the published state keeps the old code (aiworks#92).
+        // from the published state keeps the old code (aiworks#92), and so does a script equal to the published one (aiworks#99).
         if (body.draft === true) { item.draft = true; item.built = item.scripts; return json(202, { version: item.version }); }
-        if (item.draft) item.runtime = item.built;
+        if (item.draft && item.built !== state.published[`${item.__id}/${item.version}`]?.scripts) item.runtime = item.built;
         item.draft = false;
         item.version += 1;
         state.mutate?.('process', `${item.namespace}/${item.code}`, item);
