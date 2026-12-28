@@ -37,6 +37,7 @@ import { destinationState, RELEASE_STOP, REVIEW_ONLY, releaseNarrowings, resolve
 import { modelPreferences, setRoleModelPreference, clearRoleModelPreferences, configuredAccounts, addDashboardAccount, removeDashboardAccount, exportDashboardAccounts, importDashboardAccounts } from './accounts.mjs';
 
 const USAGE = `Usage: node src/supervisor/cli.mjs <command> [--data <dir>] [--governance <governance-checkout>] ...
+  portal <action>                       pair, approve, share, allow, disallow, unshare, connect, status or revoke (see docs/setup/PORTAL.md)
   serve                                 run the controller loop (exits cleanly when <data>/STOP exists)
   keep                                  OS-supervision helper: run serve and restart it after any exit until STOP
   docker-gate                           run the Docker gate (serve starts it): one machine-wide limit on Docker stacks
@@ -229,8 +230,14 @@ try {
   // A conflicting shell default is evidence of an ambiguous status target, never a reason to create a store.
   const environmentData = process.env.AIWORKS_DATA;
   const canonical = (path) => existsSync(path) ? realpathSync(path) : resolve(path);
-  if (command === 'status' && explicitData && environmentData && canonical(explicitData) !== canonical(environmentData)) {
+  if (['status', 'portal'].includes(command) && explicitData && environmentData && canonical(explicitData) !== canonical(environmentData)) {
     throw new CampaignError('DATA_DIR_MISMATCH', '--data differs from AIWORKS_DATA; confirm the installed task path and unset or correct the stale value');
+  }
+  if (command === 'portal') {
+    const { portalCommand } = await import('./portal/operator.mjs');
+    await portalCommand(dataDir, rest, print);
+    await new Promise(done => process.stdout.write('', done));
+    process.exit(0);
   }
   // Only `work-list import --apply` writes the work list and only `trusted-main anchor` the main ledger; the other
   // work-list and trusted-main commands read.

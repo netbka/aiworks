@@ -1,0 +1,143 @@
+// Local operator commands. The relay is a separate process, never part of serve or the dashboard.
+import { generateKeyPairSync, randomUUID } from 'node:crypto';
+import { readFileSync, existsSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { parseArgs } from 'node:util';
+import { tokenStoreFrom } from '../token-store.mjs';
+import { projectKey } from '../project-settings.mjs';
+import { Store } from '../store.mjs';
+import { goalControls } from '../../dashboard/supervisor.mjs';
+
+class Refusal extends Error {}
+function check(ok, reason = 'Invalid portal command or parameters.') {
+  if (!ok) throw new Refusal(reason);
+}
+
+export function openPortal(dir) {
+  const db = new DatabaseSync(join(dir, 'portal.db'));
+  db.exec(`PRAGMA busy_timeout=5000;
+    CREATE TABLE IF NOT EXISTS link (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS receipts (
+      farm TEXT, id TEXT, digest TEXT, person TEXT, project TEXT, kind TEXT, at TEXT, request TEXT, reason TEXT,
+      PRIMARY KEY(farm,id));`);
+  return db;
+}
+
+export const pairing = db => JSON.parse(db.prepare('SELECT data FROM link').get()?.data ?? 'null');
+function save(db, value) {
+  db.prepare('INSERT OR REPLACE INTO link VALUES(1,?)').run(JSON.stringify(value));
+}
+
+function origin(value) {
+  check(typeof value === 'string' && /^https:\/\/[a-z0-9.\[\]:-]+\/?$/i.test(value), 'Use an HTTPS origin without a path.');
+  return new URL(value).origin;
+}
+const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
+const label = name => typeof name === 'string' && /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,79}$/u.test(name) && name.trim() === name;
+
+async function pair(db, keys, args) {
+  check(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'Certificate verification must be enabled.');
+  const portal = origin(args.portal);
+  const name = args.name ?? 'Farm ' + randomUUID().slice(0, 8);
+  check(label(name), 'Choose a short public farm name.');
+  const code = (args.code ?? readFileSync(0, 'utf8')).trim().replaceAll('-', '').toUpperCase();
+  check(/^[0-9A-HJKMNP-TV-Z]{16}$/.test(code), 'Invalid pairing code.');
+  const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const ref = 'aiworks-farm:' + randomUUID();
+  const pem = publicKey.export({ type: 'spki', format: 'pem' });
+  let reply;
+  try {
+    const response = await fetch(portal + '/api/farm/pair', {
+      method: 'POST', headers: { 'content-type': 'application/json' }, redirect: 'error',
+      signal: AbortSignal.timeout(10000), body: JSON.stringify({ code, publicKey: pem, name }),
+    });
+    if ([400, 410].includes(response.status)) throw new Refusal('Pairing refused. Check for an invalid, expired or used code.');
+    check(response.status === 201, 'Pairing refused. Check the portal before trying again.');
+    const chunks = [];
+    let size = 0;
+    for await (const part of response.body) {
+      if ((size += part.length) > 4096) throw new Error();
+      chunks.push(part);
+    }
+    reply = JSON.parse(Buffer.concat(chunks));
+    if (!uuid(reply?.farmId) || reply.status !== 'pending') throw new Error();
+    keys.set(ref, privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url'));
+    save(db, { portal, name, farmId: reply.farmId, ref, approved: false, projects: [] });
+  } catch (error) {
+    if (error instanceof Refusal) throw error;
+    throw new Refusal('Pairing outcome unknown. Check and revoke any pending farm in the portal before retrying.');
+  }
+}
+
+function configure(db, dir, link, action, args) {
+  const key = projectKey(args.project);
+  check(key && link.approved, 'Approve the pairing and specify a project.');
+  const project = link.projects.find(p => p.key === key);
+  if (action === 'share') {
+    check(!project && label(args.name) && link.projects.length < 500, 'Choose an unshared project and a public display name.');
+    const store = new Store(join(dir, 'supervisor.db'), { readOnly: true });
+    try { check(goalControls(store).some(g => projectKey(g.project) === key), 'No active or paused goal in this project.'); }
+    finally { store.close(); }
+    link.projects.push({ key, projectId: randomUUID(), name: args.name, permissions: [] });
+  } else {
+    check(project, 'Project is not shared.');
+    if (action === 'unshare') link.projects = link.projects.filter(p => p !== project);
+    else {
+      check(uuid(args.person) && ['pauseProject', 'resumeProject'].includes(args.command));
+      project.permissions = project.permissions.filter(p => p.person !== args.person || p.kind !== args.command);
+      if (action === 'allow') project.permissions.push({ person: args.person, kind: args.command, since: Date.now() });
+    }
+  }
+  save(db, link);
+}
+
+const commands = {
+  pair: ['portal', 'name', 'code'], approve: ['portal', 'farm'], status: [], revoke: ['farm'], connect: [],
+  share: ['project', 'name'], unshare: ['project'], allow: ['project', 'person', 'command'], disallow: ['project', 'person', 'command'],
+};
+
+export async function portalCommand(dir, [action, ...argv], print = console.log) {
+  let db;
+  try {
+    check(existsSync(join(dir, 'supervisor.db')), 'Select an initialized AIWorks data directory.');
+    check(Object.hasOwn(commands, action), 'Use portal ' + Object.keys(commands).join(' | '));
+    const options = Object.fromEntries(commands[action].map(key => [key, { type: 'string' }]));
+    const { values: args } = parseArgs({ args: argv, options });
+    if (action === 'pair' && !args.code) check(!process.stdin.isTTY, 'Pipe the pairing code on stdin or use --code.');
+    db = openPortal(dir);
+    const keys = () => {
+      const file = join(dir, 'config.json');
+      const config = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) : {};
+      return tokenStoreFrom(config.campaignApi?.credentialStore);
+    };
+    if (action === 'connect') {
+      check(pairing(db)?.approved, 'Approve the pairing first.');
+      const { connect } = await import('./relay.mjs');
+      return await connect(db, dir, keys(), print);
+    }
+    db.exec('BEGIN IMMEDIATE');
+    const link = pairing(db);
+    if (action === 'pair') {
+      check(!link, 'Revoke the previous pairing first.');
+      await pair(db, keys(), args);
+    } else if (action !== 'status') {
+      check(link, 'No pairing.');
+      if (action === 'revoke') {
+        check(args.farm === link.farmId, 'Check the farm ID.');
+        keys().set(link.ref, 'revoked');
+        db.exec('DELETE FROM link');
+      } else if (action === 'approve') {
+        check(args.farm === link.farmId && origin(args.portal) === link.portal, 'Check the farm ID and portal address.');
+        save(db, { ...link, approved: true });
+      } else configure(db, dir, link, action, args);
+    }
+    db.exec('COMMIT');
+    const current = pairing(db);
+    if (!current) return print({ paired: false });
+    const { portal, farmId, name, approved, projects } = current;
+    print({ portal, farmId, name, approved, projects });
+  } catch (error) {
+    throw new Error(error instanceof Refusal ? error.message : 'Portal operation failed. Check the arguments, data directory, network and credential store.');
+  } finally { db?.close(); }
+}

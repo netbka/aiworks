@@ -781,7 +781,7 @@ function recentEvents(store, since, now) {
  * versions a pause or resume binds, and for a paused goal who paused it (`pauseScope`: all, project or goal), when, and
  * how many runs it started are still open, so the page says "stopping" until the last one ends and "stopped" after.
  */
-function goalControls(store) {
+export function goalControls(store) {
   return store.all("SELECT id FROM campaigns WHERE control IN ('registered', 'paused') ORDER BY created_at").map(({ id }) => {
     const c = store.campaign(id), paused = c.control === 'paused'
       ? store.get("SELECT at, detail FROM journal WHERE campaign_id = ? AND kind = 'paused' ORDER BY seq DESC LIMIT 1", id) : null;
