@@ -122,6 +122,9 @@ export function fakeElma({ email = 'admin@example.invalid', password = 'SYNTH-pw
       if (method === 'GET') return json(200, clone(item));
       if (method === 'PUT') {
         if (!lockFor(item.__id, headers['Lock-Hash'])) return json(409, { error: 'lock' });
+        // Like the platform, it stamps a variable whose deletion it stores (W-553).
+        const stamp = { __deletedAt: '2026-12-28T12:50:30Z', __deletedBy: 'SYNTH-admin' };
+        if (Array.isArray(body.context)) body.context = body.context.map((field) => (field.deleted ? { ...field, ...stamp } : field));
         for (const key of ['process', 'context', 'scripts', 'settings', 'manualRun', 'hideInList', 'forms']) item[key] = clone(body[key]);
         // Like the platform, it builds the code a process runs (`runtime`) only from a saved draft: a publication straight
         // from the published state keeps the old code (aiworks#92), and so does a script equal to the published one (aiworks#99).

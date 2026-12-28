@@ -238,6 +238,23 @@ test('a process is published with its forms pinned to the target\'s versions, an
   assert.match(half.reason, /only its build version 29 was published/);
 });
 
+test('a process whose variable the source deleted is published although the target stamps the deletion', async (t) => {
+  const amount = { code: 'amount', type: 'MONEY', deleted: false }, director = { code: 'director', type: 'STRING', deleted: false };
+  const source = { process: { items: {} }, context: [amount, { ...director, deleted: true }], scripts: 'async function next() {}', settings: {}, manualRun: false, hideInList: false, forms: [] };
+  const dir = exportFolder(t, { templates: { [`${NS}/training`]: { ...source, ts: source.scripts } } });
+  const elma = fakeElma({ templates: { [`${NS}/training`]: { ...source, version: 9, context: [amount, director], scripts: 'async function next() { director(); }' } } });
+  const session = await signedIn(elma), template = sourceTemplate(dir, objectName(`${NS}/training`));
+  const result = await publishTemplate(session, template, { comment: 'W-553', forms: {}, draftWait: { tries: 1, ms: 0 } });
+  assert.deepEqual({ status: result.status, version: result.version, readback: result.readback }, { status: 'published', version: 10, readback: 'match' }, result.reason);
+  const held = elma.state.templates[`${NS}/training`];
+  assert.equal(held.context[1].__deletedBy, 'SYNTH-admin', 'the stamp stays on the target');
+  // Only the stamps are left out: a variable deleted on one side only still differs, in the export comparison too.
+  const path = `processor/entities/${NS}/template/training.json`;
+  const hashOf = (context) => semanticHashes(exportFolder(t, { templates: { [`${NS}/training`]: { ...source, context, ts: source.scripts } } }), [path])[path];
+  assert.equal(hashOf(held.context), hashOf(source.context));
+  assert.notEqual(hashOf([amount, director]), hashOf(source.context));
+});
+
 test('a process is not written when the target has none, holds a draft or its check fails', async (t) => {
   const forms = [{ code: 'form_1', widget: { draft: false, deleted: false, version: 5 } }];
   const dir = exportFolder(t, { widgets: { [`${NS}/form_1`]: { descriptor: descriptor('one') } },
