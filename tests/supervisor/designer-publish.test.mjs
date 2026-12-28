@@ -67,7 +67,8 @@ test('a bound form is compiled and published with the same exported fields, neve
 
 test('names, source files and sign-in: the .ts files are the scripts, the password goes only to the sign-in', async (t) => {
   assert.deepEqual(objectName(`${NS}/form_e00a8f8e-afe1-4f4a-a877-c26b4c1c6784`), { namespace: NS, code: 'form_e00a8f8e-afe1-4f4a-a877-c26b4c1c6784' });
-  for (const bad of ['create_form', '/create_form', `${NS}/`, `${NS}/../x`, 'a b/c', `${NS}/form/x`, 7]) assert.equal(objectName(bad), null, String(bad));
+  assert.deepEqual(objectName('ext_ab4e8797-6ecc-4134-bda9-0e6f16afd05a/OnlyOfficeWidget'), { namespace: 'ext_ab4e8797-6ecc-4134-bda9-0e6f16afd05a', code: 'OnlyOfficeWidget' });
+  for (const bad of ['create_form', '/create_form', `${NS}/`, `${NS}/../x`, 'a b/c', `${NS}/form/x`, '-ext/x', 'a..b/x', 7]) assert.equal(objectName(bad), null, String(bad));
   const dir = exportFolder(t, { widgets: { [`${NS}/create_form`]: { descriptor: descriptor('new', '/* client v2 */\n') } } });
   const source = sourceWidget(dir, objectName(`${NS}/create_form`));
   assert.equal(source.descriptor.clientScripts, '/* client v2 */\n');

@@ -25,7 +25,8 @@ const stable = (value) => value && typeof value === 'object'
 /** sha256 of a value with its object keys sorted: what two servers hold is compared by it. */
 export const digest = (value) => createHash('sha256').update(JSON.stringify(stable(value) ?? null)).digest('hex');
 
-const NAMESPACE = /^[A-Za-z0-9_]{1,64}(\.[A-Za-z0-9_]{1,64}){0,3}$/;
+// A module's namespace is ext_<uuid>, so a segment may hold hyphens after its first character.
+const NAMESPACE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,63}(\.[A-Za-z0-9_][A-Za-z0-9_-]{0,63}){0,3}$/;
 const OBJECT_CODE = /^[A-Za-z0-9_][A-Za-z0-9_-]{0,119}$/;
 /** `namespace/code` of a widget or process template, or null. */
 export function objectName(value) {
