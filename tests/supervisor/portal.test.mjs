@@ -38,11 +38,11 @@ function fixture(t) {
   const pair = () => call('pair', '--portal', portal, '--name', 'North', '--code', code);
   const approve = () => call('approve', '--portal', portal, '--farm', farm);
   const share = () => call('share', '--project', project, '--name', 'Oak');
-  return { store, db, dir, call, farm, send, pair, approve, share };
+  return { store, db, dir, call, farm, send, pair, approve, share, credentialStore };
 }
 
 test('pairing requires TLS and two matching identifiers, never exposes the pairing secret, and revocation removes access', async t => {
-  const { db, call, farm, send, pair, approve, share } = fixture(t);
+  const { db, dir, call, farm, send, pair, approve, share, credentialStore } = fixture(t);
   await assert.rejects(call('pair', '--portal', 'http://portal.example.test', '--code', code));
   assert.equal(send.mock.callCount(), 0);
   send.mock.mockImplementationOnce(async () => new Response(null, { status: 400 }));
@@ -59,6 +59,14 @@ test('pairing requires TLS and two matching identifiers, never exposes the pairi
   await assert.rejects(call('approve', '--portal', portal, '--farm', randomUUID()));
   await approve();
   await share();
+  const file = join(dir, 'config.json');
+  writeFileSync(file, '{');
+  await assert.rejects(call('revoke', '--farm', farm), /disabled/);
+  assert.equal(pairing(db).approved, false);
+  assert.deepEqual(pairing(db).projects, []);
+  await assert.rejects(approve());
+  await assert.rejects(call('connect'));
+  writeFileSync(file, JSON.stringify({ campaignApi: { credentialStore } }));
   await call('revoke', '--farm', farm);
   assert.equal(pairing(db), null);
   await assert.rejects(call('connect'));

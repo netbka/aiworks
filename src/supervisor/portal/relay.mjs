@@ -30,12 +30,18 @@ function session(db, dir, initial, key, print, signal) {
       const view = snapshot(dir, link);
       const hello = encode(view.hello), state = encode(view.state);
       if (ws.bufferedAmount > LIMIT) return stop();
-      if (!current()) return;
-      if (previous !== hello) ws.send(hello);
-      ws.send(state);
-      previous = hello;
-      bindings = view.bindings;
-      sent = Date.now();
+      // A slow snapshot may race unshare. Serialize only the final check and enqueue with operator changes.
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const fresh = current();
+        if (!fresh || JSON.stringify(fresh.projects) !== JSON.stringify(link.projects)) return;
+        if (previous !== hello) ws.send(hello);
+        ws.send(state);
+        previous = hello;
+        bindings = view.bindings;
+        lastProjects = JSON.stringify(link.projects);
+        sent = Date.now();
+      } finally { db.exec('COMMIT'); }
     }
     function handle(bytes, binary) {
       const link = current();
@@ -66,10 +72,9 @@ function session(db, dir, initial, key, print, signal) {
       try {
         const link = current();
         if (!link || Date.now() - heartbeat > (bindings ? 55000 : 10000)) return stop();
-        if (bindings && ws.readyState === WebSocket.OPEN && (Date.now() - sent >= 15000 ||
+        if (phase === 'ready' && ws.readyState === WebSocket.OPEN && (Date.now() - sent >= 15000 ||
             JSON.stringify(link.projects) !== lastProjects)) {
           publish(link);
-          lastProjects = JSON.stringify(link.projects);
         }
       } catch { fail(); }
     }, 1000);

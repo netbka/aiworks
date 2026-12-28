@@ -125,10 +125,15 @@ export async function portalCommand(dir, [action, ...argv], print = console.log)
       check(link, 'No pairing.');
       if (action === 'revoke') {
         check(args.farm === link.farmId, 'Check the farm ID.');
-        keys().set(link.ref, 'revoked');
-        db.exec('DELETE FROM link');
+        // Disable first. A broken credential helper must never keep a live relay authorized.
+        save(db, { ...link, revoked: true, approved: false, projects: [] });
+        db.exec('COMMIT');
+        try { keys().set(link.ref, 'revoked'); }
+        catch { throw new Refusal('Farm disabled. Restore the credential store and repeat revoke to retire the key.'); }
+        db.prepare("DELETE FROM link WHERE json_extract(data, '$.ref')=?").run(link.ref);
+        return print({ paired: false });
       } else if (action === 'approve') {
-        check(args.farm === link.farmId && origin(args.portal) === link.portal, 'Check the farm ID and portal address.');
+        check(!link.revoked && args.farm === link.farmId && origin(args.portal) === link.portal, 'Check the farm ID and portal address.');
         save(db, { ...link, approved: true });
       } else configure(db, dir, link, action, args);
     }
@@ -136,7 +141,7 @@ export async function portalCommand(dir, [action, ...argv], print = console.log)
     const current = pairing(db);
     if (!current) return print({ paired: false });
     const { portal, farmId, name, approved, projects } = current;
-    print({ portal, farmId, name, approved, projects });
+    print({ portal, farmId, name, approved, projects, keyCleanupPending: Boolean(current.revoked) });
   } catch (error) {
     throw new Error(error instanceof Refusal ? error.message : 'Portal operation failed. Check the arguments, data directory, network and credential store.');
   } finally { db?.close(); }
