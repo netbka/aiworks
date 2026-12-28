@@ -217,8 +217,25 @@ test('a process is published with its forms pinned to the target\'s versions, an
   // An import can leave a process whose source equals the export's running old code: equal source is no proof, so it is built again.
   stored.runtime = 'stale';
   const again = await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template) });
-  assert.deepEqual({ status: again.status, version: again.version, readback: again.readback }, { status: 'published', version: 26, readback: 'match' });
-  assert.equal(elma.state.published[`${stored.__id}/26`].runtime, source.scripts);
+  assert.deepEqual({ status: again.status, version: again.version, readback: again.readback }, { status: 'published', version: 27, readback: 'match' }, 'an unchanged script goes out marked first, then as it is');
+  assert.equal(elma.state.published[`${stored.__id}/26`].scripts, `${source.scripts}\n// build`);
+  assert.equal(elma.state.published[`${stored.__id}/27`].scripts, source.scripts);
+  assert.equal(elma.state.published[`${stored.__id}/27`].runtime, source.scripts);
+  // A publication the target never shows ends the call before the next draft, and is never answered «published».
+  elma.state.mutate = (kind, key, item) => { if (kind === 'process' && item.version === 28) item.version = 27; };
+  const lost = await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template), draftWait: { tries: 1, ms: 0 } });
+  assert.equal(lost.status, 'failed');
+  assert.match(lost.reason, /did not show the published version in time/);
+  // A retry finds the marked text there, a changed one, so a single publication restores the source.
+  elma.state.mutate = null;
+  assert.equal((await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template) })).version, 28);
+  assert.equal(stored.scripts, source.scripts);
+  // The second publication is lost: the marked version stays published, and the answer and the note name it.
+  elma.state.mutate = (kind, key, item) => { if (kind === 'process' && item.version === 30) item.version = 29; };
+  const note = {};
+  const half = await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template), note, draftWait: { tries: 1, ms: 0 } });
+  assert.deepEqual({ status: half.status, version: half.version, build: note.build }, { status: 'failed', version: 29, build: 29 });
+  assert.match(half.reason, /only its build version 29 was published/);
 });
 
 test('a process is not written when the target has none, holds a draft or its check fails', async (t) => {

@@ -10,6 +10,9 @@
 // from its published state — or imported without its built code — kept running stale code («<fn> is not defined») while
 // its source and read-back matched. So a process is always saved as a draft first and then published, as the Designer
 // does, also when its source already equals the target's.
+// aiworks#99 (28.12.2026): even so the target may skip the build when the script equals the one it already published: a
+// process newly brought by an import stayed without code through three such publications, a changed text was built at
+// once, and so was the original text published after it. So an unchanged script goes out twice: marked, then as it is.
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -281,6 +284,10 @@ export async function publishWidget(session, source, { comment, note = {} }) {
 
 const PARTS = ['process', 'context', 'scripts', 'settings', 'manualRun', 'hideInList'];
 const parts = (template) => Object.fromEntries(PARTS.map((key) => [key, template[key] ?? null]));
+/** Comments are left out first: a new process carries only a commented-out sample, and nothing is built from it. */
+const hasFunctions = (source) => typeof source === 'string'
+  && /\bfunction\b|=>/.test(source.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/.*$/gm, '$1'));
+const BUILD_MARK = '// build';
 const pins = (forms) => Object.fromEntries((forms ?? []).map((form) => [form.code, form.widget?.version ?? null]));
 
 /**
@@ -305,7 +312,8 @@ export function templateForms(dir, source) {
  * target (published by publishWidget or never changed); a form that differs is named and nothing is written. The
  * template must exist on the target (a new one comes by import first, then is published here to pin its forms).
  * It is saved as a draft and then published under one lock, as the Designer does: the target builds the code the process
- * runs from the draft (aiworks#92), so this happens also when the source already equals the target's (no 'same' here).
+ * runs from the draft (aiworks#92), so this happens also when the source already equals the target's (no 'same' here);
+ * an unchanged script is published twice, first with a mark, because the target may not build it otherwise (aiworks#99).
  * `forms` is templateForms(); `note` as for publishWidget; `draftWait` how long the target may take to show the draft.
  */
 export async function publishTemplate(session, source, { comment, forms: sources, note = {}, draftWait = { tries: 30, ms: 1000 } }) {
@@ -344,32 +352,46 @@ export async function publishTemplate(session, source, { comment, forms: sources
     .filter((error) => error?.level !== 'warning').map((error) => JSON.stringify(error).slice(0, 300));
   if (!ok(checked) || problems.length) return failed(name, 'process', `the target's check of the scheme failed (${ok(checked) ? `${problems.length} error(s)` : brief(checked)}); nothing was written`, { errors: problems.slice(0, 20) });
   note.writing = true;
-  // The draft first (the target answers 202 and shows it a moment later), then its publication: one lock for both.
-  const held = await underLock(session, `/api/bpm/templates/${id}`, async (hash) => {
-    const saved = await session.call('PUT', `/api/bpm/templates/${id}`, { draft: true, ...body }, { 'Lock-Hash': hash });
-    if (!ok(saved)) return { ...saved, stage: 'draft' };
-    let shown = false;
-    for (let attempt = 0; attempt < draftWait.tries && !shown; attempt += 1) {
+  const read = async (accept) => {
+    for (let attempt = 0; attempt < draftWait.tries; attempt += 1) {
       if (attempt) await new Promise((resolve) => setTimeout(resolve, draftWait.ms));
       const now = await session.call('GET', `/api/bpm/templates/${id}`);
-      shown = now.status === 200 && now.json?.draft === true && digest(parts(now.json)) === digest(parts(body));
+      if (now.status === 200 && accept(now.json)) return now;
     }
-    if (!shown) return { status: 0, text: '', stage: 'unseen' };
-    return session.call('PUT', `/api/bpm/templates/${id}`, { draft: false, ...body, comment, protocol: { version: 1 } }, { 'Lock-Hash': hash });
+    return null;
+  };
+  const bodies = hasFunctions(body.scripts) && current.scripts === body.scripts ? [{ ...body, scripts: `${body.scripts}\n${BUILD_MARK}` }, body] : [body];
+  let last = current.version;
+  let after = null;
+  // The draft first (the target answers 202 and shows it a moment later), then its publication: one lock for all.
+  const held = await underLock(session, `/api/bpm/templates/${id}`, async (hash) => {
+    let response;
+    for (const next of bodies) {
+      const saved = await session.call('PUT', `/api/bpm/templates/${id}`, { draft: true, ...next }, { 'Lock-Hash': hash });
+      if (!ok(saved)) return { ...saved, stage: 'draft' };
+      const wanted = digest(parts(next));
+      if (!await read((now) => now?.draft === true && digest(parts(now)) === wanted)) return { status: 0, text: '', stage: 'unseen' };
+      response = await session.call('PUT', `/api/bpm/templates/${id}`, { draft: false, ...next, comment, protocol: { version: 1 } }, { 'Lock-Hash': hash });
+      if (!ok(response)) return response;
+      // The publication is answered with 202 too: read it back once the target shows it published.
+      const before = last;
+      after = await read((now) => now?.draft === false && now.version > before);
+      if (!after) return { status: 0, text: '', stage: 'unpublished' };
+      last = after.json.version;
+      if (next !== body) note.build = last;
+    }
+    return response;
   });
   if (!held.locked || held.unreadable) return failed(name, 'process', lockFailure(held));
   const released = held.unlocked ? '' : `; ${NOT_RELEASED}`;
-  const left = 'the draft this call saved stays on the target: publish or discard it in the Designer before a retry';
+  const left = `the draft this call saved stays on the target: ${bodies.length > 1 ? `it carries the comment «${BUILD_MARK}», discard it` : 'publish or discard it'} in the Designer before a retry`;
+  if (last > current.version && (held.response?.stage || !ok(held.response))) {
+    return failed(name, 'process', `only its build version ${last} was published (the source's script plus the comment «${BUILD_MARK}»); the version with the source's own script was not (${held.response?.stage ? `${held.response.stage}${held.response.status ? `, ${brief(held.response)}` : ''}` : brief(held.response)}): check the Designer for a draft, then publish it again${released}`, { before: current.version, version: last });
+  }
+  if (held.response?.stage === 'unpublished') return failed(name, 'process', `the target did not show the published version in time: check the Designer before a retry${released}`, { before: current.version });
   if (held.response?.stage === 'draft') return failed(name, 'process', `saving it as a draft failed (${brief(held.response)}); nothing was published; the target may still have stored a draft: check the Designer before a retry${released}`, { before: current.version });
   if (held.response?.stage === 'unseen') return failed(name, 'process', `the target did not show the saved draft in time; nothing was published; ${left}${released}`, { before: current.version });
   if (!ok(held.response)) return failed(name, 'process', `publishing it failed (${brief(held.response)}); ${left}${released}`, { before: current.version });
-  // The publication is answered with 202 too: read it back once the target shows it published.
-  let after = null;
-  for (let attempt = 0; attempt < draftWait.tries; attempt += 1) {
-    if (attempt) await new Promise((resolve) => setTimeout(resolve, draftWait.ms));
-    after = await session.call('GET', `/api/bpm/templates/${id}`);
-    if (after.status === 200 && after.json?.draft === false && after.json.version > current.version) break;
-  }
   const now = after?.json;
   const published = Number.isInteger(now?.version) ? await session.call('GET', `/api/bpm/templates/public/${id}/${now.version}`) : null;
   const same = (template) => Boolean(template) && digest(parts(template)) === digest(parts(body)) && digest(pins(template.forms)) === digest(pins(forms));
