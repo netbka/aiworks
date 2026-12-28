@@ -691,7 +691,7 @@ export function createDeployTools(config, env = process.env, { fetchImpl = fetch
       let result;
       try { result = await publish(note); } catch (error) {
         result = { object: `${item.namespace}/${papers.includes(item) ? item.name : item.code}`, kind, status: 'failed', before: note.before ?? null,
-          reason: `${error?.refusal ? error.message : `the call failed: ${String(error?.message ?? error).slice(0, 300)}`}${note.writing ? '; a write may have reached the target: read it in the Designer' : ''}` };
+          reason: `${error?.refusal ? error.message : `the call failed: ${String(error?.message ?? error).slice(0, 300)}`}${note.build ? `; its build version ${note.build}, the source's script plus a comment, is published` : ''}${note.writing ? '; a write may have reached the target: read it in the Designer' : ''}` };
       }
       if (note.writing) wrote.push(item);
       results.push(result);

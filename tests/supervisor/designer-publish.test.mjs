@@ -226,6 +226,16 @@ test('a process is published with its forms pinned to the target\'s versions, an
   const lost = await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template), draftWait: { tries: 1, ms: 0 } });
   assert.equal(lost.status, 'failed');
   assert.match(lost.reason, /did not show the published version in time/);
+  // A retry finds the marked text there, a changed one, so a single publication restores the source.
+  elma.state.mutate = null;
+  assert.equal((await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template) })).version, 28);
+  assert.equal(stored.scripts, source.scripts);
+  // The second publication is lost: the marked version stays published, and the answer and the note name it.
+  elma.state.mutate = (kind, key, item) => { if (kind === 'process' && item.version === 30) item.version = 29; };
+  const note = {};
+  const half = await publishTemplate(session, template, { comment: 'W-477', forms: templateForms(dir, template), note, draftWait: { tries: 1, ms: 0 } });
+  assert.deepEqual({ status: half.status, version: half.version, build: note.build }, { status: 'failed', version: 29, build: 29 });
+  assert.match(half.reason, /only its build version 29 was published/);
 });
 
 test('a process is not written when the target has none, holds a draft or its check fails', async (t) => {

@@ -376,16 +376,17 @@ export async function publishTemplate(session, source, { comment, forms: sources
       // The publication is answered with 202 too: read it back once the target shows it published.
       const before = last;
       after = await read((now) => now?.draft === false && now.version > before);
-      if (!after) return next === body ? response : { status: 0, text: '', stage: 'unpublished' };
+      if (!after) return { status: 0, text: '', stage: 'unpublished' };
       last = after.json.version;
+      if (next !== body) note.build = last;
     }
     return response;
   });
   if (!held.locked || held.unreadable) return failed(name, 'process', lockFailure(held));
   const released = held.unlocked ? '' : `; ${NOT_RELEASED}`;
-  const left = 'the draft this call saved stays on the target: publish or discard it in the Designer before a retry';
+  const left = `the draft this call saved stays on the target: ${bodies.length > 1 ? `it carries the comment «${BUILD_MARK}», discard it` : 'publish or discard it'} in the Designer before a retry`;
   if (last > current.version && (held.response?.stage || !ok(held.response))) {
-    return failed(name, 'process', `only its build version ${last} was published (the source's script plus the comment «${BUILD_MARK}»); the version with the source's own script was not (${held.response?.stage ?? brief(held.response)}): check the Designer for a draft, then publish it again${released}`, { before: current.version, version: last });
+    return failed(name, 'process', `only its build version ${last} was published (the source's script plus the comment «${BUILD_MARK}»); the version with the source's own script was not (${held.response?.stage ? `${held.response.stage}${held.response.status ? `, ${brief(held.response)}` : ''}` : brief(held.response)}): check the Designer for a draft, then publish it again${released}`, { before: current.version, version: last });
   }
   if (held.response?.stage === 'unpublished') return failed(name, 'process', `the target did not show the published version in time: check the Designer before a retry${released}`, { before: current.version });
   if (held.response?.stage === 'draft') return failed(name, 'process', `saving it as a draft failed (${brief(held.response)}); nothing was published; the target may still have stored a draft: check the Designer before a retry${released}`, { before: current.version });
