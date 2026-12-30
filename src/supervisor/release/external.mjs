@@ -4,6 +4,7 @@ import { lstatSync, readFileSync } from 'node:fs';
 import { integratedPullRequestAsync } from '../adapters/github.mjs';
 import { changedPaths, exec, isAncestor } from '../adapters/git.mjs';
 import { gateFailure } from '../gate.mjs';
+import { mergeReceiptProblem } from '../host-receipt.mjs';
 import { acceptanceMode, projectOf, protectedAreasFor, protectedPaths } from '../project-settings.mjs';
 import { recordDigest } from './authorization.mjs';
 import { authorityChange } from './authority-path.mjs';
@@ -14,8 +15,9 @@ const sha = (value) => typeof value === 'string' && /^[a-f0-9]{40}$/.test(value)
 const session = (value) => typeof value === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(value);
 
 export function externalDestination(c, target) {
-  const id = c.config.release?.externalMerges?.[target.projectId];
-  return typeof id === 'string' && id && c.merges.repositories.has(target.repository.toLowerCase()) ? id : null;
+  const opt = c.config.release?.externalMerges?.[target.projectId];
+  return opt?.baseBranch === target.baseBranch && typeof opt?.destination === 'string' && opt.destination &&
+    c.merges.repositories.has(target.repository.toLowerCase()) ? opt.destination : null;
 }
 
 function reviewBytes(c, commit) {
@@ -25,19 +27,22 @@ function reviewBytes(c, commit) {
 }
 
 // Re-read the private decision before each forward effect. Removing it withdraws consent.
-export function externalProblem(c, decl, grant, event, destination, live) {
-  const { target } = decl;
+export function externalProblem(c, campaign, grant, event, destination, live) {
+  const decl = campaign.declaration, { target } = decl;
   if (externalDestination(c, target) !== destination || event.destination !== destination ||
       grant.base !== event.mergeCommit || grant.digest !== event.grantDigest ||
       c.merges.held.has(event.url.toLowerCase()) || (live && live.revision !== event.from)) {
     return 'The reviewed external merge, destination, release grant or live predecessor changed';
   }
+  if (protectedPaths(protectedAreasFor(c.store, campaign), event.paths).length) return 'The external change touches a protected area';
+  const host = mergeReceiptProblem(c.store, c.config, c.dataDir, {
+    campaignId: campaign.id, repository: target.repository, sha: event.sha, tree: event.tree });
+  if (host) return host;
   if (!event.reviewDigest) return null; // A campaign task has its own verifier and acceptance checks.
   if (acceptanceMode(c.store, projectOf(decl)) !== 'automatic' ||
       c.store.get('SELECT 1 FROM tasks WHERE verified_sha=? OR head_sha=? OR lower(pr_url)=lower(?)', event.sha, event.sha, event.url)) {
     return 'This head needs its own campaign acceptance';
   }
-  if (protectedPaths(protectedAreasFor(c.store, { declaration: decl }), event.paths).length) return 'The external change touches a protected area';
   const bytes = reviewBytes(c, event.mergeCommit);
   return bytes && recordDigest(bytes) === event.reviewDigest ? null : 'The private external review was withdrawn or changed';
 }
@@ -53,7 +58,7 @@ export function tipParents(c, repo, base) {
   const trees = git('rev-parse', head + '^{tree}', base + '^{tree}');
   const [a, b] = trees.stdout.split(/\r?\n/);
   if (!trees.ok || !sha(a) || a !== b) return null;
-  return { first, head };
+  return { first, head, tree: a };
 }
 
 export function outsideTask(store, project, head) {
@@ -76,7 +81,9 @@ export async function confirmExternal(c, ctx, decl, repo, grant, destination) {
   const ancestor = (a, b) => sha(a) && sha(b) && isAncestor({ git: c.cmd.git, path: repo.path, ancestor: a, descendant: b });
   const from = prior && (!recorded || ancestor(recorded, prior)) ? prior : recorded;
   if (!ancestor(from, first)) throw new Error('No known deployed predecessor of this external merge');
-  const event = { sha: head, mergeCommit, destination, grantDigest: grant.digest, external: true, from };
+  const paths = changedPaths({ git: c.cmd.git, path: repo.path, from, to: mergeCommit });
+  if (!paths?.length) throw new Error('No readable changes to release');
+  const event = { sha: head, tree: tip.tree, mergeCommit, destination, grantDigest: grant.digest, external: true, from, paths };
   const known = outsideTask(c.store, project, head);
   if (known) {
     const task = c.store.task(ctx.id, known.detail.task);
@@ -95,12 +102,10 @@ export async function confirmExternal(c, ctx, decl, repo, grant, destination) {
         r.gate.cached !== false || gateFailure(r.gate) || typeof r.report !== 'string' || !r.report.trim()) {
       throw new Error('The external review lacks independent acceptance and full checks of this exact release');
     }
-    const paths = changedPaths({ git: c.cmd.git, path: repo.path, from, to: mergeCommit });
-    if (!paths?.length) throw new Error('No readable changes to release');
-    Object.assign(event, { task: 'pull/' + r.pull, url: `https://github.com/${repository}/pull/${r.pull}`, paths,
+    Object.assign(event, { task: 'pull/' + r.pull, url: `https://github.com/${repository}/pull/${r.pull}`,
       reviewDigest: recordDigest(bytes), reportDigest: recordDigest(r.report), implementer: r.implementer, verifier: r.verifier });
   }
-  const problem = externalProblem(c, decl, grant, event, destination) ?? authorityChange(c, decl, repo.path, event.from, mergeCommit);
+  const problem = externalProblem(c, c.store.campaign(ctx.id), grant, event, destination) ?? authorityChange(c, decl, repo.path, event.from, mergeCommit);
   if (problem) throw new Error(problem);
   const receipt = await integratedPullRequestAsync({ ...c.githubReads(), repository, url: event.url, headSha: head, baseBranch });
   if (receipt !== mergeCommit) throw new Error('GitHub did not confirm this exact merged PR, head and base');

@@ -598,7 +598,7 @@ For a release delivered outside AIWorks, record its evidenced full commit ID und
 
 #### PRs merged by another agent
 
-Opt in for one registered GitHub project and deploy destination with `release.externalMerges[projectId] = "prod"` in private config.
+Opt in for one registered GitHub project and deploy destination with `release.externalMerges[projectId] = { "baseBranch": "main", "destination": "prod" }` in private config.
 Keep the evidenced live SHA in `release.deployedRevisions[projectId].prod`. The supervisor uses the newer of this anchor and an
 accepted deployment. It needs an existing registered or finished campaign for the project lease, the merge delegation, a valid
 standing grant and Auto Release. This path never starts a worker or makes a merge call. It does not use the instructions fallback.
@@ -628,7 +628,8 @@ description into a decision. Without an isolated review process leave this setti
 Use only for a self-contained result in automatic acceptance mode, with no outstanding dependency. Keep reports free of secrets.
 Missing evidence leaves a reason in `release-waiting`. A confirmed receipt is recorded as `release-merge-confirmed`, separately
 from campaign merges. Changing or removing the review stops forward deployment. The live revision must match the reviewed
-predecessor at preflight and again just before deploy. Existing locks, health checks and rollback apply.
+predecessor before any check runs in that checkout and again just before deploy. Project protections, required test host
+receipts, locks, health checks and rollback apply to both paths.
 
 ### Governance checkout
 

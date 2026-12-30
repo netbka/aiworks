@@ -8,6 +8,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../src/supervisor/store.mjs';
+import { saveSettings } from '../../src/supervisor/project-settings.mjs';
 import { Controller } from '../../src/supervisor/controller.mjs';
 import { campaignStart, campaignStatus } from '../../src/supervisor/api.mjs';
 import { releasePass } from '../../src/supervisor/release/controller.mjs';
@@ -113,18 +114,30 @@ for (const native of [true, false]) test(`external merge needs the exact GitHub 
     base: { ref: 'main' }, merge_commit_sha: p.merged }));
   r.config.commands = { gh: [process.execPath, fake] };
   r.config.merges = { delegatedTo: 'supervisor', repositories: [repository] };
-  r.config.release.externalMerges = { [p.id]: 'prod' };
+  r.config.release.externalMerges = { [p.id]: { baseBranch: 'main', destination: 'prod' } };
   r.config.release.deployedRevisions = { [p.id]: { prod: p.base } };
   r.c = r.controller();
   const tick = async () => { r.clock += 61000; await releasePass(r.c); await r.c.drainReleases(); };
   reply(p.verified);
   await tick();
-  if (native) r.store.run('UPDATE tasks SET blocked=NULL');
+  if (native) {
+    r.store.run('UPDATE tasks SET blocked=NULL');
+    const protect = (version, protectedAreas) => saveSettings(r.store, { project: repository, expectedVersion: version,
+      requestId: 'external-protect-' + version, settings: { protectedAreas } }, r.clock);
+    protect(0, ['src']);
+    await tick();
+    assert.equal(r.store.get('SELECT id FROM releases'), null);
+    protect(1, []);
+  }
   else {
     for (const bad of [{ verifier: review.implementer }, { gate: { ...review.gate, cached: true } }, { head: p.base }, { ownerReserved: true }, { from: p.verified }]) {
       writeFileSync(file, JSON.stringify({ ...review, ...bad })); await tick();
     }
     writeFileSync(file, JSON.stringify(review));
+    r.c.config.checkServices = [{ name: 'lab', enabled: false, projects: { [repository]: { required: true } } }];
+    await tick();
+    assert.equal(r.store.get("SELECT 1 FROM journal WHERE kind='release-merge-confirmed'"), null);
+    r.c.config.checkServices = [];
     reply(p.base); await tick();
   }
   assert.deepEqual(p.calls(), []);
@@ -143,6 +156,11 @@ for (const native of [true, false]) test(`external merge needs the exact GitHub 
     assert.equal(revoke, false);
     assert.deepEqual(p.calls(), []);
     writeFileSync(file, JSON.stringify(review));
+    const live = join(p.site, 'live.json'), old = readFileSync(live);
+    writeFileSync(live, JSON.stringify({ revision: p.verified, digest: 'sha256:unreviewed' }));
+    await tick();
+    assert.deepEqual(p.calls(), ['observe']);
+    writeFileSync(live, old);
   }
   await tick(); await tick();
   assert.equal(p.calls().filter((n) => n === 'deploy').length, 1, JSON.stringify(r.store.all("SELECT detail FROM journal WHERE kind='release-waiting'").map(x => x.detail.reason)));

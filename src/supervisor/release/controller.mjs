@@ -188,7 +188,7 @@ function evaluate(c, ctx, row, grant, repo, wayBack) {
   const task = c.store.task(ctx.id, row.task_id);
   const spec = specsOf(c.store, ctx.id, decl).get(row.task_id);
   if (!outside && (!task || !spec)) return { eligible: false, failed: [{ reason: 'The assigned task is no longer present' }] };
-  const problem = merged?.external && externalProblem(c, decl, grant, merged, row.destination, wayBack?.live);
+  const problem = merged?.external && externalProblem(c, campaign, grant, merged, row.destination, wayBack?.live);
   const verification = outside ? { taskState: 'done', verdict: problem ? null : 'accepted', targetSha: merged.sha,
     verifySession: merged.verifier, implementSessions: [merged.implementer], reportDigest: merged.reportDigest } : taskEvidence(c, campaign, task, spec);
   const protectedChange = authorityProblem(c, decl, repo, grant.base, row.verified_sha);
@@ -251,7 +251,7 @@ function forwardGate(c, ctx, row, repo, grant, live) {
   if (newest && (newest.campaign_id !== row.campaign_id || newest.detail.sha !== row.verified_sha)) return 'A newer verified merge is waiting to be released';
   const event = mergedEventReader(c.store, ctx.id)({ taskId: row.task_id, verifiedSha: row.verified_sha });
   if (event?.external) {
-    const problem = externalProblem(c, campaign.declaration, grant, event, row.destination, live);
+    const problem = externalProblem(c, campaign, grant, event, row.destination, live);
     if (problem) return problem;
   }
   if (!ancestor(c, repo, event?.mergeCommit, grant.base) || (!event.reviewDigest && (task?.verified_sha !== row.verified_sha || task.state !== 'done' || task.blocked ||
