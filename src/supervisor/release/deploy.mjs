@@ -232,7 +232,7 @@ export function deployAdapter({ destination, repo, config, dataDir, store, merge
     checkout(r, record.revision);
     Object.assign(record, read(r));
     if (!git(repo, hooksOff(r), 'merge-base', '--is-ancestor', before.revision, record.revision).ok) return { outcome: 'refused' };
-    const blocked = await beforeDeploy();
+    const blocked = await beforeDeploy(before);
     if (blocked !== null) { tell(r, 'release-deploy-waiting', { reason: blocked }); return { outcome: 'unknown' }; }
     record.previousDigest = before.digest;
     record.deploy = 'started'; // intent before effect: from here on the deploy may have run

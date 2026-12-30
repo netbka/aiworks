@@ -187,10 +187,9 @@ function mergedReason(c, value) {
 }
 
 /**
- * The `merged` reader for one campaign: the latest `merged` journal entry the merge gate (merge.mjs) wrote for the
- * candidate's task at its verified revision, or undefined (missing evidence) when there is none. Read-only.
+ * An ordinary merge or a separately confirmed external receipt, never a mere ancestry observation.
  */
-export const mergedEventReader = (store, campaignId) => (candidate) => store.get(`SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'merged'
+export const mergedEventReader = (store, campaignId) => (candidate) => store.get(`SELECT detail FROM journal WHERE campaign_id = ? AND kind IN ('merged','release-merge-confirmed')
     AND json_extract(detail, '$.task') = ? AND json_extract(detail, '$.sha') = ? ORDER BY seq DESC LIMIT 1`, campaignId, candidate.taskId, candidate.verifiedSha)?.detail;
 
 /**
