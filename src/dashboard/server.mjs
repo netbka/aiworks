@@ -30,6 +30,7 @@ import { knowledgeView, saveKnowledge, usageView } from './knowledge.mjs';
 import { sharedKnowledgeSync } from './shared-knowledge.mjs';
 import { closeImportedIssues, commentWorkItem, createWorkItem, ownerOnly, recordTrustedMain, setWorkItemState, workItemView, workListView } from './work-list.mjs';
 import { connectionsView, EVENT_TYPES, homeView, markReportRead, markSeen, overviewView, readLastSeen, readReports, releasesView, trustedMainView, typedEvents, withReadOnlyStore } from './views.mjs';
+import { farmConnection } from './portal.mjs';
 import { watchView } from './watch.mjs';
 
 // Now and Board are for looking only. If their view fails on a record it does not expect, it alone reads as unavailable:
@@ -182,6 +183,7 @@ const staticFiles = new Map([
   ['/dashboard.js', ['dashboard.js', 'text/javascript; charset=utf-8']],
   ['/router.mjs', ['router.mjs', 'text/javascript; charset=utf-8']],
   ['/home.mjs', ['home.mjs', 'text/javascript; charset=utf-8']],
+  ['/portal.mjs', ['portal.mjs', 'text/javascript; charset=utf-8']],
   ['/watch.mjs', ['watch.mjs', 'text/javascript; charset=utf-8']],
   // The state copy module (OWNER_WORKSPACE S4): one file that both the page and Node load.
   ['/copy.mjs', ['../copy.mjs', 'text/javascript; charset=utf-8']],
@@ -212,6 +214,7 @@ const pageNavigation = (req, path) => req.method === 'GET' && path === '/' && !r
 export function createDashboardServer({ dataDir, roadmap, merges = null, host = {}, releases = {}, projectConnection = {}, provenanceRoot = undefined, work = {},
   callerCheck = {}, workList = {} }) {
   const csrf = randomBytes(32).toString('hex');
+  const farm = farmConnection(dataDir);
   // Previews of checked versions (WP7): in this process's memory only, each bound to one verified commit, ending as soon
   // as that commit is no longer the step's checked version. Screenshots of one run one at a time and stop with the server.
   const previews = new PreviewSessions({ stillValid: (binding) => previewStillChecked(dataDir, binding) });
@@ -330,6 +333,7 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
           const [file, type] = staticFiles.get(path);
           return send(200, readFileSync(fileURLToPath(new URL(`./public/${file}`, import.meta.url))), type);
         }
+        if (path === '/api/v2/portal/connection') return send(200, farm.state());
         if (path === '/api/session') return send(200, { csrf });
         if (path === '/api/state') {
           // A poll that gave up while waiting in the queue is not worked on: it would only delay the next one.
@@ -472,6 +476,18 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
       // The caller check's lookup on this request's connection: protected owner actions refuse without it (APPROVAL_UNCHECKED).
       const callerOptions = { ...callerCheck, connection: req.socket };
       const caller = (store) => checkCaller(store, callerOptions);
+      if (path === '/api/v2/portal') {
+        if (req.headers.authorization) return send(403, { error: 'Use the local owner dashboard.' });
+        const ownerSid = readConfig(dataDir).dashboardOwnerSid;
+        await ownerCaller(dataDir, store => checkCaller(store, { ...callerOptions, ownerSid,
+          lookup: async (connection, options) => {
+            const found = await callerCheck.lookup(connection, { ...options, readOwner: true });
+            if (found?.sameUser !== true) throw new Error('Wrong account');
+            return found;
+          },
+        }));
+        return send(200, await farm.request(value));
+      }
       // A structured decision (WP2): answer, snooze or "this did not need me", bound to one decision; the action is the address.
       // The caller check runs first, so a program AIWorks started cannot answer, snooze or dismiss an owner decision.
       if (/^\/api\/v2\/decisions\/(?:answer|snooze|not-needed)$/.test(path)) {
@@ -590,6 +606,7 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
   });
   server.requestTimeout = 10_000;
   server.headersTimeout = 10_000;
-  server.once('close', () => { void textChecks.close(); captures.close(); void previews.close(); void servers.close(); });
+  server.once('listening', () => { farm.restore().catch(() => console.error('Check Portal settings on this computer.')); });
+  server.once('close', () => { farm.close(); void textChecks.close(); captures.close(); void previews.close(); void servers.close(); });
   return server;
 }

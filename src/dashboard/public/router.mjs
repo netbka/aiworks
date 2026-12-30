@@ -51,7 +51,7 @@ function parse(hash) {
     if (!rest.length) return { screen: 'settings' };
     // Messages moved to Chats; the old address still opens them.
     if (rest.length === 1 && rest[0] === 'messages') return { screen: 'chats' };
-    return rest.length === 1 && ['diagnostics', 'accounts', 'version', 'instructions', 'connections', 'alerts', 'usage', 'itself'].includes(rest[0]) ? { screen: 'settings', section: rest[0] } : null;
+    return rest.length === 1 && ['diagnostics', 'accounts', 'version', 'instructions', 'connections', 'portal', 'alerts', 'usage', 'itself'].includes(rest[0]) ? { screen: 'settings', section: rest[0] } : null;
   }
   if (first !== 'p' || !rest.length) return null;
   const project = projectId(rest[0]), tail = rest.slice(1);

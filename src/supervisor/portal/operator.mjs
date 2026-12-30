@@ -1,4 +1,4 @@
-// Local operator commands. The relay is a separate process, never part of serve or the dashboard.
+// Both the CLI and the protected dashboard use these local operator commands.
 import { generateKeyPairSync, randomUUID } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -7,6 +7,7 @@ import { parseArgs } from 'node:util';
 import { tokenStoreFrom } from '../token-store.mjs';
 import { projectKey } from '../project-settings.mjs';
 import { Store } from '../store.mjs';
+import { configuredRepositories, connectedProjects, removedProjects } from '../../dashboard/projects.mjs';
 import { goalControls } from '../../dashboard/supervisor.mjs';
 
 class Refusal extends Error {}
@@ -70,21 +71,33 @@ async function pair(db, keys, args) {
   }
 }
 
+// An idle project may be shared before its first goal. Local paths never become aliases.
+export function availableProjects(dir) {
+  const store = new Store(join(dir, 'supervisor.db'), { readOnly: true });
+  try {
+    const removed = removedProjects(dir);
+    const names = [...configuredRepositories(dir), ...connectedProjects(dir).filter(r => r.status === 'ready')
+      .map(r => r.github_repository || r.id), ...goalControls(store).map(g => g.project)];
+    return [...new Set(names.map(projectKey).filter(key => key && !Object.hasOwn(removed, key)))].sort();
+  } finally { store.close(); }
+}
+
 function configure(db, dir, link, action, args) {
   const key = projectKey(args.project);
   check(key && link.approved, 'Approve the pairing and specify a project.');
   const project = link.projects.find(p => p.key === key);
   if (action === 'share') {
     check(!project && label(args.name) && link.projects.length < 500, 'Choose an unshared project and a public display name.');
-    const store = new Store(join(dir, 'supervisor.db'), { readOnly: true });
-    try { check(goalControls(store).some(g => projectKey(g.project) === key), 'No active or paused goal in this project.'); }
-    finally { store.close(); }
-    link.projects.push({ key, projectId: randomUUID(), name: args.name, permissions: [] });
+    check(availableProjects(dir).includes(key), 'Choose a configured project or an active goal.');
+    const visibility = args.visibility ?? 'counters';
+    check(['counters', 'titles'].includes(visibility));
+    link.projects.push({ key, projectId: randomUUID(), name: args.name, visibility, permissions: [] });
   } else {
     check(project, 'Project is not shared.');
     if (action === 'unshare') link.projects = link.projects.filter(p => p !== project);
     else {
-      check(uuid(args.person) && ['pauseProject', 'resumeProject'].includes(args.command));
+      check(uuid(args.person) && (['pauseProject', 'resumeProject'].includes(args.command) ||
+        (args.command === 'retry' && project.visibility === 'titles')));
       project.permissions = project.permissions.filter(p => p.person !== args.person || p.kind !== args.command);
       if (action === 'allow') project.permissions.push({ person: args.person, kind: args.command, since: Date.now() });
     }
@@ -94,13 +107,22 @@ function configure(db, dir, link, action, args) {
 
 const commands = {
   pair: ['portal', 'name', 'code'], approve: ['portal', 'farm'], status: [], revoke: ['farm'], connect: [],
-  share: ['project', 'name'], unshare: ['project'], allow: ['project', 'person', 'command'], disallow: ['project', 'person', 'command'],
+  share: ['project', 'name', 'visibility'], unshare: ['project'], allow: ['project', 'person', 'command'], disallow: ['project', 'person', 'command'],
 };
 
-export async function portalCommand(dir, [action, ...argv], print = console.log) {
+export async function portalCommand(dir, [action, ...argv], print = console.log, dashboard = null) {
   let db;
   try {
     check(existsSync(join(dir, 'supervisor.db')), 'Select an initialized AIWorks data directory.');
+    if (dashboard && (action === 'start' || action === 'stop')) {
+      db = openPortal(dir);
+      db.exec('BEGIN IMMEDIATE');
+      const current = pairing(db);
+      check(current?.approved && dashboard.revision === (current.revision ?? null), 'The farm changed. Refresh and try again.');
+      save(db, { ...current, automatic: action === 'start', revision: randomUUID() });
+      db.exec('COMMIT');
+      return;
+    }
     check(Object.hasOwn(commands, action), 'Use portal ' + Object.keys(commands).join(' | '));
     const options = Object.fromEntries(commands[action].map(key => [key, { type: 'string' }]));
     const { values: args } = parseArgs({ args: argv, options });
@@ -114,10 +136,13 @@ export async function portalCommand(dir, [action, ...argv], print = console.log)
     if (action === 'connect') {
       check(pairing(db)?.approved, 'Approve the pairing first.');
       const { connect } = await import('./relay.mjs');
-      return await connect(db, dir, keys(), print);
+      return await connect(db, dir, keys(), print, undefined, dashboard?.farmId);
     }
     db.exec('BEGIN IMMEDIATE');
     const link = pairing(db);
+    if (dashboard && action !== 'pair') {
+      check(link && dashboard.revision === (link.revision ?? null), 'The farm changed. Refresh and try again.');
+    }
     if (action === 'pair') {
       check(!link, 'Revoke the previous pairing first.');
       await pair(db, keys(), args);
@@ -134,14 +159,15 @@ export async function portalCommand(dir, [action, ...argv], print = console.log)
         return print({ paired: false });
       } else if (action === 'approve') {
         check(!link.revoked && args.farm === link.farmId && origin(args.portal) === link.portal, 'Check the farm ID and portal address.');
-        save(db, { ...link, approved: true });
+        save(db, { ...link, approved: true, automatic: Boolean(dashboard) });
       } else configure(db, dir, link, action, args);
     }
+    if (action !== 'status') save(db, { ...pairing(db), revision: randomUUID() });
     db.exec('COMMIT');
     const current = pairing(db);
     if (!current) return print({ paired: false });
     const { portal, farmId, name, approved, projects } = current;
-    print({ portal, farmId, name, approved, projects, keyCleanupPending: Boolean(current.revoked) });
+    print({ portal, farmId, name, approved, projects, automatic: Boolean(current.automatic), revision: current.revision ?? null, keyCleanupPending: Boolean(current.revoked) });
   } catch (error) {
     throw new Error(error instanceof Refusal ? error.message : 'Portal operation failed. Check the arguments, data directory, network and credential store.');
   } finally { db?.close(); }

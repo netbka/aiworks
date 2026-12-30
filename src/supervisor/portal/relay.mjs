@@ -11,7 +11,7 @@ function encode(value) {
   return data;
 }
 
-function session(db, dir, initial, key, print, signal) {
+function session(db, dir, initial, key, print, signal, managedFarm) {
   const publicKey = createPublicKey(key).export({ type: 'spki', format: 'pem' });
   const { portal, farmId } = initial;
   return new Promise((resolve, reject) => {
@@ -23,7 +23,7 @@ function session(db, dir, initial, key, print, signal) {
     signal?.addEventListener('abort', stop, { once: true });
     function current() {
       const link = pairing(db);
-      if (link?.approved && link.farmId === farmId && link.ref === initial.ref && link.portal === portal) return link;
+      if (link?.approved && (!managedFarm || link.automatic) && link.farmId === farmId && link.ref === initial.ref && link.portal === portal) return link;
       stop();
     }
     function publish(link) {
@@ -98,17 +98,20 @@ function session(db, dir, initial, key, print, signal) {
   });
 }
 
-export async function connect(db, dir, keys, print, signal) {
+export async function connect(db, dir, keys, print, signal, managedFarm) {
   const first = pairing(db);
-  let delay = 1000;
+  let delay = 1000, recoveringUntil = 0;
   while (!signal?.aborted && first?.approved) {
     const link = pairing(db);
-    if (!link?.approved || link.ref !== first.ref) return;
+    if (!link?.approved || link.ref !== first.ref || (managedFarm && (!link.automatic || managedFarm !== link.farmId))) return;
     const key = createPrivateKey({ key: Buffer.from(keys.get(link.ref), 'base64url'), type: 'pkcs8', format: 'der' });
     if (key.asymmetricKeyType !== 'ed25519') throw new Error('Invalid key.');
-    const { code, ready } = await session(db, dir, link, key, print, signal);
+    const { code, ready } = await session(db, dir, link, key, print, signal, managedFarm);
     if (signal?.aborted || code === 4403 || pairing(db)?.ref !== first.ref) return;
-    if (code === 1008 || code === 4401) {
+    // The gateway can retain the old connection for two 20s heartbeat periods after a NAT change.
+    // Bound ambiguous policy retries. Never retry a policy closure of a fully established session.
+    if (ready && code !== 1008) recoveringUntil = Date.now() + 45000;
+    if ((code === 1008 && (ready || Date.now() >= recoveringUntil)) || code === 4401) {
       print({ connected: false, message: 'Check Portal approval, revocation and duplicate connections before reconnecting.' });
       return;
     }

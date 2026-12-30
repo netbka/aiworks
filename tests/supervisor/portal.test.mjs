@@ -128,3 +128,49 @@ test('a locally paused project cannot be resumed by a remote manager', async t =
     issuedAt: new Date().toISOString(), args: { projectId }, requestedBy: { personId, role: 'admin', via: 'cabinet' } }, view());
   assert.equal(result.reasonCode, 'wrongState');
 });
+
+test('a retry advances one scheduled worker failure without releasing a blocker or exposing its private details', async t => {
+  const { db, store, dir, call, farm, pair, approve } = fixture(t);
+  await pair();
+  await approve();
+  await call('share', '--project', project, '--name', 'Oak', '--visibility', 'titles');
+  const personId = randomUUID();
+  await call('allow', '--project', project, '--command', 'retry', '--person', personId);
+  const key = { campaign_id: 'private-goal-a', task_id: 'T1' };
+  const read = () => store.task(key.campaign_id, key.task_id);
+  const update = values => store.patch('tasks', key, read().version, values, Date.now());
+  const retry_at = Date.now() + 60000;
+  update({ failures: { timeout: 1 }, last_error: 'timeout: PRIVATE LOG', retry_at });
+  const before = snapshot(dir, pairing(db));
+  assert.doesNotMatch(JSON.stringify(before.state), /PRIVATE|private-goal|example-org|first task|T1/);
+  const { taskId } = before.state.projects[0].tasks.find(task => task.state === 'failed');
+  const message = () => ({ type: 'command', commandId: randomUUID(), kind: 'retry', contractVersion: 2,
+    issuedAt: new Date().toISOString(), args: { taskId }, requestedBy: { personId, role: 'admin', via: 'cabinet' } });
+  const run = (msg, view = before) => command(db, dir, farm, msg, view.bindings);
+  assert.equal(run({ ...message(), requestedBy: { ...message().requestedBy, personId: randomUUID() } }).reasonCode, 'kindNotAllowed');
+  update({ blocked: { class: 'B3' } });
+  assert.equal(run(message()).reasonCode, 'wrongState');
+  assert.equal(read().retry_at, retry_at);
+  assert.equal(read().blocked.class, 'B3');
+  update({ blocked: null });
+  const fresh = snapshot(dir, pairing(db));
+  const msg = message();
+  assert.equal(run(msg, fresh).status, 'done');
+  assert.ok(read().retry_at < retry_at);
+  assert.equal(read().failures.timeout, 1);
+  assert.equal(run(msg, fresh).status, 'done');
+  assert.equal(store.get("SELECT count(*) AS n FROM journal WHERE kind='portal-retry'").n, 1);
+});
+
+test('stale dashboard edits cannot grant control of a replacement share', async t => {
+  const { call, pair, approve, share, dir } = fixture(t);
+  await pair();
+  await approve();
+  await share();
+  const stale = await call('status');
+  await call('unshare', '--project', project);
+  await share();
+  await assert.rejects(portalCommand(dir, ['allow', '--project', project, '--command', 'pauseProject', '--person', randomUUID()],
+    () => {}, { revision: stale.revision }), /changed/);
+  assert.deepEqual((await call('status')).projects[0].permissions, []);
+});

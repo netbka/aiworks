@@ -140,6 +140,9 @@ public static class CallerLookup {
         try {
           using (WindowsIdentity identity = new WindowsIdentity(token)) {
             json.Append(",\"ownerSid\":\"").Append(identity.User.Value).Append("\"");
+            using (WindowsIdentity local = WindowsIdentity.GetCurrent()) {
+              json.Append(",\"sameUser\":").Append(identity.User.Equals(local.User) ? "true" : "false");
+            }
           }
         } finally { CloseHandle(token); }
       }

@@ -1,8 +1,19 @@
 # Connect a private farm
 
-The connector runs on the farm as a separate foreground process. It opens one outbound TLS connection. The dashboard stays on loopback. The farm keeps working when the connection drops.
+The farm initiates HTTPS pairing and an outbound secure WebSocket on the portal origin (normally port 443). Commands return over that socket. Leave the dashboard on loopback. NAT and shared IP addresses need no port forwarding. Local work continues offline.
 
-## Pair once
+## Connect in the local Windows dashboard
+
+Open **Settings → AIWorks Portal** in the browser of the Windows account running the dashboard. The dashboard checks the caller before reading or changing farm settings. An installer can pin the trusted HTTPS origin in a private `portal-origin.txt` beside `supervisor.db`. Otherwise enter it yourself. Check the address against a known source.
+
+1. Open **Farms → Add farm** in your company. Paste the one-time code or the entire displayed pairing command into the local form. The form reads only the address and code. It never runs shell text.
+2. Choose a public farm name. Approve that name in the portal, check the local farm ID and address, then choose **Approve and connect** on this computer. The connector runs in a separate worker when the dashboard service starts, even with the browser closed.
+3. Choose the local project, its public alias and visibility. Counts are the default. The steps option adds numbered stages, progress and generic error categories. Use **People → Project access** for each colleague. Allow individual commands locally by Person ID only for people you trust.
+4. Turning off automatic connection stops the managed worker. Revoke access in the portal to remove remote access immediately, including while offline. To disconnect permanently revoke the local key as well. A CLI connector runs independently. Stop it before enabling automatic connection.
+
+The connector retries network failures with a delay of 1 to 30 seconds. After a dropped live connection it allows a bounded interval for the previous session to expire. Check approval, credentials and other active sessions before restarting a stopped connector.
+
+## Pair once from a terminal instead
 
 Use a reviewed installation with Node 22.5 or later and its dependencies installed. Set `AIWORKS_DATA` to the initialized supervisor data directory. Use `node src/supervisor/cli.mjs portal` in a source checkout where the `aiworks` executable is not installed.
 
@@ -21,7 +32,7 @@ Replace angle-bracket placeholders before running commands. Keep the connector r
 
 ## Share one project
 
-Use a repository name or a local project ID with a running or paused goal. Only shared projects appear. The alias is public to permitted people, so keep it free of customer details. The portal gets counts by state using opaque task IDs, versions and timestamps for active and paused goals. It receives no task titles, source, logs or reports. If the full snapshot exceeds 1 MiB or a project has over 2,000 tasks, the connector stops without sending a partial snapshot. Reduce sharing before reconnecting.
+Use a configured repository, a connected local project or a project with a running or paused goal. Only shared projects appear. The alias is public to permitted people, so keep it free of customer details. The portal gets counts by state using opaque task IDs, versions and timestamps for active and paused goals. For individual steps add `--visibility titles` when sharing. The connector generates public labels, keeping original titles, local identifiers, source, logs and reports private. If the full snapshot exceeds 1 MiB or a project has over 2,000 tasks, the connector stops without sending a partial snapshot. Reduce sharing before reconnecting.
 
 In **People → Project access**, the owner selects **No access**, **View only** or **Manage** for each person and project. Management also requires explicit farm-side permission. Verify the person’s ID next to their name in **People**. The ID identifies the account and is not a login credential. Use the same procedure for the owner to control their own project. A role in the company is insufficient.
 
@@ -32,7 +43,7 @@ aiworks portal disallow --project example-org/sampleapp --person <person-uuid> -
 aiworks portal unshare --project example-org/sampleapp
 ```
 
-Pause stops new work in this project. Running steps finish. Resume requires the trusted revision and applies only to project pauses made through this pairing. A local pause requires local intervention. Any other command is refused. Revoke in both places when access ends. Unsharing removes the project from the next full snapshot. If offline, revoke portal access there immediately.
+Pause stops new work in this project. Running steps finish. Resume requires the trusted revision and applies only to project pauses made through this pairing. A local pause requires local intervention. On itemized projects an explicit `--command retry` lets that person bring forward one pending automatic retry after a worker failure. It preserves retry counts, budget checks, waits for provider limits, blockers and local pauses. Other commands are refused. Revoke in both places when access ends. Unsharing removes the project from the next full snapshot. If offline, revoke portal access there immediately.
 
 ## Revoke or roll back
 
