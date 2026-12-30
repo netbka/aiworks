@@ -98,7 +98,7 @@ export function showPortal(content, { el, panel, post }) {
     display(root, connection);
     if (!link.approved) return;
     const available = choices.filter(key => !link.projects.some(p => p.key === key));
-    cards.append(panel('Share a project', link.projects.length
+    cards.append(panel('Share a project', link.projects.length || !available.length
       ? 'Only selected projects are sent. To change visibility, stop sharing and add the project again.'
       : 'No projects shared yet. Choose one below to see it in Farms. Only you can see it until you grant access in People.',
       available.length ? form('Share project', data => request('share', data),
