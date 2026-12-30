@@ -12,6 +12,7 @@ import { awaitingAcceptance, passedCheck, pendingChanges } from '../result-revie
 import { authorityChange } from './authority-path.mjs';
 import { deployAdapter } from './deploy.mjs';
 import { evaluateEligibility, mergedEventReader } from './eligibility.mjs';
+import { confirmExternal, externalDestination, externalProblem, outsideTask, tipParents } from './external.mjs';
 import { pinGrant, pinnedGrant, projectReleasePointer, readProjectGrant } from './grant-source.mjs';
 import { findInstructions, instructionsAdapter, INSTRUCTIONS_DESTINATION, pinInstructions, pinnedInstructions, publishRecord, treeReader } from './instructions.mjs';
 import { releaseCommandsStopped, runReleaseCommand } from './runner.mjs';
@@ -67,7 +68,7 @@ function context(c, id) {
 function newestMerge(c, project, repo, base) {
   if (!base) return null;
   const events = c.store.all("SELECT j.seq, j.campaign_id, j.detail FROM journal j JOIN campaigns c ON c.id = j.campaign_id " +
-    "WHERE j.kind = 'merged' AND json_extract(c.declaration, '$.target.projectId') = ? ORDER BY j.seq DESC", project);
+    "WHERE j.kind IN ('merged','release-merge-confirmed') AND json_extract(c.declaration, '$.target.projectId') = ? ORDER BY j.seq DESC", project);
   c.releaseOrderMemo ??= new Map();
   const key = `${project}:${base}:${events[0]?.seq ?? 0}`;
   if (c.releaseOrderMemo.has(key)) return c.releaseOrderMemo.get(key);
@@ -180,15 +181,19 @@ function taskEvidence(c, campaign, task, spec) {
 /** All production readers are positive evidence from the store, fresh base and
  * actual project preflight. No rehearsal reader is used by the supervisor. */
 function evaluate(c, ctx, row, grant, repo, wayBack) {
-  const campaign = c.store.campaign(ctx.id), decl = campaign.declaration, task = c.store.task(ctx.id, row.task_id);
-  const spec = specsOf(c.store, ctx.id, decl).get(row.task_id);
-  if (!task || !spec) return { eligible: false, failed: [{ reason: 'The assigned task is no longer present' }] };
+  const campaign = c.store.campaign(ctx.id), decl = campaign.declaration;
   const candidate = { project: row.project, destinationId: row.destination, taskId: row.task_id, verifiedSha: row.verified_sha };
   const merged = mergedEventReader(c.store, ctx.id)(candidate);
-  const verification = taskEvidence(c, campaign, task, spec);
+  const outside = Boolean(merged?.reviewDigest);
+  const task = c.store.task(ctx.id, row.task_id);
+  const spec = specsOf(c.store, ctx.id, decl).get(row.task_id);
+  if (!outside && (!task || !spec)) return { eligible: false, failed: [{ reason: 'The assigned task is no longer present' }] };
+  const problem = merged?.external && externalProblem(c, campaign, grant, merged, row.destination, wayBack?.live);
+  const verification = outside ? { taskState: 'done', verdict: problem ? null : 'accepted', targetSha: merged.sha,
+    verifySession: merged.verifier, implementSessions: [merged.implementer], reportDigest: merged.reportDigest } : taskEvidence(c, campaign, task, spec);
   const protectedChange = authorityProblem(c, decl, repo, grant.base, row.verified_sha);
-  const current = ancestor(c, repo, merged?.mergeCommit, grant.base) && task.verified_sha === row.verified_sha;
-  const from = wayBack?.live?.revision ?? ownBase(c, repo, merged, row.verified_sha) ?? task.base_sha;
+  const current = ancestor(c, repo, merged?.mergeCommit, grant.base) && (outside || task.verified_sha === row.verified_sha);
+  const from = wayBack?.live?.revision ?? merged?.from ?? ownBase(c, repo, merged, row.verified_sha) ?? task.base_sha;
   const diff = runGit(c, repo, ['diff', '--name-status', '-z', '--no-renames', from, row.verified_sha]);
   let paths = null;
   if (diff.ok) {
@@ -207,7 +212,7 @@ function evaluate(c, ctx, row, grant, repo, wayBack) {
     return Boolean(mergedEventReader(c.store, ctx.id)({ taskId: dep, verifiedSha: t.verified_sha })) && ancestor(c, repo, t.verified_sha, row.verified_sha);
   };
   // A release needs a gate that ran every test file: a verification that counted cached files (test-cache.mjs) is not one.
-  const gatePassed = task.verification?.gate?.exit === '0' && !gateFailure(task.verification.gate) && !task.verification.gate.cached && passedCheck(task, spec.acceptance);
+  const gatePassed = outside ? !problem : task.verification?.gate?.exit === '0' && !gateFailure(task.verification.gate) && !task.verification.gate.cached && passedCheck(task, spec.acceptance);
   const result = evaluateEligibility(candidate, {
     switches: () => releaseSwitches({ dataDir: c.dataDir, config: c.config, store: c.store, project: row.project, destination: row.destination, grant }),
     grant: () => grant.reason ? null : grant.loaded,
@@ -220,23 +225,23 @@ function evaluate(c, ctx, row, grant, repo, wayBack) {
     checks: () => ({ sha: row.verified_sha, required: [{ name: 'independent verifier project gate', conclusion: gatePassed ? 'success' : 'unknown' }],
       preflight: wayBack?.knownGood === true && wayBack?.rollback === true }),
     wayBack: () => wayBack ?? { knownGood: false, rollback: false },
-    dependencies: () => ({ independent: spec.dependsOn.length === 0, tasks: spec.dependsOn.map((id) => ({ taskId: id, released: covered(id) })) }),
+    dependencies: () => outside ? { independent: true } : ({ independent: spec.dependsOn.length === 0, tasks: spec.dependsOn.map((id) => ({ taskId: id, released: covered(id) })) }),
     destinationState: () => ({ lockHeld: !destState.free && destState.releaseId !== row.id,
       unknownRelease: !destState.free && destState.releaseId !== row.id && ['unknown', 'rollback-failed'].includes(destState.state) }),
-    ownerReserved: () => ({ reported: Boolean(protectedChange || task.blocked || task.result?.result !== 'resolved') }),
+    ownerReserved: () => ({ reported: Boolean(protectedChange || (!outside && (task.blocked || task.result?.result !== 'resolved'))) }),
     role: releaseRoleReader({ store: credentialStoreFrom(c.config.release?.credentialStore ?? { kind: 'windows' }),
       refFor: () => grant.record?.destinations.find((d) => d.id === row.destination)?.credential?.ref }),
   }, { now: c.now() });
-  const extra = !['registered', 'finished'].includes(campaign.control) ? 'The campaign is paused or cancelled'
+  const extra = problem || (!['registered', 'finished'].includes(campaign.control) ? 'The campaign is paused or cancelled'
     : maintenance(c) ? 'Runtime maintenance is draining releases'
       : c.unmergedRevision() ? 'Release requires the trusted merged runtime'
         : grant.reason ?? protectedChange ?? (wayBack?.live && !ancestor(c, repo, wayBack.live.revision, merged?.mergeCommit)
-          ? 'The live revision is not an ancestor of this release; an older or divergent artifact will not be deployed' : null);
+          ? 'The live revision is not an ancestor of this release; an older or divergent artifact will not be deployed' : null));
   if (extra) { result.eligible = false; result.failed.unshift({ check: 'authority', reason: extra }); }
   return result;
 }
 
-function forwardGate(c, ctx, row, repo, grant) {
+function forwardGate(c, ctx, row, repo, grant, live) {
   const campaign = c.store.campaign(ctx.id);
   if (!['registered', 'finished'].includes(campaign.control) || maintenance(c)) return 'Admissions are paused';
   if (c.unmergedRevision()) return 'Release requires the trusted merged runtime';
@@ -245,8 +250,12 @@ function forwardGate(c, ctx, row, repo, grant) {
   const newest = newestMerge(c, row.project, repo, grant.base);
   if (newest && (newest.campaign_id !== row.campaign_id || newest.detail.sha !== row.verified_sha)) return 'A newer verified merge is waiting to be released';
   const event = mergedEventReader(c.store, ctx.id)({ taskId: row.task_id, verifiedSha: row.verified_sha });
-  if (!ancestor(c, repo, event?.mergeCommit, grant.base) || task?.verified_sha !== row.verified_sha || task.state !== 'done' || task.blocked ||
-      pendingChanges(c.store, ctx.id, row.task_id, row.verified_sha) || awaitingAcceptance(c.store, campaign, task)) return 'The exact merged and accepted candidate is no longer current';
+  if (event?.external) {
+    const problem = externalProblem(c, campaign, grant, event, row.destination, live);
+    if (problem) return problem;
+  }
+  if (!ancestor(c, repo, event?.mergeCommit, grant.base) || (!event.reviewDigest && (task?.verified_sha !== row.verified_sha || task.state !== 'done' || task.blocked ||
+      pendingChanges(c.store, ctx.id, row.task_id, row.verified_sha) || awaitingAcceptance(c.store, campaign, task)))) return 'The exact merged and accepted candidate is no longer current';
   return authorityProblem(c, campaign.declaration, repo, grant.base, row.verified_sha) ??
     releaseGate({ config: c.config, dataDir: c.dataDir, store: c.store, project: row.project, destination: row.destination, grant });
 }
@@ -315,9 +324,9 @@ async function drive(c, ctx, initial, repo) {
     if (destination?.kind !== 'deploy') throw new Error('Only post-merge project deployment is connected to this continuation');
     const adapter = deployAdapter({ destination, repo: repo.path, config: c.config, dataDir: c.dataDir, store: c.store, clock: () => c.now(),
       mutate: (fn) => c.fenced(ctx, fn),
-      beforeDeploy: async () => {
+      beforeDeploy: async (live) => {
         grant = await fresh();
-        return forwardGate(c, ctx, release(c.store, row.id), repo, grant);
+        return forwardGate(c, ctx, release(c.store, row.id), repo, grant, live);
       },
       runCommand: (args) => c.fenced(ctx, () => runReleaseCommand({ ...args, mutate: (fn) => c.fenced(ctx, fn) })) });
     const options = { lease: leaseOf(c, ctx), now: () => c.now() };
@@ -326,7 +335,7 @@ async function drive(c, ctx, initial, repo) {
       if (gate) { waiting(c, ctx, c.store.task(ctx.id, row.task_id), row.destination, gate); return; }
       const proof = await adapter.preflight({ ...row, step_key: row.id + '.preflight' });
       grant = await fresh();
-      if (!grant.reason) expectRelease(c, ctx, grant, c.store.task(ctx.id, row.task_id), repo);
+      if (!grant.reason) expectRelease(c, ctx, grant, row, repo);
       const result = evaluate(c, ctx, row, grant, repo, proof);
       c.fenced(ctx, () => c.store.run('UPDATE releases SET eligibility = ?, reason = ?, updated_at = ? WHERE id = ?',
         result, result.failed[0]?.reason ?? null, c.now(), row.id));
@@ -473,7 +482,7 @@ async function publishCandidate(c, ctx, campaign, repo) {
   const fetched = await c.fetchBase(repo.path, decl.target.baseBranch, decl.target.repository);
   if (!fetched.ok) return null;
   const newest = newestMerge(c, project, repo, fetched.sha);
-  if (newest?.campaign_id !== campaign.id || newest.detail.local) return null;
+  if (newest?.campaign_id !== campaign.id || newest.detail.local || newest.detail.external) return null;
   const task = c.store.task(campaign.id, newest.detail.task), mergeCommit = newest.detail.mergeCommit;
   const spec = specsOf(c.store, campaign.id, decl).get(newest.detail.task);
   if (!task || !spec || spec.deliverable !== 'commit' || task.state !== 'done' || task.verified_sha !== newest.detail.sha || !/^[0-9a-f]{40}$/.test(mergeCommit ?? '')) return null;
@@ -568,7 +577,7 @@ async function releaseSteps(c) {
   // owner still has its grant read once through one of its campaigns, so a grant given before the first merge is
   // recorded and the test cache offers it no cached gate (work item 84). Releases already planned are driven by the
   // recovery loop above, keyed by release, whichever campaign the pass picks here.
-  const merging = new Set(c.store.all("SELECT DISTINCT campaign_id FROM journal WHERE kind = 'merged'").map((row) => row.campaign_id));
+  const merging = new Set(c.store.all("SELECT DISTINCT campaign_id FROM journal WHERE kind IN ('merged','release-merge-confirmed')").map((row) => row.campaign_id));
   const projects = new Map();
   for (const campaign of c.store.all("SELECT * FROM campaigns WHERE control IN ('registered', 'finished') ORDER BY created_at DESC")) {
     const target = campaign.declaration?.target;
@@ -616,17 +625,24 @@ async function releaseCandidate(c, campaigns, merging) {
     // Never AIWorks's own live runtime or repository, by a grant or by instructions.
     if (ownRuntime(c, decl, repo)) return null;
     pointer = projectReleasePointer(c, decl);
-    if (merging.has(lead.id)) {
+    const external = pointer && externalDestination(c, decl.target);
+    if (merging.has(lead.id) || external) {
       const fetched = await c.fetchBase(repo.path, decl.target.baseBranch, decl.target.repository);
       const newest = fetched.sha ? newestMerge(c, decl.target.projectId, repo, fetched.sha) : null;
       chosen = campaigns.find((campaign) => campaign.id === newest?.campaign_id) ?? lead;
+      if (external && fetched.sha && newest?.detail.mergeCommit !== fetched.sha &&
+          c.config.release.deployedRevisions?.[decl.target.projectId]?.[external] !== fetched.sha) {
+        const tip = tipParents(c, repo, fetched.sha);
+        const known = tip && outsideTask(c.store, decl.target.projectId, tip.head);
+        chosen = campaigns.find((campaign) => campaign.id === known?.campaign_id) ?? chosen;
+      }
     }
   } catch (error) {
     logGrantError(c, decl?.target?.projectId ?? lead.id, error.message);
     return { campaign: lead, error: String(error.message) };
   }
   grantErrors.get(c)?.delete(decl?.target?.projectId ?? lead.id);
-  if (merging.has(chosen.id)) return { campaign: chosen, merging: true };
+  if (merging.has(chosen.id) || (pointer && externalDestination(c, chosen.declaration.target))) return { campaign: chosen, merging: true };
   return pointer ? { campaign: chosen, merging: false, repo } : null;
 }
 
@@ -645,29 +661,38 @@ async function releaseCampaign(c, ctx, campaign) {
     }
     const grant = await checkedGrant(c, ctx, decl, repo, { fresh: false });
     if (grant.reason) { waiting(c, ctx, null, null, grant.reason); return false; }
-    const newest = newestMerge(c, decl.target.projectId, repo, grant.base);
+    let newest = newestMerge(c, decl.target.projectId, repo, grant.base);
+    const external = externalDestination(c, decl.target);
+    if (external && newest?.detail.mergeCommit !== grant.base && grant.record.destinations.some((d) => d.id === external && d.kind === 'deploy')) {
+      if (c.config.release.deployedRevisions?.[decl.target.projectId]?.[external] === grant.base) return false;
+      await confirmExternal(c, ctx, decl, repo, grant, external);
+      newest = newestMerge(c, decl.target.projectId, repo, grant.base);
+      if (newest?.detail.mergeCommit !== grant.base) return false;
+    }
     if (newest?.campaign_id !== campaign.id) return false;
-    const task = c.store.task(campaign.id, newest.detail.task);
-    if (task?.state !== 'done' || task.verified_sha !== newest.detail.sha || !ancestor(c, repo, newest.detail.mergeCommit, grant.base)) return false;
-    expectRelease(c, ctx, grant, task, repo);
+    const event = newest.detail;
+    const task = c.store.task(campaign.id, event.task);
+    if (!event.reviewDigest && (task?.state !== 'done' || task.verified_sha !== event.sha)) return false;
+    const resultRef = { task_id: event.task, verified_sha: event.sha };
+    expectRelease(c, ctx, grant, resultRef, repo);
     for (const destination of grant.record.destinations) {
+      if (event.external && destination.id !== event.destination) continue;
       if (destination.kind !== 'deploy') {
         waiting(c, ctx, null, destination.id, 'Automatic continuation supports deploy after the merge gate; this destination kind is not connected'); continue;
       }
-      for (const task of [c.store.task(campaign.id, newest.detail.task)]) {
-        if (task.state !== 'done' || !task.verified_sha) continue;
-        const candidate = { project: decl.target.projectId, destination: destination.id, task_id: task.task_id, verified_sha: task.verified_sha };
-        const event = mergedEventReader(c.store, campaign.id)({ taskId: task.task_id, verifiedSha: task.verified_sha });
-        if (!event || !ancestor(c, repo, event.mergeCommit, grant.base)) continue;
+      {
+        const candidate = { project: decl.target.projectId, destination: destination.id, ...resultRef };
+        const recorded = mergedEventReader(c.store, campaign.id)({ taskId: event.task, verifiedSha: event.sha });
+        if (!recorded || recorded.mergeCommit !== event.mergeCommit || !ancestor(c, repo, event.mergeCommit, grant.base)) continue;
         if (c.store.get('SELECT id FROM releases WHERE project = ? AND destination = ? AND verified_sha = ? LIMIT 1', candidate.project, candidate.destination, candidate.verified_sha)) continue;
         const result = evaluate(c, ctx, candidate, grant, repo, null);
         const gatePassed = result.inputs?.evidence?.checks?.required?.every((check) => check.conclusion === 'success') === true;
         const failure = result.failed.find((item) => item.check !== 'E9' && !(item.check === 'E8' && gatePassed));
-        if (failure) { waiting(c, ctx, task, destination.id, failure.reason, result); continue; }
+        if (failure) { waiting(c, ctx, resultRef, destination.id, failure.reason, result); continue; }
         const row = c.fenced(ctx, () => {
           if (c.store.get('SELECT id FROM releases WHERE project = ? AND destination = ? AND verified_sha = ? LIMIT 1', candidate.project, candidate.destination, candidate.verified_sha)) return null;
-          return createRelease(c.store, { project: candidate.project, destination: destination.id, campaignId: campaign.id, taskId: task.task_id,
-            verifiedSha: task.verified_sha, grantVersion: grant.record.version, grantDigest: grant.digest,
+          return createRelease(c.store, { project: candidate.project, destination: destination.id, campaignId: campaign.id, taskId: event.task,
+            verifiedSha: event.sha, grantVersion: grant.record.version, grantDigest: grant.digest,
             steps: ['deploy', 'check'], lease: leaseOf(c, ctx), now: c.now() });
         });
         if (!row) continue;

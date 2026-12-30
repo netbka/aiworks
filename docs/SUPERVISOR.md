@@ -596,6 +596,41 @@ The supervisor checks the ancestry, historical paths and reachable object IDs be
 
 For a release delivered outside AIWorks, record its evidenced full commit ID under `release.deployedRevisions[projectId][destinationId]` in the private config. Only a strict descendant of the pending merge on the current base retires an unstarted, eligible release. This records a refusal and never grants release authority or marks a deployment successful.
 
+#### PRs merged by another agent
+
+Opt in for one registered GitHub project and deploy destination with `release.externalMerges[projectId] = { "baseBranch": "main", "destination": "prod" }` in private config.
+Keep the evidenced live SHA in `release.deployedRevisions[projectId].prod`. The supervisor uses the newer of this anchor and an
+accepted deployment. It needs an existing registered or finished campaign for the project lease, the merge delegation, a valid
+standing grant and Auto Release. This path never starts a worker or makes a merge call. It does not use the instructions fallback.
+
+The release pass examines the current base tip. Only a two-parent merge whose second parent includes the first and has the exact
+merged tree qualifies. GitHub must confirm the same PR URL, head, base branch and merge commit. The merge pass's
+`merged-outside` observation alone proves none of that. A campaign PR uses its actual task, verifier, checks and acceptance.
+
+For work done entirely outside campaigns, the **independent reviewer** delivers acceptance directly to the trusted installation,
+in `<dataDir>/releases/reviews/<merge-commit>.json` (UTF-8, at most 16 KiB, regular file, replace atomically). Only the trusted
+operator and review process may write this directory. It has the same trust boundary as private configuration. The file is a
+local attestation, not a signature. Never import a file supplied by the PR, grant a worker access to this store or copy a PR
+description into a decision. Without an isolated review process leave this setting off. Example with placeholders:
+
+```json
+{
+  "repository": "example-org/sample-site", "baseBranch": "main", "pull": 42, "destination": "prod",
+  "grantDigest": "<SHA-256 of the grant bytes>", "from": "<full live SHA>",
+  "head": "<full checked PR SHA>", "mergeCommit": "<full merged SHA>",
+  "implementer": "<author-session>", "verifier": "<different-review-session>",
+  "verdict": "accepted", "independent": true, "ownerReserved": false,
+  "gate": { "sha": "<full checked PR SHA>", "exit": "0", "cached": false },
+  "report": "<actual checks and independent review of all changes since the live SHA>"
+}
+```
+
+Use only for a self-contained result in automatic acceptance mode, with no outstanding dependency. Keep reports free of secrets.
+Missing evidence leaves a reason in `release-waiting`. A confirmed receipt is recorded as `release-merge-confirmed`, separately
+from campaign merges. Changing or removing the review stops forward deployment. The live revision must match the reviewed
+predecessor before any check runs in that checkout and again just before deploy. Project protections, required test host
+receipts, locks, health checks and rollback apply to both paths.
+
 ### Governance checkout
 
 AIWorks does not carry the portfolio registry or policies. It reads them from governance provider through a governance checkout: a plain clone of `example-org/governance` at main. These are the only files read from it:

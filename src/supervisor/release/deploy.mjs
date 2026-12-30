@@ -147,19 +147,20 @@ export function deployAdapter({ destination, repo, config, dataDir, store, merge
 
   /** The revision to deploy, after the tree check of AUTO_RELEASE.md 7.2 step 3: { revision } or { refused: reason }. */
   function revisionOf(r) {
-    let commit;
+    let commit, expectedLive;
     if (destination.kind === 'deploy') {
       let event;
       try { event = (merged ?? mergedEventReader(store, r.campaign_id))({ taskId: r.task_id, verifiedSha: r.verified_sha }); } catch { event = undefined; }
       if (!event || event.task !== r.task_id || event.sha !== r.verified_sha) return { refused: `the merge gate recorded no merged event for task ${r.task_id} at ${r.verified_sha}` };
       commit = event.mergeCommit;
+      if (event.external) expectedLive = event.from;
     } else commit = r.merge_commit;
     if (!SHA.test(commit ?? '')) return { refused: 'no merge commit is recorded for this release' };
     const off = hooksOff(r);
     const merge = git(repo, off, 'rev-parse', '--verify', '-q', `${commit}^{tree}`), verified = git(repo, off, 'rev-parse', '--verify', '-q', `${r.verified_sha}^{tree}`);
     if (!merge.ok || !verified.ok || !SHA.test(merge.stdout) || !SHA.test(verified.stdout)) return { refused: `the trees of merge commit ${commit} and verified revision ${r.verified_sha} could not be read` };
     if (merge.stdout !== verified.stdout) return { refused: `merge commit ${commit} does not hold the verified tree of ${r.verified_sha}: the merged code is not the checked code` };
-    return { revision: commit };
+    return { revision: commit, expectedLive };
   }
 
   /** A clean, detached release checkout at `revision`, under the release's own directory. Returns its path. */
@@ -208,7 +209,7 @@ export function deployAdapter({ destination, repo, config, dataDir, store, merge
     const target = revisionOf(r);
     if (target.refused) return target;
     // `repo` lets a later read-only health check (release/health.mjs) remake the checkout; it stays in the data directory.
-    return { record: save(r, { version: 1, release: r.id, revision: target.revision, repo: resolve(repo), previousDigest: null, deployedDigest: null,
+    return { record: save(r, { version: 1, release: r.id, ...target, repo: resolve(repo), previousDigest: null, deployedDigest: null,
       deploy: 'not-started', rollback: 'not-started', runs: 0 }), dir: checkout(r, target.revision) };
   }
 
@@ -232,7 +233,7 @@ export function deployAdapter({ destination, repo, config, dataDir, store, merge
     checkout(r, record.revision);
     Object.assign(record, read(r));
     if (!git(repo, hooksOff(r), 'merge-base', '--is-ancestor', before.revision, record.revision).ok) return { outcome: 'refused' };
-    const blocked = await beforeDeploy();
+    const blocked = await beforeDeploy(before);
     if (blocked !== null) { tell(r, 'release-deploy-waiting', { reason: blocked }); return { outcome: 'unknown' }; }
     record.previousDigest = before.digest;
     record.deploy = 'started'; // intent before effect: from here on the deploy may have run
@@ -348,6 +349,9 @@ export function deployAdapter({ destination, repo, config, dataDir, store, merge
     const live = await look(r, prepared.record, prepared.dir);
     if (!live?.revision || !live.digest || live.rollbackReady !== live.digest) return { knownGood: false, rollback: false,
       reason: 'Observe must identify the live revision and its retained rollback artifact' };
+    if (prepared.record.expectedLive && live.revision !== prepared.record.expectedLive) {
+      return { knownGood: false, rollback: false, live, reason: 'The live revision differs from the reviewed predecessor' };
+    }
     const current = checkout(r, live.revision);
     const health = await command(r, prepared.record, 'check', current);
     // freeGB: the free disk space observe reported, or null; a destination with minFreeGB needs it (E9, and again here before deploy).

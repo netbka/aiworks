@@ -8,6 +8,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, write
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../src/supervisor/store.mjs';
+import { saveSettings } from '../../src/supervisor/project-settings.mjs';
 import { Controller } from '../../src/supervisor/controller.mjs';
 import { campaignStart, campaignStatus } from '../../src/supervisor/api.mjs';
 import { releasePass } from '../../src/supervisor/release/controller.mjs';
@@ -89,6 +90,84 @@ appendFileSync(at('calls.log'),${JSON.stringify(name + '\n')}); ${body}`);
   };
   return r;
 }
+
+for (const native of [true, false]) test(`external merge needs the exact GitHub receipt and ${native ? 'campaign' : 'private'} acceptance before any deploy`, { skip: skipWithoutSqlite }, async (t) => {
+  const r = rig(t), p = r.project('sample-site'), repository = p.decl.target.repository;
+  const url = `https://github.com/${repository}/pull/42`, folder = join(r.dataDir, 'releases', 'reviews');
+  mkdirSync(folder, { recursive: true });
+  const file = join(folder, p.merged + '.json'), response = join(r.root, 'response.json');
+  const review = { repository, baseBranch: 'main', destination: 'prod', head: p.verified, mergeCommit: p.merged, from: p.base, pull: 42,
+    grantDigest: createHash('sha256').update(JSON.stringify(p.record)).digest('hex'), implementer: 'author', verifier: 'reviewer',
+    verdict: 'accepted', independent: true, ownerReserved: false, report: 'Synthetic independent review and full project check',
+    gate: { sha: p.verified, exit: '0', cached: false } };
+  r.store.run("DELETE FROM journal WHERE kind='merged'");
+  if (native) {
+    r.store.run("UPDATE tasks SET pr_url=?, blocked='held'", url);
+    r.store.journal(p.id, 'merged-outside', { task: 'T1', sha: p.verified, url, base: p.merged }, r.clock);
+  } else {
+    r.store.run('UPDATE tasks SET head_sha=NULL, verified_sha=NULL');
+    r.store.run('DELETE FROM operations');
+  }
+  const fake = join(r.root, 'read.mjs');
+  writeFileSync(fake, `import {readFileSync} from 'node:fs'; console.log(readFileSync(${JSON.stringify(response)},'utf8'));`);
+  const reply = (head) => writeFileSync(response, JSON.stringify({ html_url: url, merged: true, head: { sha: head },
+    base: { ref: 'main' }, merge_commit_sha: p.merged }));
+  r.config.commands = { gh: [process.execPath, fake] };
+  r.config.merges = { delegatedTo: 'supervisor', repositories: [repository] };
+  r.config.release.externalMerges = { [p.id]: { baseBranch: 'main', destination: 'prod' } };
+  r.config.release.deployedRevisions = { [p.id]: { prod: p.base } };
+  r.c = r.controller();
+  const tick = async () => { r.clock += 61000; await releasePass(r.c); await r.c.drainReleases(); };
+  reply(p.verified);
+  await tick();
+  if (native) {
+    r.store.run('UPDATE tasks SET blocked=NULL');
+    const protect = (version, protectedAreas) => saveSettings(r.store, { project: repository, expectedVersion: version,
+      requestId: 'external-protect-' + version, settings: { protectedAreas } }, r.clock);
+    protect(0, ['src']);
+    await tick();
+    assert.equal(r.store.get('SELECT id FROM releases'), null);
+    protect(1, []);
+  }
+  else {
+    for (const bad of [{ verifier: review.implementer }, { gate: { ...review.gate, cached: true } }, { head: p.base }, { ownerReserved: true }, { from: p.verified }]) {
+      writeFileSync(file, JSON.stringify({ ...review, ...bad })); await tick();
+    }
+    writeFileSync(file, JSON.stringify(review));
+    r.c.config.checkServices = [{ name: 'lab', enabled: false, projects: { [repository]: { required: true } } }];
+    await tick();
+    assert.equal(r.store.get("SELECT 1 FROM journal WHERE kind='release-merge-confirmed'"), null);
+    r.c.config.checkServices = [];
+    reply(p.base); await tick();
+  }
+  assert.deepEqual(p.calls(), []);
+  reply(p.verified);
+  if (!native) {
+    const original = r.c.fetchBase.bind(r.c);
+    let revoke = true;
+    r.c.fetchBase = async (...args) => {
+      if (revoke && args[3]?.fresh && r.store.get('SELECT id FROM releases')) {
+        revoke = false;
+        writeFileSync(file, '{}');
+      }
+      return original(...args);
+    };
+    await tick();
+    assert.equal(revoke, false);
+    assert.deepEqual(p.calls(), []);
+    writeFileSync(file, JSON.stringify(review));
+    const live = join(p.site, 'live.json'), old = readFileSync(live);
+    writeFileSync(live, JSON.stringify({ revision: p.verified, digest: 'sha256:unreviewed' }));
+    await tick();
+    assert.deepEqual(p.calls(), ['observe']);
+    writeFileSync(live, old);
+  }
+  await tick(); await tick();
+  assert.equal(p.calls().filter((n) => n === 'deploy').length, 1, JSON.stringify(r.store.all("SELECT detail FROM journal WHERE kind='release-waiting'").map(x => x.detail.reason)));
+  assert.equal(r.store.get('SELECT state FROM releases').state, 'accepted');
+  assert.equal(JSON.parse(readFileSync(join(p.site, 'live.json'))).revision, p.merged);
+  assert.equal(r.store.get("SELECT count(*) n FROM journal WHERE kind='merged'").n, 0);
+});
 
 test('a recorded descendant already deployed from main retires the old candidate without running any command', { skip: skipWithoutSqlite }, async (t) => {
   const r = rig(t), p = r.project('sample-site');
