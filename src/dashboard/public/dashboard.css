@@ -641,6 +641,16 @@ button.watch-fold:hover{background:#f5f7fc}
 }
 
 .portal-settings [hidden]{display:none}
+.portal-settings .panel>.start-form,.portal-settings .panel>.portal-body,.portal-settings .panel>.subtext{padding:16px 20px 20px}
+.portal-settings .panel>.start-form>.field:first-child{margin-top:0}
+.portal-settings .panel>.start-form>.subtext:first-child{margin-top:0}
+.portal-settings .portal-note{margin:0 0 14px}
+.portal-settings .portal-body code{overflow-wrap:anywhere}
+.portal-settings .portal-body .choice{height:auto;align-items:flex-start}
+.portal-settings .portal-body .choice input{flex-shrink:0}
+.portal-settings .portal-body details{border-top:1px solid var(--line);padding-top:6px}
+.portal-settings .portal-body .subtext+.button{margin-top:12px}
+.portal-settings .panel-header>a{font-weight:600}
 .portal-settings{max-width:780px;overflow-wrap:anywhere}
 .portal-cards,.portal-body{display:grid;gap:14px}
 .portal-note:empty{display:none}

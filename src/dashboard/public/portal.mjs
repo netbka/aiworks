@@ -32,7 +32,8 @@ export function showPortal(content, { el, panel, post }) {
       if (!root.isConnected) return;
       revision = view.link.revision;
       draw(view);
-      note.textContent = action === 'status' ? '' : action === 'revoke' ? 'Local key disabled. Revoke the farm in Portal too.' : 'Saved on this computer.';
+      note.textContent = action === 'status' ? '' : action === 'revoke' ? 'Local key disabled. Revoke the farm in Portal too.' :
+        action === 'unshare' ? 'Removed here. If offline, revoke access in Portal immediately.' : 'Saved on this computer.';
     } catch (error) {
       note.textContent = error.known ? error.message : 'Could not check the connection. Refresh before trying again.';
       note.append(' ', button('Refresh', () => request('status')));
@@ -59,7 +60,7 @@ export function showPortal(content, { el, panel, post }) {
       }, pinned ? hint(pinned) : field('Trusted Portal address', input('portal', 'https://portal.example.test', { type: 'url' })),
       field('2. Paste the one-time code or the copied command', code),
       field('3. Public farm name', input('name', 'Orchard', { maxlength: 80 })),
-      hint('Only the farm name and public key are sent. Select projects after approval.')), pinned ? farms(pinned) : null),
+      hint('Pairing sends the code, farm name and public key. Choose projects after approval.')), pinned ? farms(pinned) : null),
       panel('Behind a router?', null, hint('The farm opens an outbound HTTPS and WebSocket connection. No incoming ports or public IP are needed.')));
       return;
     }
@@ -67,7 +68,7 @@ export function showPortal(content, { el, panel, post }) {
     const disconnect = el('details', {}, el('summary', {}, 'Disconnect this farm'),
       hint('This removes local permissions. Revoke this farm in Portal too. Paused work stays paused.'),
       button('Revoke local key', () => request('revoke', { farm })));
-    const info = el('div', { class: 'portal-body' }, hint(link.portal), el('code', {}, farm));
+    const info = el('div', { class: 'portal-body' }, hint(link.portal), el('code', {}, 'Farm ID · ' + farm));
     if (link.keyCleanupPending) info.append(hint('Key removal failed. Restore the credential store and repeat the revocation.'));
     else if (!link.approved) {
       info.append(form('Approve and connect', () => request('approve', { portal: link.portal, farm }),
@@ -83,11 +84,13 @@ export function showPortal(content, { el, panel, post }) {
       info.append(line, hint('Outbound only · Closing the browser does not stop the dashboard service.'));
     }
     info.append(disconnect);
-    cards.append(panel(link.name, 'Farm ID', info, farms(link.portal)));
+    const next = link.approved ? 'Manage the connection on this computer.' :
+      'In Farms, choose Check connection and approve the name shown here. Then confirm below.';
+    cards.append(panel(link.name, link.keyCleanupPending ? 'Disconnected' : next, info, farms(link.portal)));
     display(root, connection);
     if (!link.approved) return;
     const available = choices.filter(key => !link.projects.some(p => p.key === key));
-    cards.append(panel('Share a project', 'Only selected projects are sent. The public name is visible to people with access.',
+    cards.append(panel('Share a project', 'Only selected projects are sent. To change visibility, stop sharing and add the project again.',
       available.length ? form('Share project', data => request('share', data),
         field('Local project', choice('project', [['', 'Choose a project'], ...available.map(key => [key, key])])),
         field('Public project name', input('name', 'Garden', { maxlength: 80 })),
