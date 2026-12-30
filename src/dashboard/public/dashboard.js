@@ -1,3 +1,4 @@
+import { showPortal } from '/portal.mjs';
 import { homeBlocks } from '/home.mjs';
 import { boardBlocks, nowBlocks } from '/watch.mjs';
 import { MOVED_DRAFTS, adoptDrafts, formatRoute, globalOf, resolveRoute, tabOf, tabRoute, TABS } from '/router.mjs';
@@ -155,6 +156,7 @@ const screenText = { home: ['Home', 'What needs me, and what changed?'], watch: 
   chats: ['Chats', 'What did I ask AIWorks, and what did it answer?'],
   messages: ['Messages', 'What did I ask AIWorks, and what did it answer?'],
   diagnostics: ['Diagnostics', 'What exactly did the machine record?'], overview: ['Overview', 'Where is the current goal?'], now: ['Overview', 'Where is the current goal?'],
+  portal: ['AIWorks Portal', 'Connect this farm and choose what leaves this computer.'],
   connections: ['Connections', 'What does AIWorks use on this computer, and can it reach it?'],
   alerts: ['Alerts', 'When does AIWorks tell me that something needs me?'],
   results: ['Review', 'Does the result do what was promised?'], step: ['Step', 'What is happening on this step?'], goal: ['Goal', 'Where does this goal stand?'], start: ['Plan work', 'Describe the result. AIWorks proposes the steps.'],
@@ -3009,6 +3011,7 @@ const settingsEmpty = ({ title, text, primary }) => el('div', { class: 'empty-st
 
 function settingsLinks() {
   return panel('More', null, el('ul', { class: 'settings-links' },
+    el('li', {}, routeLink('AIWorks Portal', '#/settings/portal'), el('div', { class: 'subtext' }, 'Connect this farm, share projects and manage remote commands.')),
     el('li', {}, routeLink('Connections', '#/settings/connections'), el('div', { class: 'subtext' }, 'AIWorks itself, each AI worker account, where merges are seen from, and the trusted main with its backup.')),
     el('li', {}, routeLink('Usage', '#/settings/usage'), el('div', { class: 'subtext' }, 'Token usage by model, tier, effort and role.')),
     el('li', {}, routeLink('Alerts', '#/settings/alerts'), el('div', { class: 'subtext' }, 'Which notices alert you, quiet hours, and whether an alert transport is set up.')),
@@ -4731,6 +4734,7 @@ function render() {
   if (route.screen === 'home') patch(content, homeScreen());
   else if (route.screen === 'watch') patch(content, watchScreen());
   else if (route.screen === 'board') patch(content, boardScreen());
+  else if (route.screen === 'settings' && route.section === 'portal') showPortal(content, { el, panel, post });
   else if (route.screen === 'settings' && route.section === 'connections') patch(content, connectionsScreen());
   else if (route.screen === 'settings' && route.section === 'alerts' && refreshAlerts(content)) { /* the form stays as the owner typed it */ }
   else if (route.screen === 'settings' && route.section === 'alerts') patch(content, alertsScreen());

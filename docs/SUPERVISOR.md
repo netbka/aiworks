@@ -1,6 +1,6 @@
 # AIWorks delivery supervisor
 
-[Connect a private farm](setup/PORTAL.md) from the farm operator’s terminal. This optional client runs separately from the supervisor and the local dashboard.
+[Connect a private farm](setup/PORTAL.md) from Settings → AIWorks Portal on Windows or the operator’s terminal. The connector uses outbound HTTPS and secure WebSockets.
 
 Work-state authority: [example-org/aiworks#2](https://github.com/example-org/aiworks/issues/2). This runbook covers durable campaign state, controller ownership, bounded workers, independent verification, restart recovery, merging and automatic project deployment. GitHub webhooks and further owner-notification recovery remain open ([example-org/aiworks#1](https://github.com/example-org/aiworks/issues/1)). The project deploy adapter is connected (section 12); real installation and destination evidence belong to each operator's private records.
 
