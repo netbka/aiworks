@@ -25,6 +25,11 @@ function fixture(t) {
   writeFileSync(join(dir, 'config.json'), JSON.stringify({ campaignApi: { credentialStore } }));
   for (const id of ['a', 'b']) {
     const d = declaration({ campaignId: 'private-goal-' + id });
+    // A bare T1 also occurs in ISO timestamps from 10:00 through 19:59 UTC.
+    for (const task of d.tasks) {
+      task.id = 'private-task-' + task.id;
+      task.dependsOn = task.dependsOn.map(key => 'private-task-' + key);
+    }
     if (id === 'b') d.target.repository = 'example-org/other';
     campaignStart(store, d);
   }
@@ -86,7 +91,7 @@ test('a scoped project grant stops working on withdrawal, never affects another 
   const { hello, state, bindings } = view();
   assert.equal(hello.projects.length, 1);
   assert.equal(state.projects[0].tasks.length, 2);
-  assert.doesNotMatch(JSON.stringify({ hello, state }), /example-org|private-goal|first task|"T1"/);
+  assert.doesNotMatch(JSON.stringify({ hello, state }), /example-org|private-goal|first task|private-task-/);
   const { projectId } = hello.projects[0];
   const message = () => ({ type: 'command', contractVersion: 2, commandId: randomUUID(), kind: 'pauseProject',
     issuedAt: new Date().toISOString(), args: { projectId }, requestedBy: { personId: person, role: 'admin', via: 'cabinet' } });
@@ -137,13 +142,13 @@ test('a retry advances one scheduled worker failure without releasing a blocker 
   await call('share', '--project', project, '--name', 'Oak', '--visibility', 'titles');
   const personId = randomUUID();
   await call('allow', '--project', project, '--command', 'retry', '--person', personId);
-  const key = { campaign_id: 'private-goal-a', task_id: 'T1' };
+  const key = { campaign_id: 'private-goal-a', task_id: 'private-task-T1' };
   const read = () => store.task(key.campaign_id, key.task_id);
   const update = values => store.patch('tasks', key, read().version, values, Date.now());
   const retry_at = Date.now() + 60000;
   update({ failures: { timeout: 1 }, last_error: 'timeout: PRIVATE LOG', retry_at });
   const before = snapshot(dir, pairing(db));
-  assert.doesNotMatch(JSON.stringify(before.state), /PRIVATE|private-goal|example-org|first task|T1/);
+  assert.doesNotMatch(JSON.stringify(before.state), /PRIVATE|private-goal|example-org|first task|private-task-/);
   const { taskId } = before.state.projects[0].tasks.find(task => task.state === 'failed');
   const message = () => ({ type: 'command', commandId: randomUUID(), kind: 'retry', contractVersion: 2,
     issuedAt: new Date().toISOString(), args: { taskId }, requestedBy: { personId, role: 'admin', via: 'cabinet' } });
