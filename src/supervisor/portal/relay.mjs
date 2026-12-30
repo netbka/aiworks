@@ -2,7 +2,7 @@ import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import WebSocket from 'ws';
 import { command, snapshot } from './control.mjs';
-import { pairing } from './operator.mjs';
+import { checkOrigin, pairing } from './operator.mjs';
 
 const LIMIT = 1024 * 1024;
 function encode(value) {
@@ -23,6 +23,7 @@ function session(db, dir, initial, key, print, signal, managedFarm) {
     signal?.addEventListener('abort', stop, { once: true });
     function current() {
       const link = pairing(db);
+      checkOrigin(dir, portal);
       if (link?.approved && (!managedFarm || link.automatic) && link.farmId === farmId && link.ref === initial.ref && link.portal === portal) return link;
       stop();
     }
@@ -61,7 +62,7 @@ function session(db, dir, initial, key, print, signal, managedFarm) {
         return;
       }
       if (!bindings || msg.type !== 'command' || ws.bufferedAmount > LIMIT) return stop();
-      const reply = command(db, dir, farmId, msg, bindings);
+      const reply = command(db, dir, farmId, msg, bindings, managedFarm);
       const fresh = current();
       if (!fresh) return;
       ws.send(encode(reply));
@@ -100,10 +101,11 @@ function session(db, dir, initial, key, print, signal, managedFarm) {
 
 export async function connect(db, dir, keys, print, signal, managedFarm) {
   const first = pairing(db);
-  let delay = 1000, recoveringUntil = 0;
+  let delay = 1000, recoveringUntil = managedFarm ? Date.now() + 45000 : 0;
   while (!signal?.aborted && first?.approved) {
     const link = pairing(db);
     if (!link?.approved || link.ref !== first.ref || (managedFarm && (!link.automatic || managedFarm !== link.farmId))) return;
+    checkOrigin(dir, link.portal);
     const key = createPrivateKey({ key: Buffer.from(keys.get(link.ref), 'base64url'), type: 'pkcs8', format: 'der' });
     if (key.asymmetricKeyType !== 'ed25519') throw new Error('Invalid key.');
     const { code, ready } = await session(db, dir, link, key, print, signal, managedFarm);

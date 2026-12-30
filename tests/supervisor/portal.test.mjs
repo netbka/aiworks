@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Store } from '../../src/supervisor/store.mjs';
 import { campaignStart } from '../../src/supervisor/api.mjs';
+import { farmConnection } from '../../src/dashboard/portal.mjs';
 import { applyScopedControl } from '../../src/dashboard/supervisor.mjs';
 import { openPortal, pairing, portalCommand } from '../../src/supervisor/portal/operator.mjs';
 import { command, snapshot } from '../../src/supervisor/portal/control.mjs';
@@ -173,4 +174,42 @@ test('stale dashboard edits cannot grant control of a replacement share', async 
   await assert.rejects(portalCommand(dir, ['allow', '--project', project, '--command', 'pauseProject', '--person', randomUUID()],
     () => {}, { revision: stale.revision }), /changed/);
   assert.deepEqual((await call('status')).projects[0].permissions, []);
+});
+
+test('a changed or broken origin pin prevents automatic disclosure and still allows revocation', async t => {
+  const { dir, call, pair, approve, farm } = fixture(t);
+  await pair();
+  await approve();
+  const manager = farmConnection(dir);
+  t.after(() => manager.close());
+  const file = join(dir, 'portal-origin.txt');
+  const { revision } = await call('status');
+  await portalCommand(dir, ['start'], () => {}, { revision });
+  const current = await call('status');
+  for (const pin of ['https://other.example.test', 'bad pin']) {
+    writeFileSync(file, pin);
+    await manager.restore();
+    assert.equal(manager.state().status, 'address');
+    await assert.rejects(manager.request({ action: 'start', revision: current.revision }));
+    await assert.rejects(call('share', '--project', project, '--name', 'Oak'));
+  }
+  await manager.request({ action: 'revoke', farm, revision: current.revision });
+  assert.equal((await call('status')).paired, false);
+});
+
+test('stopping a managed connector fences commands already read from its socket', async t => {
+  const { db, store, dir, call, farm, pair, approve, share } = fixture(t);
+  await pair();
+  await approve();
+  await share();
+  const personId = randomUUID();
+  await call('allow', '--project', project, '--command', 'pauseProject', '--person', personId);
+  const control = async action => portalCommand(dir, [action], () => {}, { revision: (await call('status')).revision });
+  await control('start');
+  const { hello, bindings } = snapshot(dir, pairing(db));
+  const message = { type: 'command', contractVersion: 2, commandId: randomUUID(), kind: 'pauseProject',
+    issuedAt: new Date().toISOString(), args: { projectId: hello.projects[0].projectId }, requestedBy: { personId, role: 'admin', via: 'cabinet' } };
+  await control('stop');
+  assert.equal(command(db, dir, farm, message, bindings, farm).reasonCode, 'kindNotAllowed');
+  assert.equal(store.campaign('private-goal-a').control, 'registered');
 });

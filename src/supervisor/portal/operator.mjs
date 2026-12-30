@@ -7,7 +7,6 @@ import { parseArgs } from 'node:util';
 import { tokenStoreFrom } from '../token-store.mjs';
 import { projectKey } from '../project-settings.mjs';
 import { Store } from '../store.mjs';
-import { configuredRepositories, connectedProjects, removedProjects } from '../../dashboard/projects.mjs';
 import { goalControls } from '../../dashboard/supervisor.mjs';
 
 class Refusal extends Error {}
@@ -37,9 +36,10 @@ function origin(value) {
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 const label = name => typeof name === 'string' && /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,79}$/u.test(name) && name.trim() === name;
 
-async function pair(db, keys, args) {
+async function pair(db, dir, keys, args) {
   check(process.env.NODE_TLS_REJECT_UNAUTHORIZED !== '0', 'Certificate verification must be enabled.');
   const portal = origin(args.portal);
+  checkOrigin(dir, portal);
   const name = args.name ?? 'Farm ' + randomUUID().slice(0, 8);
   check(label(name), 'Choose a short public farm name.');
   const code = (args.code ?? readFileSync(0, 'utf8')).trim().replaceAll('-', '').toUpperCase();
@@ -71,24 +71,33 @@ async function pair(db, keys, args) {
   }
 }
 
-// An idle project may be shared before its first goal. Local paths never become aliases.
-export function availableProjects(dir) {
-  const store = new Store(join(dir, 'supervisor.db'), { readOnly: true });
-  try {
-    const removed = removedProjects(dir);
-    const names = [...configuredRepositories(dir), ...connectedProjects(dir).filter(r => r.status === 'ready')
-      .map(r => r.github_repository || r.id), ...goalControls(store).map(g => g.project)];
-    return [...new Set(names.map(projectKey).filter(key => key && !Object.hasOwn(removed, key)))].sort();
-  } finally { store.close(); }
+export function pinnedOrigin(dir) {
+  let value;
+  try { value = readFileSync(join(dir, 'portal-origin.txt'), 'utf8').trim(); }
+  catch (error) {
+    if (error.code === 'ENOENT') return '';
+    throw new Refusal('Cannot read the pinned Portal address.');
+  }
+  return origin(value);
 }
 
-function configure(db, dir, link, action, args) {
+export function checkOrigin(dir, portal) {
+  const pinned = pinnedOrigin(dir);
+  check(!pinned || pinned === portal, 'The Portal address changed. Check the installation and pair again.');
+}
+
+function configure(db, dir, link, action, args, dashboard) {
   const key = projectKey(args.project);
   check(key && link.approved, 'Approve the pairing and specify a project.');
   const project = link.projects.find(p => p.key === key);
   if (action === 'share') {
     check(!project && label(args.name) && link.projects.length < 500, 'Choose an unshared project and a public display name.');
-    check(availableProjects(dir).includes(key), 'Choose a configured project or an active goal.');
+    if (dashboard) check(dashboard.projects().includes(key), 'Choose a configured project or an active goal.');
+    else {
+      const store = new Store(join(dir, 'supervisor.db'), { readOnly: true });
+      try { check(goalControls(store).some(g => projectKey(g.project) === key), 'No active or paused goal in this project.'); }
+      finally { store.close(); }
+    }
     const visibility = args.visibility ?? 'counters';
     check(['counters', 'titles'].includes(visibility));
     link.projects.push({ key, projectId: randomUUID(), name: args.name, visibility, permissions: [] });
@@ -119,6 +128,7 @@ export async function portalCommand(dir, [action, ...argv], print = console.log,
       db.exec('BEGIN IMMEDIATE');
       const current = pairing(db);
       check(current?.approved && dashboard.revision === (current.revision ?? null), 'The farm changed. Refresh and try again.');
+      if (action === 'start') checkOrigin(dir, current.portal);
       save(db, { ...current, automatic: action === 'start', revision: randomUUID() });
       db.exec('COMMIT');
       return;
@@ -145,9 +155,10 @@ export async function portalCommand(dir, [action, ...argv], print = console.log,
     }
     if (action === 'pair') {
       check(!link, 'Revoke the previous pairing first.');
-      await pair(db, keys(), args);
+      await pair(db, dir, keys(), args);
     } else if (action !== 'status') {
       check(link, 'No pairing.');
+      if (['approve', 'share', 'allow'].includes(action)) checkOrigin(dir, link.portal);
       if (action === 'revoke') {
         check(args.farm === link.farmId, 'Check the farm ID.');
         // Disable first. A broken credential helper must never keep a live relay authorized.
@@ -160,7 +171,7 @@ export async function portalCommand(dir, [action, ...argv], print = console.log,
       } else if (action === 'approve') {
         check(!link.revoked && args.farm === link.farmId && origin(args.portal) === link.portal, 'Check the farm ID and portal address.');
         save(db, { ...link, approved: true, automatic: Boolean(dashboard) });
-      } else configure(db, dir, link, action, args);
+      } else configure(db, dir, link, action, args, dashboard);
     }
     if (action !== 'status') save(db, { ...pairing(db), revision: randomUUID() });
     db.exec('COMMIT');

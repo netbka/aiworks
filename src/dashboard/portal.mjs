@@ -1,7 +1,11 @@
 import { Worker } from 'node:worker_threads';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import { availableProjects, portalCommand } from '../supervisor/portal/operator.mjs';
+import { pinnedOrigin, portalCommand } from '../supervisor/portal/operator.mjs';
+import { Store } from '../supervisor/store.mjs';
+import { projectKey } from '../supervisor/project-settings.mjs';
+import { configuredRepositories, connectedProjects, removedProjects } from './projects.mjs';
+import { goalControls } from './supervisor.mjs';
 
 // The code is data. Never start a shell or take a command name or a list of flags from a client.
 const fields = {
@@ -12,12 +16,15 @@ const fields = {
 };
 function invalid() { throw Object.assign(new Error('Check the farm, project and connection settings.'), { status: 400 }); }
 
-function origin(dir) {
-  const path = join(dir, 'portal-origin.txt');
-  if (!existsSync(path)) return '';
-  const value = readFileSync(path, 'utf8').trim();
-  if (!/^https:\/\/[a-z0-9.:-]+$/i.test(value) || new URL(value).origin !== value) invalid();
-  return value;
+// An idle project may be shared before its first goal. Local paths never become aliases.
+function availableProjects(dir) {
+  const store = new Store(join(dir, 'supervisor.db'), { readOnly: true });
+  try {
+    const removed = removedProjects(dir);
+    const names = [...configuredRepositories(dir), ...connectedProjects(dir).filter(r => r.status === 'ready')
+      .map(r => r.github_repository || r.id), ...goalControls(store).map(g => g.project)];
+    return [...new Set(names.map(projectKey).filter(key => key && !Object.hasOwn(removed, key)))].sort();
+  } finally { store.close(); }
 }
 
 export function farmConnection(dir) {
@@ -30,6 +37,10 @@ export function farmConnection(dir) {
   }
   function launch(link) {
     if (closed || worker || !link.approved || !link.automatic || link.keyCleanupPending) return;
+    try {
+      const pin = pinnedOrigin(dir);
+      if (pin && pin !== link.portal) { state = { status: 'address' }; return; }
+    } catch { state = { status: 'address' }; return; }
     state = { status: 'connecting' };
     const child = new Worker(new URL('./portal-worker.mjs', import.meta.url), {
       workerData: { dir, farmId: link.farmId }, execArgv: [],
@@ -64,16 +75,17 @@ export function farmConnection(dir) {
         if (typeof input !== 'string' || !input || input.startsWith('-')) invalid();
         args.push('--' + field, input);
       }
-      const pinned = origin(dir);
-      if (action === 'pair' && pinned && pinned !== value.portal) invalid();
+
       if (action !== 'status') {
         try {
-          await portalCommand(dir, args, () => {}, { revision: value.revision });
+          await portalCommand(dir, args, () => {}, { revision: value.revision, projects: () => availableProjects(dir) });
         } catch (error) { throw Object.assign(error, { status: 400 }); }
         if (action === 'stop' || action === 'revoke') stop();
       }
       const link = await read();
       if (action === 'approve' || action === 'start') launch(link);
+      let pinned = '';
+      try { pinned = pinnedOrigin(dir); } catch { /* Keep local revocation available. */ }
       return { link, pinned, connection: state, choices: link.approved ? availableProjects(dir) : [] };
     },
   };

@@ -4,7 +4,7 @@ import { Store } from '../store.mjs';
 import { projectKey } from '../project-settings.mjs';
 import { applyScopedControl, goalControls } from '../../dashboard/supervisor.mjs';
 import { pauseSummary } from '../../dashboard/views.mjs';
-import { pairing } from './operator.mjs';
+import { checkOrigin, pairing } from './operator.mjs';
 
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
@@ -85,7 +85,7 @@ function pausedHere(db, dir, farm, projectId, goals) {
   }));
 }
 
-function apply(db, dir, farm, message, bindings, requestId) {
+function apply(db, dir, farm, message, bindings, requestId, managedFarm) {
   const { requestedBy: { personId }, kind } = message;
   const retry = kind === 'retry' ? bindings.get(message.args.taskId) : null;
   const projectId = retry?.projectId ?? message.args.projectId;
@@ -93,6 +93,8 @@ function apply(db, dir, farm, message, bindings, requestId) {
   if (age > 300000) return 'expired';
   if (age < -60000) return 'invalid';
   const link = pairing(db);
+  if (managedFarm && (!link?.automatic || link.farmId !== managedFarm)) return 'kindNotAllowed';
+  if (link) checkOrigin(dir, link.portal);
   const project = link?.approved && link.farmId === farm && link.projects.find(p => p.projectId === projectId);
   if (!project || !project.permissions.some(p => p.kind === kind && p.person === personId && p.since <= issued)) return 'kindNotAllowed';
   if (kind === 'retry') {
@@ -122,7 +124,7 @@ function apply(db, dir, farm, message, bindings, requestId) {
   return null;
 }
 
-export function command(db, dir, farm, message, bindings) {
+export function command(db, dir, farm, message, bindings, managedFarm) {
   const { commandId } = message;
   if (!uuid(commandId)) throw new Error('Invalid command ID.');
   const result = (reasonCode, at = time()) => frame('commandResult', { commandId, at,
@@ -140,7 +142,7 @@ export function command(db, dir, farm, message, bindings) {
     if (row.reason !== 'pending') return result(row.reason, row.at);
     let reason;
     try {
-      if (inserted.changes) reason = apply(db, dir, farm, message, bindings, request);
+      if (inserted.changes) reason = apply(db, dir, farm, message, bindings, request, managedFarm);
       else reason = read(dir, s => s.get('SELECT 1 FROM events WHERE dedup_key=?', 'dashboard:' + row.request)) ? null : 'failed';
     } catch { reason = 'failed'; }
     db.prepare('UPDATE receipts SET reason=? WHERE farm=? AND id=?').run(reason, farm, commandId);

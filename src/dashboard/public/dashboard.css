@@ -640,6 +640,7 @@ button.watch-fold:hover{background:#f5f7fc}
 .watch-fold-act{margin-left:auto}
 }
 
+.portal-settings [hidden]{display:none}
 .portal-settings{max-width:780px;overflow-wrap:anywhere}
 .portal-cards,.portal-body{display:grid;gap:14px}
 .portal-note:empty{display:none}

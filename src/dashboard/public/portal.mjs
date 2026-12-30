@@ -76,9 +76,9 @@ export function showPortal(content, { el, panel, post }) {
         hint('Start the connector now and whenever this dashboard starts. No projects are shared yet.')));
     } else {
       const line = el('div', { class: 'portal-row' }, el('strong', { 'data-connection': '', role: 'status' }));
-      if (!link.automatic || connection.status === 'stopped' || connection.status === 'offline') {
-        line.append(button('Connect automatically', () => request('start'), 'primary'));
-      }
+      const start = button('Connect automatically', () => request('start'), 'primary');
+      start.dataset.reconnect = '';
+      line.append(start);
       if (link.automatic) line.append(button('Stop and turn off autostart', () => request('stop')));
       info.append(line, hint('Outbound only · Closing the browser does not stop the dashboard service.'));
     }
@@ -113,7 +113,8 @@ export function showPortal(content, { el, panel, post }) {
 function display(root, connection) {
   const line = root.querySelector('[data-connection]');
   if (!line) return;
-  line.textContent = ({ online: 'Connected', connecting: 'Connecting…', offline: 'Automatic connection off',
+  root.querySelector('[data-reconnect]').hidden = !['stopped', 'offline'].includes(connection.status);
+  line.textContent = ({ address: 'The Portal address changed. Check the installation before reconnecting.', online: 'Connected', connecting: 'Connecting…', offline: 'Automatic connection off',
     stopped: 'Connection stopped. Check approval, the key and other sessions, then reconnect.',
     retrying: 'Connection lost · retry in ' + connection.seconds + 's' })[connection.status] || 'Status unavailable';
   line.className = connection.status === 'online' ? 'badge done' : 'subtext';
