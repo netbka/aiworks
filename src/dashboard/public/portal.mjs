@@ -48,6 +48,14 @@ export function showPortal(content, { el, panel, post }) {
 
   function draw({ pinned, link, connection, choices }) {
     cards.replaceChildren();
+    cards.append(el('details', { class: 'panel' }, el('summary', {}, 'How to connect a farm and share projects'),
+      el('div', { class: 'panel-body' }, el('ol', { class: 'portal-body' },
+        el('li', {}, 'In the portal, select your company. Go to Farms → Add farm → Copy command. Keep this one-time code private.'),
+        el('li', {}, 'On the farm computer, open AIWorks → Settings → AIWorks Portal. Check the portal address, paste the whole command, name the farm and choose Pair farm. No terminal is needed.'),
+        el('li', {}, 'Back in Farms, choose Check connection. If the name matches, type it and choose Approve. On the farm computer, check the address and farm ID, tick the box and choose Approve and connect.'),
+        el('li', {}, 'When you see Connected, choose Share a project here. Select a project, its public name and what to show. Until then, the portal shows the farm without its projects.'),
+        el('li', {}, 'To give a colleague access, go to People → Project access in the portal. Choose View only or Manage for each project. For control, also allow each command here with the Person ID from People.')),
+      hint('Use a new code on each additional computer. No public IP or port forwarding is needed.'))));
     if (!link.farmId) {
       const code = input('code', 'XXXX-XXXX-XXXX-XXXX', { type: 'password', autocomplete: 'one-time-code', maxlength: 512 });
       cards.append(panel('Connect this farm', '1. In the correct company, open Farms and choose Add farm. You will own this farm.', form('Pair farm', data => {
@@ -61,7 +69,7 @@ export function showPortal(content, { el, panel, post }) {
       field('2. Paste the one-time code or the copied command', code),
       field('3. Public farm name', input('name', 'Orchard', { maxlength: 80 })),
       hint('Pairing sends the code, farm name and public key. Choose projects after approval.')), pinned ? farms(pinned) : null),
-      panel('Behind a router?', null, hint('The farm opens an outbound HTTPS and WebSocket connection. No incoming ports or public IP are needed.')));
+      panel('Behind a router?', null, hint('Allow outbound HTTPS and secure WebSocket connections to the portal. Leave incoming ports closed.')));
       return;
     }
     const farm = link.farmId;
@@ -90,7 +98,9 @@ export function showPortal(content, { el, panel, post }) {
     display(root, connection);
     if (!link.approved) return;
     const available = choices.filter(key => !link.projects.some(p => p.key === key));
-    cards.append(panel('Share a project', 'Only selected projects are sent. To change visibility, stop sharing and add the project again.',
+    cards.append(panel('Share a project', link.projects.length
+      ? 'Only selected projects are sent. To change visibility, stop sharing and add the project again.'
+      : 'No projects shared yet. Choose one below to see it in Farms. Only you can see it until you grant access in People.',
       available.length ? form('Share project', data => request('share', data),
         field('Local project', choice('project', [['', 'Choose a project'], ...available.map(key => [key, key])])),
         field('Public project name', input('name', 'Garden', { maxlength: 80 })),
