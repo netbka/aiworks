@@ -81,9 +81,11 @@ const OFF = Object.freeze({ enabled: false, repositories: new Set(), held: new S
 export function mergeSettings(config) {
   const merges = config?.merges;
   if (merges === undefined || merges === null) return OFF;
-  const off = (problem) => ({ ...OFF, problem: `merging stays off: ${problem}` });
+  // Conflict checks run independently of the merge gate and must still respect holds when it is off.
+  const held = new Set(Object.keys(merges.held ?? {}).map((url) => url.toLowerCase()));
+  const off = (problem) => ({ ...OFF, held, problem: problem ? `merging stays off: ${problem}` : null });
   if (typeof merges !== 'object' || Array.isArray(merges)) return off('merges must be an object');
-  if (merges.delegatedTo !== 'supervisor') return OFF;
+  if (merges.delegatedTo !== 'supervisor') return off();
   const list = merges.repositories;
   if (!Array.isArray(list) || !list.length || !list.every((item) => typeof item === 'string' && REPOSITORY.test(item))) {
     return off('merges.repositories must list the owner/name repositories the supervisor may merge in');
@@ -102,7 +104,7 @@ export function mergeSettings(config) {
   }
   const settings = { enabled: true, repositories: new Set(list.map((item) => item.toLowerCase())), problem: null, refresh, batch: merges.batch === true,
     ...(group && { batchRepositories: new Set(group.map((name) => name.toLowerCase())) }),
-    held: new Set(Object.keys(merges.held ?? {}).map((url) => url.toLowerCase())), refreshByRepository: own.byRepository };
+    held, refreshByRepository: own.byRepository };
   // A group runs the refresh command on its combined result, so it needs a refresh in at least one listed repository.
   if (settings.batch && !list.some((name) => repositorySettings(settings, name).batch)) {
     return off('merges.batch needs merges.refresh (or a merges.refreshByRepository entry for a listed repository), the gate command it runs on the combined result');

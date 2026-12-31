@@ -112,8 +112,11 @@ test('a group pilot cannot extend merge authority or group another delegated rep
   assert.equal(repositorySettings(settings, REPOSITORY).batch, true);
   assert.equal(repositorySettings(settings, other).batch, false);
   assert.deepEqual(repositorySettings(settings, other).refresh.command, ['npm', 'test']);
-  for (const bad of [[], ['example-org/unlisted'], 'all']) {
-    assert.equal(mergeSettings({ merges: { ...merges, batchRepositories: bad } }).enabled, false);
+  const url = 'https://github.com/Example-Org/other/pull/1';
+  for (const disabled of [{ delegatedTo: 'monitor' }, ...[[], ['example-org/unlisted'], 'all'].map((batchRepositories) => ({ batchRepositories }))]) {
+    const off = mergeSettings({ merges: { ...merges, ...disabled, held: { [url]: 'historical' } } });
+    assert.equal(off.enabled, false);
+    assert.ok(off.held.has(url.toLowerCase()));
   }
 });
 
