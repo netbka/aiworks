@@ -1026,9 +1026,9 @@ Changing only the executor chain requires a higher authorization version, a paus
 
 Headless Codex with the elevated Windows sandbox cannot be relied on while the owner uses Codex interactively on the same host. The sandbox setup rewrites the ACL of Codex's runtime binary `node_repl.exe` before each command, and it fails with a sharing violation (`os error 32`) whenever another Codex process holds that file. The `sampleapp-443-waves` campaign therefore runs Claude first and Codex second. The adapter explicitly selects the already configured elevated sandbox backend; without that selection, restricted commands are refused under approval policy `never`.
 
-The sandbox shell's `gh api repos/example-org/sampleapp --jq .full_name` check returned HTTP 404 while the owner-context command succeeded; the precise authentication/access cause remains unknown. Codex now receives an explicit read-only repository MCP capability backed by the trusted host GitHub CLI. The controller fixes the repository, run nonce, packet digest and absolute executable before dispatch. Only repository/issue/PR/comment metadata GET routes, PR reviews, and the commit status and check runs of a commit that heads a PR in the assigned repository are exposed, with bounded pagination. PR responses include draft, mergeable and mergeable_state; there are no model-supplied commands, URLs, credentials or mutations. Repository identity must succeed first, canonical response URLs must match, and upstream failures stop the reader without retry. Failed reader tools and denied native commands cannot turn into quota fallback. The reader and its CLI descendants remain inside the owned run containment. A contained workstation probe successfully read SampleApp identity and issue #438 through this capability. This verifies the explicit reader, not shell `gh` access.
+The sandbox shell's `gh api repos/example-org/sampleapp --jq .full_name` check returned HTTP 404 while the owner-context command succeeded; the precise authentication/access cause remains unknown. Outside the code broker, Codex receives an explicit read-only repository MCP capability backed by the trusted host GitHub CLI. The controller fixes the repository, run nonce, packet digest and absolute executable before dispatch. Only repository/issue/PR/comment metadata GET routes, PR reviews, and the commit status and check runs of a commit that heads a PR in the assigned repository are exposed, with bounded pagination. PR responses include draft, mergeable and mergeable_state; there are no model-supplied commands, URLs, credentials or mutations. Repository identity must succeed first, canonical response URLs must match, and upstream failures stop the reader without retry. Failed reader tools and denied native commands cannot turn into quota fallback. The reader and its CLI descendants remain inside the owned run containment. A contained workstation probe successfully read SampleApp identity and issue #438 through this capability. This verifies the explicit reader, not shell `gh` access.
 
-A contained Windows commit probe failed creating the linked worktree's shared Git `index.lock` with permission denied. Codex commit implementation is therefore unavailable before admission on Windows. Codex also never verifies a commit task on Windows: its read-only sandbox cannot create `node_modules` or temp files, so it cannot run the repository's tests, and the chain skips it instead of spending a round ([#113](https://github.com/example-org/aiworks/issues/113)). Report tasks remain eligible in both roles. No Git-directory ACLs or sandbox write roots are broadened. Cursor commit roles also remain unavailable pending a scoped publication-denial adapter. Cursor Agent 2026.10.01 rejects enabled native sandbox mode on Windows, and the 2026.11.05 Windows helper still provides no filesystem isolation. The direct native route remains unavailable there; the optional research transport below uses a supported Linux sandbox. Configured priority does not assert that all three providers support every role or host. Metadata probes do not consume campaign worker runs or prove a model task succeeded.
+Windows keeps the shared Git directory of a linked checkout outside the Codex write boundary. A direct commit cannot acquire `index.lock`, and a read-only verifier cannot install dependencies. Both direct commit roles remain disabled. The [Codex code broker](#optional-codex-code-broker) can delegate those operations to the supervisor under a separate grant. Report roles remain eligible. Cursor also needs its own scoped transport for commit work.
 
 **Cursor on Windows and included-only eligibility.** On Windows, Cursor runs only through the reviewed WSL transport below, and only tool-free (research reports, the code broker and the coordinator). A native launcher, `agent.exe` or the `agent.cmd` shell shim, is refused before launch: the native CLI gives no filesystem isolation even with `--sandbox enabled`. An ordinary Cursor worker with tools is role-unsupported on Windows in every role, so the step goes to the next provider without a host wait. Every Cursor run clears inherited `CURSOR_API_KEY`, auth-token and endpoint variables, so it uses the subscription login only.
 
@@ -1091,6 +1091,32 @@ timeout and abrupt parent death, followed by a real bounded model canary; metada
 
 ## 9. Owner messages and the coordinator
 
+### Optional Codex code broker
+
+A private installation may list a repository under `codeBroker.codex`. The declaration must already authorize the exact provider and model. Cursor grants never authorize Codex. The following example goes inside the installation configuration.
+
+```json
+"codeBroker": {
+  "enabled": true,
+  "codex": {
+    "example-org/sampleapp": {
+      "campaigns": ["sample-repair"],
+      "roles": ["implementer", "verification"],
+      "models": ["example-model"],
+      "modelBinding": "cli-request",
+      "allowedRoot": "D:/Example/installation",
+      "verificationCommand": ["npm", "ci", "&&", "npm", "run", "check"]
+    }
+  }
+}
+```
+
+Use an absolute Codex executable or an absolute Node executable followed by the absolute path to `codex/bin/codex.js`. Keep the run directory and checkout below the allowed root. Set the project's complete verification command. The CLI may omit the backend model in JSONL. This route explicitly binds the model requested at launch and rejects a different reported model. It cannot attest to an unreported backend model. Leave it off if native model evidence is required.
+
+When the active Codex profile has a hooks.json, review its contents and set the grant's `toolHooksSha256` to the SHA-256 of that exact file. Only PreToolUse and PostToolUse handlers qualify. Changes, missing pinned files and other hook events block admission. The broker keeps protective handlers enabled, provides no MCP reader, and sends pinned sources to a fresh read-only session. A tool call or an unrecognized stream event invalidates the proposal. The supervisor checks edits and commits locally. A second session judges the resulting version.
+
+**Docker checks.** Use an approved Docker-capable profile for that exact project on its required test host (AW-026). The broker skips the local full check only on that route. The verifier reviews the code, and acceptance still needs a matching receipt for the exact commit, tree, command and service. A required host outage cannot cause silent local substitution. A supplemental service or an unrelated profile grants no such authority. Without a required host the configured full check runs locally.
+
 ### Optional tool-free Cursor code broker and coordinator
 
 The optional `codeBroker` route lets a Cursor research session propose exact text edits. The model
@@ -1131,14 +1157,7 @@ and operation identity before changing files. It commits in a separate controlle
 with ordinary Git hooks, then fast-forwards only the unchanged task branch. Durable intent records
 make retries recognize the same result. Unknown worktree changes are preserved and refused.
 
-The verifier receives every changed file, the complete diff, and the actual full-gate evidence.
-Its gate runs inside the ordinary owned Windows job before the fresh model session. Timeout and
-cancellation contain the check's descendants too. A private parent-child channel pins the selected
-gate request; its durable command digest, checkout and exact head must match before evidence is
-used, so a later same-head gate cannot substitute another command. Existing exact-head, independent-verification,
-publication, workflow-path and merge checks still decide acceptance. This route is an additional
-static-chain capability; it does not make native Windows Cursor or Windows Codex commit roles
-available, add a provider, or enable automatic model routing. A grant never permits deployment.
+The verifier receives every changed file and the complete diff. With a required host, AW-026 controls the gate and receipt. Otherwise the supervisor runs the full check in its Windows job before the model session and supplies actual evidence. The request, command digest, checkout and commit must match. Timeout and cancellation also contain descendants. All publication and independent verification checks still apply. A broker grant confers no deployment authority.
 
 The read-only coordinator can separately select `executorKind: "cursor-cli"`, an explicit `model`,
 `allowedModels`, the observed `nativeModel`, and the same `includedOnly` attestation object.

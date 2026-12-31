@@ -46,3 +46,22 @@ AW-003 keeps the dashboard local. The separate connector trusts only the operato
 
 Only pause and resume are supported. Each action binds the local project to the versions in the last snapshot and passes through the dashboard's transactional scope checks. Resume also requires the trusted main and a recorded pause by this pairing. A durable local intent and the supervisor's request receipt prevent replay after a crash. Permission changes serialize with execution. No remote command can grant rights, attach projects, start the connector or change configuration. See [setup](setup/PORTAL.md).
 ~~~~
+
+## Superseded broker instructions
+
+See [the current worker policy](../SUPERVISOR.md#optional-codex-code-broker) and [AW-026](../DECISIONS.md#aw-026---a-required-test-hosts-receipt-replaces-the-local-gate-as-proof-for-its-repository).
+
+~~~~markdown
+- Limits: a brokered verification (code broker) still runs the configured full local gate as evidence for its model, which proves nothing here; implementers still run the tests their change can reach locally; and a step the verifier keeps rejecting cannot be delivered with known defects in such a repository, since that needs a passed full check, so it ends as not done.
+
+A contained Windows commit probe failed creating the linked worktree's shared Git `index.lock` with permission denied. Codex commit implementation is therefore unavailable before admission on Windows. Codex also never verifies a commit task on Windows: its read-only sandbox cannot create `node_modules` or temp files, so it cannot run the repository's tests, and the chain skips it instead of spending a round ([#113](https://github.com/example-org/aiworks/issues/113)). Report tasks remain eligible in both roles. No Git-directory ACLs or sandbox write roots are broadened. Cursor commit roles also remain unavailable pending a scoped publication-denial adapter. Cursor Agent 2026.10.01 rejects enabled native sandbox mode on Windows, and the 2026.11.05 Windows helper still provides no filesystem isolation. The direct native route remains unavailable there; the optional research transport below uses a supported Linux sandbox. Configured priority does not assert that all three providers support every role or host. Metadata probes do not consume campaign worker runs or prove a model task succeeded.
+
+The verifier receives every changed file, the complete diff, and the actual full-gate evidence.
+Its gate runs inside the ordinary owned Windows job before the fresh model session. Timeout and
+cancellation contain the check's descendants too. A private parent-child channel pins the selected
+gate request; its durable command digest, checkout and exact head must match before evidence is
+used, so a later same-head gate cannot substitute another command. Existing exact-head, independent-verification,
+publication, workflow-path and merge checks still decide acceptance. This route is an additional
+static-chain capability; it does not make native Windows Cursor or Windows Codex commit roles
+available, add a provider, or enable automatic model routing. A grant never permits deployment.
+~~~~

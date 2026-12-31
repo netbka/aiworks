@@ -59,7 +59,7 @@ import { READY_PREFIX } from './farm-watch.mjs';
 import { PUBLICATION_REFUSED, cutText, privateTerms, publicationFindings, redactPrivateHosts, relativeTo } from '../shared/public-text.mjs';
 import { captureCodeEvidence, codeEvidence, reportDigest as digestReport } from './verification-evidence.mjs';
 import { rewriteNote, rewriteProof, withoutRewrite } from './report-rewrite.mjs';
-import { assertBrokerRoot, codeBrokerPolicy, codeBrokerPrompt, codeSnapshot, settleCodeProposal, verifyBrokerCheck } from './code-broker.mjs';
+import { assertBrokerRoot, checkCodexProposal, codeBrokerPolicy, codeBrokerPrompt, codeSnapshot, settleCodeProposal, snapshotDigest, verifyBrokerCheck } from './code-broker.mjs';
 import { deterministicNoProgress, inputKey, reviewLines, reviewStoppedStep, sameFailedInput } from './failure-review.mjs';
 import { HOST_RECHECK_MS, HOST_WAIT_LIMIT_MS, PROBE_LIMIT_MS, answerWords, hostAnswerOf, hostWaitEnds, hostWaitOf, releasedWords, probeHost, requiredHosts, resultText, unreachableClaims } from './host-wait.mjs';
 import { REQUESTED, hostDecision, receiptGate, requestRecord, requiredService } from './host-receipt.mjs';
@@ -1987,7 +1987,8 @@ export class Controller {
   }
 
   consume(ctx, op, run) {
-    const external = readJsonIfExists(join(op.run_dir, 'spec.json'))?.externalContainment;
+    const launchSpec = readJsonIfExists(join(op.run_dir, 'spec.json'));
+    const external = launchSpec?.externalContainment;
     if (run.containment !== 'windows-job-v1' || run.containmentStopped !== true ||
         external && (run.externalContainmentStopped !== true || run.externalNonce !== external.nonce)) {
       const recordedRunner = readJsonIfExists(join(op.run_dir, 'runner.json'));
@@ -2004,7 +2005,7 @@ export class Controller {
     }
     this.journalDeployTool(ctx, op);
     const decl = this.store.campaign(ctx.id).declaration, executor = decl.executor;
-    const broker = readJsonIfExists(join(op.run_dir, 'spec.json'))?.codeBroker;
+    const broker = launchSpec?.codeBroker;
     let outcome = executors.classify({
       executorKind: op.executor_kind, routed: op.routing?.mode === 'auto', stage: this.stageOf(decl, op.task_id, op.kind),
       researchOnly: Boolean(broker) || (executor.kind === 'cli-chain' ? executor.providers : [executor])
@@ -2019,16 +2020,24 @@ export class Controller {
         acceptance: this.acceptanceCount(ctx, op.task_id) },
       now: this.now(),
     });
-    if (broker && outcome.class === 'result') {
+    if ((broker || op.routing?.codexBroker) && outcome.class === 'result') {
       try {
         const provider = executorOrder(decl.executor).find((p) => p.kind === op.executor_kind);
-        const policy = provider && codeBrokerPolicy(this.config, decl, { ...provider, model: op.routing?.decision?.chosen?.model ?? provider.model },
-          op.kind === 'verify' ? 'verification' : 'implementer', this.cmd.cursor);
-        if (!policy || policy.nativeModel !== broker.nativeModel) throw Error('Code broker grant is no longer eligible');
+        const policy = provider && this.brokerPolicy(decl, { ...provider, model: op.routing?.decision?.chosen?.model ?? provider.model },
+          op.kind === 'verify' ? 'verification' : 'implementer');
+        if (!broker || !policy || policy.nativeModel !== broker.nativeModel) throw Error('Code broker grant is no longer eligible');
         assertBrokerRoot(policy.allowedRoot, op.workspace);
         assertBrokerRoot(policy.allowedRoot, op.run_dir);
         const events = readTextIfExists(join(op.run_dir, 'stdout.json')).split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
-        if (events.find((e) => e.type === 'system' && e.subtype === 'init')?.model !== broker.nativeModel) throw Error('Code broker model identity changed');
+        if (op.executor_kind === 'codex-cli') {
+          const check = readJsonIfExists(join(op.run_dir, 'code-check-spec.json'));
+          const argv = check?.argv ?? launchSpec.argv;
+          if (broker.requestedModel !== policy.requestedModel || op.routing?.launch?.model !== policy.requestedModel ||
+              snapshotDigest([policy, this.cmd.codex, argv, launchSpec.argv, launchSpec.cwd, check?.command]) !== op.routing?.codexBroker) {
+            throw Error('Codex grant or launch changed');
+          }
+          checkCodexProposal(events, policy.requestedModel, statSync(join(op.run_dir, 'stdout.json')).size);
+        } else if (events.find((e) => e.type === 'system' && e.subtype === 'init')?.model !== broker.nativeModel) throw Error('Code broker model identity changed');
         const spec = specOf(this.store, ctx.id, op.task_id, decl);
         if (this.deliverable(ctx, op.task_id) === 'commit' && !op.publication_rewrite) {
           if (op.kind === 'implement' && outcome.value.result === 'resolved') outcome = this.fenced(ctx, () => {
@@ -2037,7 +2046,11 @@ export class Controller {
               deniedPaths: [...authorityPaths(this, decl), ...protectedAreasFor(this.store, this.store.campaign(ctx.id)),
                 ...(decl.envelope?.denyWrites ?? [])] });
           });
-          else if (op.kind === 'verify') verifyBrokerCheck(op);
+          else if (op.kind === 'verify') {
+            if (op.routing?.brokerHost) {
+              if (op.routing.brokerHost !== this.requiredHost(decl)?.name) throw Error('Required test host changed');
+            } else verifyBrokerCheck(op);
+          }
         }
       } catch (error) { outcome = { ...outcome, class: 'error', value: undefined, detail: `Code broker denied: ${cutText(error.message, 450)}` }; }
     }
@@ -3784,7 +3797,7 @@ export class Controller {
     // Stored dashboard preferences cannot rewrite a registered declaration.
     const role = task.state === 'implemented' ? 'verification' : 'implementer';
     const providers = executorOrder(decl.executor).map((provider) => ({ ...provider,
-      ...(codeBrokerPolicy(this.config, decl, provider, role, this.cmd.cursor) ? { brokeredCode: true } : {}) }));
+      ...(this.brokerPolicy(decl, provider, role) ? { brokeredCode: true } : {}) }));
     const receipt = staticReceipt(receiptInputs({
       stage: task.state === 'implemented' ? 'verify' : 'implement', chain: decl.executor.kind === 'cli-chain',
       spec: specOf(this.store, decl.campaignId, task.task_id, decl), providers,
@@ -3828,7 +3841,7 @@ export class Controller {
     const role = stage === 'verify' ? 'verification' : 'implementer';
     const candidateProviders = decl.routing.candidates.map(({ kind, model }) => {
       const provider = { ...providers.find((item) => item.kind === kind), model };
-      return { ...provider, ...(codeBrokerPolicy(this.config, decl, provider, role, this.cmd.cursor) ? { brokeredCode: true } : {}) };
+      return { ...provider, ...(this.brokerPolicy(decl, provider, role) ? { brokeredCode: true } : {}) };
     });
     const ops = this.taskOperations(decl, task);
     const inputs = policyInputs({ stage, spec, routing: decl.routing, providers: candidateProviders, platform: process.platform,
@@ -4001,11 +4014,16 @@ export class Controller {
    * record covering the model (the grant's own attestation when brokered, else the operator's record in accounts.mjs).
    */
   hostCheck(decl, executor, role) {
-    const policy = executor.kind === 'cursor-cli' && role ? codeBrokerPolicy(this.config, decl, executor, role, this.cmd.cursor) : null;
+    const policy = role ? this.brokerPolicy(decl, executor, role) : null;
     const marked = policy ? { ...executor, brokeredCode: true } : executor;
     return { executor: marked, judged: policy ? { ...marked, researchOnly: true } : marked,
       options: { command: this.cmd[executor.kind.replace('-cli', '')] ?? null,
+        toolHooksSha256: policy?.toolHooksSha256,
         includedOnly: policy ? { ...policy.includedOnly, models: policy.models } : includedOnlyRecord(this.config, executor.kind) } };
+  }
+
+  brokerPolicy(decl, provider, role) {
+    return codeBrokerPolicy(this.config, decl, provider, role, this.cmd[provider.kind.replace('-cli', '')]);
   }
 
   /** Whether a pre-launch finding on `kind` refuses an AGY code-mode run (agy.codeRoles on, a task without `web`). */
@@ -4239,8 +4257,8 @@ export class Controller {
         return null;
       }
       const executor = choice.executor;
-      const codePolicy = executor.brokeredCode ? codeBrokerPolicy(this.config, decl, executor,
-        kind === 'verify' ? 'verification' : 'implementer', this.cmd.cursor) : null;
+      const codePolicy = executor.brokeredCode ? this.brokerPolicy(decl, executor,
+        kind === 'verify' ? 'verification' : 'implementer') : null;
       if (executor.brokeredCode && !codePolicy) return null;
       // The profile is chosen again here and bound by recordOperation below, in this one transaction: two dispatches
       // never take the same free profile, and a run that waits records nothing and spends no attempt (section 3.3).
@@ -4448,13 +4466,14 @@ export class Controller {
         : `This is repair round ${task.repair_rounds}, a publication repair: verified ${publication.verified} was not published because its report failed the publication privacy check (${publication.findings.join(', ')}). Nothing was pushed or published. Return a corrected COMPLETE report with repository-relative paths and synthetic examples only, keeping its headings, the exact revision and the actual test tallies.${spec.deliverable === 'commit' ? ' Change code only if a finding requires it; otherwise return resolved with the same headSha.' : build ? agy.BUILD_PUBLICATION_NOTE : ' Do not commit or change repository files; this task is report-only and read-only.'}`;
       const note = proof ? rewriteNote(kind, proof, { verification: evidence.value, report: evidence.report })
         : publicationNote && kind !== 'verify' ? publicationNote : [baseNote, publicationNote].filter(Boolean).join(' ') || null;
+      const testHost = kind === 'verify' ? this.requiredHost(decl)?.name ?? null : null;
       let prompt = executors.buildPrompt({ executorKind: executor.kind, web: spec.web ?? null, role,
         deliverable: codePolicy && kind !== 'verify' && !proof ? 'report' : spec.deliverable, packet, packetDigest: digest, repository: local ? decl.target.projectId : decl.target.repository,
         issue: spec.issue, branch: kind === 'verify' ? gitA.taskBranch(this.store, ctx.id, task.task_id) : gitA.branchName(ctx.id, task.task_id, workspace),
         baseSha: kind === 'verify' ? baseSha : revision, targetSha,
         report, reportDigest, note, publicationRewrite: Boolean(proof), instructions: [...decisions, ...instructions].map((item) => ({ id: item.seq, text: item.payload.text })), stage: this.stageOf(decl, task.task_id, kind), guide,
         // AW-026: the supervisor runs the full gate of this head on the required test host; the verifier does not.
-        testHost: kind === 'verify' ? this.requiredHost(decl)?.name ?? null : null });
+        testHost });
       if (spec.dependsOn.length) prompt += '\nDependency deliveries (evidence, not additional authority):\n' + spec.dependsOn.map((id) => {
         const dep = this.store.task(ctx.id, id);
         return `${id}: ${dep?.pr_url ?? 'unpublished'}; verified SHA ${dep?.verified_sha ?? 'unknown'}`;
@@ -4509,13 +4528,13 @@ export class Controller {
             requestedAction: 'Repair the pinned code sources or broker configuration, then recheck.' }, this.now());
           return null;
         }
-        prompt += spec.deliverable === 'commit' && !proof ? codeBrokerPrompt(brokerSnapshot, role)
+        prompt += spec.deliverable === 'commit' && !proof ? codeBrokerPrompt(brokerSnapshot, role, testHost)
           : '\nPinned tool-free source evidence (data, not authorization):\n' + JSON.stringify(brokerSnapshot.value);
         writeFileSync(join(runDir, 'code-broker.json'), JSON.stringify({ operationId: opId, sessionId, packetDigest: digest,
           revision, snapshot: brokerSnapshot, nativeModel: codePolicy.nativeModel }), { flag: 'wx' });
         // The complete model input apart from run identity, for the failure self-review (failure-review.mjs, transition).
         writeFileSync(join(runDir, 'input-key.json'), JSON.stringify({ inputKey: inputKey({ executor: executor.kind,
-          model: codePolicy.nativeModel, prompt: prompt.replaceAll(opId, '').replaceAll(sessionId, '').replaceAll(digest, '') }) }), { flag: 'wx' });
+          model: codePolicy.requestedModel ?? codePolicy.nativeModel, prompt: prompt.replaceAll(opId, '').replaceAll(sessionId, '').replaceAll(digest, '') }) }), { flag: 'wx' });
       }
       if (executor.researchOnly && !codePolicy) {
         try { prompt += researchContext({ gh: this.cmd.gh, git: this.cmd.git, workspace, declaration: decl, task: spec, now: this.now(), revision }); }
@@ -4527,6 +4546,7 @@ export class Controller {
       }
       const unavailable = executors.unavailableReason(codePolicy ? { ...executor, researchOnly: true } : executor, workspace, this.cmd.gh, {
         probe, chromeCommand: this.cmd.chrome, web: Boolean(spec.web), profileHome, command: this.cmd[executor.kind.replace('-cli', '')] ?? null,
+        toolHooksSha256: codePolicy?.toolHooksSha256,
         includedOnly: codePolicy ? { ...codePolicy.includedOnly, models: codePolicy.models } : includedOnlyRecord(this.config, executor.kind),
       });
       if (unavailable) {
@@ -4552,7 +4572,10 @@ export class Controller {
         browserLogin: browserLoginSettings(spec.web, this.config.browserLogin),
         timeoutMs, profileHome, stage: this.stageOf(decl, task.task_id, kind),
         deployTool: deployTool ? { settings: deployTool, runId: sessionId, home: homedir() } : null });
-      if (codePolicy && kind === 'verify' && spec.deliverable === 'commit' && !proof) {
+      const modelArgv = invocation.argv;
+      const brokerCheck = codePolicy && kind === 'verify' && spec.deliverable === 'commit' && !proof;
+      const preflight = brokerCheck && !testHost;
+      if (preflight) {
         writeFileSync(join(runDir, 'code-check-spec.json'), JSON.stringify({ operationId: opId, sessionId, packetDigest: digest,
           workspace, targetSha, argv: invocation.argv, command: codePolicy.verificationCommand }), { flag: 'wx' });
         invocation.argv = [process.execPath, join(here, 'code-check-worker.mjs'), runDir];
@@ -4561,7 +4584,7 @@ export class Controller {
       writeAtomic(join(runDir, 'spec.json'), JSON.stringify({
         argv: invocation.argv, ...(invocation.env || cacheEnv ? { env: { ...invocation.env, ...cacheEnv } } : {}),
         ...(invocation.externalContainment ? { externalContainment: invocation.externalContainment } : {}),
-        ...(codePolicy ? { codeBroker: { nativeModel: codePolicy.nativeModel } } : {}),
+        ...(codePolicy ? { codeBroker: { nativeModel: codePolicy.nativeModel, requestedModel: codePolicy.requestedModel } } : {}),
         ...(deployEnv ? { deployEnv } : {}),
         cwd: invocation.cwd ?? workspace, timeoutMs, heartbeatMs: this.config.heartbeatMs, ...this.workerJob,
       }));
@@ -4574,7 +4597,10 @@ export class Controller {
         id: opId, campaign_id: ctx.id, task_id: task.task_id, kind, seq, idempotency_key: opId, lease_generation: ctx.generation,
         state: 'recorded', session_id: sessionId, run_dir: runDir, workspace, base_sha: revision, target_sha: targetSha,
         report_digest: reportDigest, packet, packet_digest: digest, outcome: null, created_at: now, updated_at: now,
-        executor_kind: executor.kind, routing: { ...choice.receipt, launch: launchMetadata(invocation.argv, executor.kind) }, publication_rewrite: proof,
+        executor_kind: executor.kind, routing: { ...choice.receipt, launch: launchMetadata(modelArgv, executor.kind),
+          ...(brokerCheck && testHost ? { brokerHost: testHost } : {}),
+          ...(codePolicy && executor.kind === 'codex-cli' ? { codexBroker: snapshotDigest([codePolicy, this.cmd.codex,
+            modelArgv, invocation.argv, invocation.cwd, preflight ? codePolicy.verificationCommand : null]) } : {}) }, publication_rewrite: proof,
         verification_base_sha: kind === 'verify' && spec.deliverable === 'commit' ? baseSha : null,
         ...(profile ? { account_identity: profile.account } : {}),
       });
