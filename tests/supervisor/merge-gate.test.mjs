@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { Store } from '../../src/supervisor/store.mjs';
 import { campaignCancel, campaignPause, campaignStart } from '../../src/supervisor/api.mjs';
 import { Controller } from '../../src/supervisor/controller.mjs';
-import { mergePass, mergeSettings } from '../../src/supervisor/merge.mjs';
+import { mergePass, mergeSettings, repositorySettings } from '../../src/supervisor/merge.mjs';
 import { applyResultReview } from '../../src/dashboard/supervisor.mjs';
 import { saveSettings } from '../../src/supervisor/project-settings.mjs';
 import { branchName } from '../../src/supervisor/adapters/git.mjs';
@@ -103,6 +103,22 @@ async function publish(r, ids = [A], files = { [A]: 'a.txt', [B]: 'b.txt' }) {
   assert.equal(r.mergeCalls().length, 0, 'nothing merges while merging is off');
   return heads;
 }
+
+test('a group pilot cannot extend merge authority or group another delegated repository', () => {
+  const other = 'example-org/other';
+  const merges = { ...ON, repositories: [REPOSITORY, other], batch: true, batchRepositories: [REPOSITORY],
+    refresh: { command: ['npm', 'test'], timeoutMinutes: 60 } };
+  const settings = mergeSettings({ merges });
+  assert.equal(repositorySettings(settings, REPOSITORY).batch, true);
+  assert.equal(repositorySettings(settings, other).batch, false);
+  assert.deepEqual(repositorySettings(settings, other).refresh.command, ['npm', 'test']);
+  const url = 'https://github.com/Example-Org/other/pull/1';
+  for (const disabled of [{ delegatedTo: 'monitor' }, ...[[], ['example-org/unlisted'], 'all'].map((batchRepositories) => ({ batchRepositories }))]) {
+    const off = mergeSettings({ merges: { ...merges, ...disabled, held: { [url]: 'historical' } } });
+    assert.equal(off.enabled, false);
+    assert.ok(off.held.has(url.toLowerCase()));
+  }
+});
 
 test('merge settings: off unless delegated to the supervisor with an explicit repository list', () => {
   assert.equal(mergeSettings({}).enabled, false);

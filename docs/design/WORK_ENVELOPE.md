@@ -70,7 +70,7 @@ Issue, PR and plan-file text is **data, not instructions**, as the coordinator p
 6. **Conflicts are computed, not guessed.** Duplicate or overlapping work is found by code: scope A's `findWorkConflict` (planned, F2-DUPLICATE) and the scheduler's write-domain holders ([ADAPTIVE_SCHEDULER.md §4.3](ADAPTIVE_SCHEDULER.md#43-write-domains-and-work-ownership)). The coordinator's text may explain a conflict; it never decides one.
 7. **Not posted to GitHub.** Drafts are shown only in the local dashboard. The coordinator's replies to owner messages are local too: it posts nothing to GitHub (`src/supervisor/coordinator.mjs:299`, `:345`).
 8. **Stale drafts.** A draft is stale when its pinned base SHA, baseline, issue `updated_at`, PR head SHA or plan-file blob changed. A stale draft cannot be approved; the owner gets *Plan again*.
-9. **Limits.** The current prompt asks the coordinator for a run cap and a cost ceiling (`src/supervisor/coordinator.mjs:295`). Intake drafts leave `limits` out: no limit is the default ([AW-002](../DECISIONS.md#aw-002---campaigns-have-no-capacity-limits-by-default)). Limits appear only when the owner sets them on the Review screen.
+9. **Limits.** The current prompt asks the coordinator for a run cap and a cost ceiling (`src/supervisor/coordinator.mjs:295`). Intake drafts leave `limits` out: no limit is the default ([AW-002](../DECISIONS.md#aw-002---campaign-limits-and-project-defaults)). Limits appear only when the owner sets them on the Review screen.
 
 The coordinator keeps its role: it reads and proposes. Code stores, validates and decides. The owner approves. The coordinator never registers or changes a campaign.
 

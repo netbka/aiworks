@@ -60,6 +60,28 @@ test('admission never admits two overlapping write domains, across campaigns and
   assert.equal(admissionCheck(r.store, r.candidate(a, 'A1', 'verify'), ctx)?.reason, 'already-running', 'one open operation per task');
 });
 
+test('a busy gate admits only explicitly tool-free report chains without masking another wait', (t) => {
+  const r = rig(t);
+  const decl = r.register('gate-research', [commitTask('A', 1)]);
+  const candidate = r.candidate(decl, 'A', 'verify');
+  const inputs = { ceiling: 5, pressure: { signal: 'gates' }, researchDuringGates: true };
+  const provider = { kind: 'claude-cli', researchOnly: true };
+  decl.executor = { kind: 'cli-chain', providers: [provider, { kind: 'codex-cli', researchOnly: true }] };
+  assert.equal(admissionCheck(r.store, candidate, inputs).reason, 'host-pressure');
+  decl.tasks[0].deliverable = 'report';
+  assert.equal(admissionCheck(r.store, candidate, inputs), null);
+  for (const signal of ['heartbeats', 'disk', 'gates-unavailable', 'cpu', 'memory', 'ports', 'docker']) {
+    assert.equal(admissionCheck(r.store, candidate, { ...inputs, pressure: { signal } }).reason, 'host-pressure');
+  }
+  assert.equal(admissionCheck(r.store, candidate, { ...inputs, researchDuringGates: false }).reason, 'host-pressure');
+  assert.equal(admissionCheck(r.store, candidate, { ...inputs, accountFull: () => ({ limit: 1 }) }).reason, 'provider-concurrency');
+  decl.tasks[0].web = {};
+  assert.equal(admissionCheck(r.store, candidate, inputs).reason, 'host-pressure');
+  delete decl.tasks[0].web;
+  delete provider.researchOnly;
+  assert.equal(admissionCheck(r.store, candidate, inputs).reason, 'host-pressure');
+});
+
 test('every waiting step has exactly one reason, the first that applies', (t) => {
   const r = rig(t);
   const a = r.register('camp-a', [commitTask('A1', 1, { writes: ['x/'] }), commitTask('A2', 2, { writes: ['x/y/'] })]);

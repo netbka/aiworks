@@ -36,6 +36,17 @@ function setup(t, { limits = { maxRepairRounds: undefined } } = {}) {
   return { store, controller, ctx, id, set, settings, followUps, limitOf: () => effectiveLimits(store, store.campaign(id).declaration).maxRepairRounds };
 }
 
+test('project retries bound omitted limits and never override a declaration that forbids retry', (t) => {
+  const r = setup(t, { limits: { maxRetriesPerTask: undefined } });
+  r.settings({ maxRetriesPerTask: 1 });
+  const d = r.store.campaign(r.id).declaration;
+  assert.equal(effectiveLimits(r.store, d).maxRetriesPerTask, 1);
+  for (const n of [0, null]) {
+    assert.equal(effectiveLimits(r.store, { ...d, limits: { maxRetriesPerTask: n } }).maxRetriesPerTask, n);
+  }
+  assert.throws(() => r.settings({ maxRetriesPerTask: 6 }), { code: 'SETTINGS_LIMITS' });
+});
+
 // A published step at the limit: done at its verified head, with its pull request.
 const published = (r, rounds) => r.set({ state: 'done', head_sha: HEAD, verified_sha: HEAD, pr_url: 'https://github.com/example-org/sampleapp/pull/9', repair_rounds: rounds,
   result: { result: 'resolved', summary: 'done', headSha: HEAD, report: 'synthetic report' }, verification: { verdict: 'accepted', targetSha: HEAD, findings: [], gate: PASSED } });

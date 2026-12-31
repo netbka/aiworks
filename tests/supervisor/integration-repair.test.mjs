@@ -253,6 +253,20 @@ test('integration repair at a limit from Project settings ends the step as not d
   assert.equal(r.store.openOperations(B).length, 0, 'no worker is dispatched past the bound');
 });
 
+test('active-only repair never reopens a finished campaign via a scan or a moved base', async (t) => {
+  const r = rig(t);
+  r.controller.config.integrationRepair.activeOnly = true;
+  await siblingsPublishedThenAMerged(r);
+  r.advance(r.controller.config.integrationPollMs + 1);
+  await r.tick();
+  assert.equal(r.store.campaign(B).control, 'finished');
+  const task = r.store.task(B, 'B1');
+  assert.equal(r.controller.reopenPublished({ id: B }, task, { id: 'integration-conflict', moved: true },
+    { limits: {}, now: Date.now(), lastError: 'base moved', bounded: false }), null);
+  assert.equal(r.store.task(B, 'B1').state, 'done');
+  assert.equal(r.store.campaign(B).control, 'finished');
+});
+
 test('a sibling merge without a conflict changes nothing', async (t) => {
   const r = rig(t);
   const { b } = await siblingsPublishedThenAMerged(r, { fileB: 'other.txt' });

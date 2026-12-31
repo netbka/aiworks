@@ -2,6 +2,8 @@
 
 These decisions describe reusable product boundaries. Private authorizations and installation history are kept outside this repository.
 
+Use this file for current policy. [Superseded text](archive/DECISIONS-2026-12.md) is retained for history only.
+
 ## AW-001 - The delivery supervisor is the one external-write exception
 
 For a registered campaign, the supervisor may create worktrees and task branches and record verified results. For a target repository published through GitHub, it may push a verified task branch, open a pull request and post issue comments there. For AIWorks's own repository with local main trusted ([AW-005](#aw-005---runtime-code-must-be-merged-declarations-remain-private)), it records results, reports and notes in the local work list and makes no GitHub write for them. Workers do not publish directly. The supervisor deploys or releases only under an AW-010 grant or, for a project without one, by that project's own publication instructions ([AW-018](#aw-018---merged-results-land-in-the-projects-own-folder)), never into its own live runtime, and never changes provider resources.
@@ -14,11 +16,11 @@ The supervisor may remove the worktrees of finished tasks and delete the local t
 
 Scope narrowed by AW-010 for the separate release role.
 
-## AW-002 - Campaigns have no capacity limits by default
+## AW-002 - Campaign limits and project defaults
 
 Campaigns may set explicit run, repair and retry limits. Provider availability, permissions and the no-progress guard still apply. AW-021 governs usage measurement.
 
-**Amendment, owner decision 2026-11-06, for `maxRepairRounds` only.** Repair rounds per step default to 3. The effective `maxRepairRounds` is the declaration's number; or no limit when the declaration says `null` explicitly; else the project's Project settings `limits.maxRepairRounds` (0..5, or `null` for no limit); else 3. Reaching it never waits for the owner: the step is finished through [AW-017](#aw-017---aiworks-decides-and-finishes-without-the-owner), delivered with known defects or ended as not done with a follow-up item, on every path that counts repair rounds (verifier rejection, integration conflict, CI repair, owner-requested changes, publication repair). A step already at or past the limit when this takes effect finishes its open round first. Run (`maxWorkerRuns`) and retry (`maxRetriesPerTask`) limits stay unlimited unless declared.
+**Amendment, owner decision 2026-11-06, for `maxRepairRounds` only.** Repair rounds per step default to 3. The effective `maxRepairRounds` is the declaration's number; or no limit when the declaration says `null` explicitly; else the project's Project settings `limits.maxRepairRounds` (0..5, or `null` for no limit); else 3. Reaching it never waits for the owner: the step is finished through [AW-017](#aw-017---aiworks-decides-and-finishes-without-the-owner), delivered with known defects or ended as not done with a follow-up item, on every path that counts repair rounds (verifier rejection, integration conflict, CI repair, owner-requested changes, publication repair). A step already at or past the limit when this takes effect finishes its open round first. Run limits stay unlimited unless declared. For retries, an omitted `maxRetriesPerTask` inherits the project setting (0–5 or `null`), then defaults to unlimited. Explicit zero and `null` in the declaration always win.
 
 ## AW-003 - The operations dashboard is local only
 
@@ -32,9 +34,9 @@ The coordinator reads assigned repositories and reports plans and answers locall
 
 New execution and coordinator work require a runtime revision that is an ancestor of the trusted main. The trusted main is `origin/main`, unless the owner set `selfHosting.trustedMain: "local"` for AIWorks's own repository (owner decision 2026-10-16). Then it is the newest commit of the main ledger that is still on local `main`: a merge the merge gate made, the anchor recorded when local trust was switched on (equal to `origin/main` at that moment), or a commit the owner recorded through the dashboard's owner route. A commit on local `main` that none of these put there is not trusted until one does. An upgrade deploys the trusted main. Operator campaign files are local JSON data and are not committed. Explicit `start` reads and validates a private file; scope is immutable and amendments need a higher authorization version. Dashboard Resume uses the previously registered declaration with atomic version and authority checks. This supersedes any earlier requirement to commit declarations.
 
-## AW-006 - No cross-machine dashboard view
+## AW-006 - Each installation owns its local state
 
-One installation owns one state directory and its local services. Combined machine views are not part of the current access model.
+Each installation has its own dashboard and state directory. The optional portal may combine farm snapshots under AW-028.
 
 ## AW-007 - AIWorks is a standalone product
 
@@ -143,24 +145,9 @@ Owner decision 2026-10-21 ([#45](https://github.com/example-org/aiworks/issues/4
 
 Acceptance still never merges by itself: the merge gate's other conditions and AW-001 stay. A project without GitHub is accepted by Apply, as before.
 
-## AW-016 - Needs you holds only what the owner alone can decide
+## AW-016 - Superseded by AW-017
 
-Amended by [AW-017](#aw-017---aiworks-decides-and-finishes-without-the-owner): AIWorks now answers every decision and finishes every stopped step itself, and Needs you counts only sign-in, credential and payment needs and AW-015 acceptance. The rows below that leave a decision, a stall or a result for the owner are superseded.
-
-Owner decision 2026-10-29: AIWorks works for the owner, not the other way round. Needs you, its count and the Home headline hold only what changes the product and only the owner can answer. Everything else AIWorks settles inside the authority it already has, or lists apart as its own state, never counted.
-
-| Situation | Who |
-| --- | --- |
-| An owner-reserved decision with a suggestion that the worker marked reversible | AIWorks answers with the suggestion at once and tells the owner, who can change it while the step is being made. At most once per step under one approval; any later decision on that step, and every stall at the repair limit, waits for the owner |
-| A decision without a usable suggestion | The owner. Workers are told to give 2 to 4 options and a suggestion |
-| A checked result waiting for acceptance; a merge left to someone else that stalled; an accepted result AIWorks may not merge; a failed rollback | The owner |
-| A published result without an independent check on record | AIWorks checks it again by itself, once per version, within the approved plan, unless it was merged, closed or pushed by someone else; then it stays the owner's to plan again or leave |
-| Work AIWorks has not looked at for a while; AIWorks stopped on this computer; a step stopped by failures, a missing tool or no AI worker for it; merge problems; results not recorded; an unknown release outcome; unreadable messages | AIWorks's own state: listed apart with what it does next, not counted |
-| Changes the owner requested on paused or cancelled work | Settled when they are requested: the request offers to resume. Not listed afterwards |
-
-The dashboard computes this as one owner-action set on the server (owner.mjs `attention`). Needs you, its count, the sidebar badge, Home, each project's row, sentence and Overview, and the results offered for review all come from that set, so no screen can claim the owner is needed when Needs you does not list it. Work that does not move by itself (a stopped step, a paused result, changes waiting for Resume) is listed apart, not counted and not shown as something AIWorks is handling. A result of paused or stopped work is never offered for acceptance. Where the owner's role is stated, merging follows each project's own rule: AIWorks merges only where its merge gate is on.
-
-A decision answered by AIWorks keeps its question, options and reason in the record. Answering it never widens the packet (decisions.mjs). A decision is only answered automatically when the worker said the suggestion changes nothing outside the step's own work and can be undone in a later round: no spending, credentials, deleted data, publishing or access changes. The owner still accepts the result as before.
+Follow [AW-017](#aw-017---aiworks-decides-and-finishes-without-the-owner) when a worker cannot finish.
 
 ## AW-017 - AIWorks decides and finishes without the owner
 
@@ -171,7 +158,7 @@ Owner decision 2026-10-30, in the owner's words (translated): "AIWorks decides a
 | A worker stopped a step for a decision with a suggestion the worker marked reversible, or that names a safe option | Answers it as an owner answer: same authority, never a wider packet. With the suggestion when it is marked reversible (nothing published, disclosed or spent); otherwise with the option the worker named as safe, the one that publishes and discloses nothing new. The record keeps the question, options and reason, and the owner can change the answer later |
 | A worker stopped a step for a decision whose suggestion is not marked reversible and that names no safe option (for example a disclosure the project's rules reserve to the owner) | Never guesses the publishing option: sends the step back once to mark it, then ends it as not done and records a follow-up if it comes back unmarked |
 | A worker stopped a step for a decision without options or a suggestion | Sends it back once to decide within the packet |
-| A step stopped at the repair limit ([AW-002](#aw-002---campaigns-have-no-capacity-limits-by-default): 3 unless the declaration or Project settings say otherwise) whose last head passed the full check, with only the verifier's findings open | Delivers it as it is through the normal publication and merge path, with the findings recorded as known defects. It is never shown or counted as passed |
+| A step stopped at the repair limit ([AW-002](#aw-002---campaign-limits-and-project-defaults): 3 unless the declaration or Project settings say otherwise) whose last head passed the full check, with only the verifier's findings open | Delivers it as it is through the normal publication and merge path, with the findings recorded as known defects. It is never shown or counted as passed |
 | Any other stalled or stopped step, a second decision without a suggestion, or a step past the limit of automatic answers | Ends it as not done, with the steps that depend on it. Nothing of it is merged |
 | Either of the last two | Records a follow-up item in the work list and lets the campaign continue and finish |
 | The independent verifier finds a defect in the product outside the task's write scope | Records it once as a linked, deduplicated work item for separate planning ([Product defects outside the task's scope](SUPERVISOR.md#product-defects-outside-the-tasks-scope)). The task's own verdict, scope and authority are unchanged |
@@ -252,9 +239,9 @@ Stored model preferences (`account set-preference`, Settings) order the AI worke
 
 Accepted by the owner on 2026-11-17. The external campaign API may have several bearer tokens active at the same time, one per registered project, so separate external callers work in parallel. `config.json` `campaignApi` lists them as `tokenRefs`; the single `tokenRef` of earlier installations is still accepted unchanged. Every request is scoped to the project of the one token that authenticated it: a project's token never registers, amends or reads another project's campaign. Issuing or rotating one project's token never changes or switches off another's. Issuing a project's token switches off any configured reference not tied to a project, which would reach every repository, and a switched-off API comes back with that project's token alone. A value held under more than one reference authenticates nothing. All references resolve from one configured credential store, and config.json still holds references only, never values.
 
-## AW-024 - AGY may take every worker role, behind a switch
+## AW-024 - AGY code roles are limited to reports
 
-Accepted by the owner on 2026-11-19. AGY (`agy-cli`) is no longer limited to web acceptance: with `config.json` `"agy": { "codeRoles": true }` it may take ordinary tasks. The switch is off by default, and with it off every refusal, route and digest is exactly as before. Web acceptance is unchanged; web build tasks and the coordinator stay Claude-only, and AGY keeps its single login (no CAAM rotation).
+The optional `agy.codeRoles` switch permits reports only. Web acceptance has its own routing rules.
 
 Narrowed on 2026-11-21, before the switch was first used, after an independent review and a probe of agy 1.5.9 on Windows; a second review re-confirmed the sandbox denial on agy 1.5.14. On Windows an agy command rule matches only an exact command line, so no rule can deny `git push`, `gh pr merge` or a deploy script in all their forms. The only thing that contains an agy command is its terminal sandbox, which has no network and keeps `.git` read-only, so no commit can be made inside it. AGY therefore takes **report tasks only**, in both roles: planning steps (including PLAN and ACCEPT), report tasks and their verification. A commit task, to implement or to verify, stays with the other providers.
 
@@ -296,4 +283,7 @@ What does not change: nothing here spends a worker run, merges, deploys or chang
 
 AW-003 keeps the dashboard local. The separate connector trusts only the operator-approved HTTPS origin to authenticate users and enforce ownership and project grants. It proves possession of a per-pairing Ed25519 key over WSS. An origin compromise can impersonate a locally allowed person within the allowed commands. The operator must therefore enable each person and command per project on the farm. All defaults are closed.
 
-Only pause and resume are supported. Each action binds the local project to the versions in the last snapshot and passes through the dashboard's transactional scope checks. Resume also requires the trusted main and a recorded pause by this pairing. A durable local intent and the supervisor's request receipt prevent replay after a crash. Permission changes serialize with execution. No remote command can grant rights, attach projects, start the connector or change configuration. See [setup](setup/PORTAL.md).
+The farm can allow pause, resume and retry. Retry can bring forward an already scheduled retry for an eligible step. Each action binds the local project to the versions in the last snapshot and passes through the dashboard's transactional scope checks. Resume also requires the trusted main and a recorded pause by this pairing. A durable local intent and the supervisor's request receipt prevent replay after a crash. Permission changes serialize with execution. No remote command can grant rights, attach projects, start the connector or change configuration. See [setup](setup/PORTAL.md).
+## AW-029 - Admission during a heavy check
+
+With the scheduler on, `scheduler.researchDuringGates: true` allows a report to run during a busy gate only if every executor is a research-only Claude or Codex provider. Browser work, builds and writes are excluded. Worker, account and host limits still apply. `scheduler.warnFreeDiskBytes` sets an advisory dashboard threshold in bytes. The existing disk floor still stops admission.

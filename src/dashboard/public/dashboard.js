@@ -2791,6 +2791,12 @@ function homeScreen() {
   const blocks = homeBlocks({ ...home, needCards, decided, notApplied, checking: state.owner?.unknownResults ?? 0, goalAddress,
     ownProblems: { count: ownProblemCount(), address: formatRoute({ screen: 'settings', section: 'itself' }) }, address: projectAddress, showAll: landedAll,
     onShowAll: () => { landedAll = !landedAll; render(); } }, { el, timeAgo });
+  if (home.diskWarning) {
+    const { free, floor } = home.diskWarning;
+    const mib = (bytes) => Math.floor(bytes / 1048576).toLocaleString('en-US') + ' MiB';
+    blocks.unshift(el('p', { class: 'home-reply', role: 'status' },
+      `Low disk space. A worktree volume has ${mib(free)} free. New runs wait below ${mib(floor)}. Free space before the next build.`));
+  }
   // AIWorks's answer to the owner's last message, as one line with its link.
   const reply = state.owner?.reply;
   if (reply && isRecent(reply.answeredAt)) blocks.splice(1, 0, el('p', { class: 'home-reply' }, `AIWorks answered your message (${dateTime(reply.answeredAt)}). `,
@@ -3699,7 +3705,7 @@ function settingsDraft(project, view) {
   if (saved) return saved;
   const { settings } = view;
   return { base: view.version, areas: settings.protectedAreas.join('\n'), notes: settings.notes, acceptance: settings.acceptance ?? 'automatic',
-    repairRounds: repairRoundsChoice(settings.limits) };
+    repairRounds: repairRoundsChoice(settings.limits), retries: String(settings.limits?.maxRetriesPerTask ?? 'default') };
 }
 // Repair rounds in Project settings (AW-002, amended 2026-11-06): 'default' (3), a number 0..5, or 'none' (no limit).
 const repairRoundsChoice = (limits) => !limits || limits.maxRepairRounds === undefined ? 'default' : limits.maxRepairRounds === null ? 'none' : String(limits.maxRepairRounds);
@@ -3786,8 +3792,12 @@ function projectSettingsScreen(project) {
     ...Array.from({ length: limits.repairRounds.max - limits.repairRounds.min + 1 }, (_, i) => String(limits.repairRounds.min + i)).map((n) => el('option', { value: n }, n)),
     el('option', { value: 'none' }, 'No limit'));
   rounds.value = draft.repairRounds ?? 'default';
+  const retries = el('select', { id: 'settings-retries', onchange: () => save() },
+    el('option', { value: 'default' }, 'Default (no retry cap)'),
+    ...Array.from({ length: 6 }, (_, i) => el('option', { value: String(i) }, String(i))));
+  retries.value = draft.retries ?? String(v.settings.limits?.maxRetriesPerTask ?? 'default');
   const fields = () => ({ areas: areas.value, notes: notes.value, acceptance: acceptance(),
-    repairRounds: rounds.value });
+    repairRounds: rounds.value, retries: retries.value });
   function save() { drafts.set(address, 'settings', { ...settingsDraft(project, settingsEntry(project).view ?? v), ...fields() }); }
   const form = el('form', { novalidate: true, class: 'panel-body start-form', 'data-settings-form': project, 'data-focus-scope': `settings/${project}/form`,
     onsubmit: (event) => {
@@ -3796,7 +3806,7 @@ function projectSettingsScreen(project) {
       const lines = areas.value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
       void saveSettings(project, { version: settingsDraft(project, v).base, protectedAreas: lines, notes: notes.value,
         acceptance: acceptance(),
-        limits: repairRoundsLimits(rounds.value) });
+        limits: { ...repairRoundsLimits(rounds.value), ...(retries.value === 'default' ? {} : { maxRetriesPerTask: Number(retries.value) }) } });
     } },
     el('label', { class: 'field' }, el('strong', {}, 'Protected areas'), areas,
       el('span', { id: 'settings-areas-help', class: 'subtext' }, `Folders or files AIWorks must never change, one per line, such as docs/legal or config/production.json. Up to ${limits.protected}. A plan that changes one is refused; a step that changes one stops for you.`)),
@@ -3804,11 +3814,13 @@ function projectSettingsScreen(project) {
       el('span', { id: 'settings-notes-help', class: 'subtext' }, `Given to every step as guidance; they never add permission. No secrets; up to ${limits.notes.toLocaleString('en-US')} characters.`)),
     el('label', { class: 'field' }, el('strong', {}, 'Repair rounds per step'), rounds,
       el('span', { id: 'settings-repair-rounds-help', class: 'subtext' }, 'How often AIWorks repairs a step after a check finds a problem. A plan that sets its own number keeps it. At the limit AIWorks does not wait for you: a step whose full check passed is delivered with its known problems listed, otherwise it ends as not done, each with a follow-up item.')),
+    el('label', { class: 'field' }, el('strong', {}, 'Retries per step'), retries,
+      el('span', { class: 'subtext' }, 'Limit retries after counted failures. A plan with its own retry limit keeps it.')),
     // A project without GitHub is accepted by Apply, so it has no merge to wait for.
     v.local ? null : el('fieldset', {}, el('legend', {}, 'Accepting results'),
       ...modes.map(([, label, help], i) => el('div', {}, el('label', { class: 'choice' }, choices[i], ` ${label}`), el('p', { class: 'subtext' }, help))),
       el('p', { class: 'subtext' }, 'Switching to “I accept results myself” holds every checked result that is not merged yet until you accept it. Switching back lets the merge gate go on.')),
-    el('p', { class: 'subtext' }, 'Saving applies to the next step AIWorks starts here. Work already approved keeps its own limits, except repair rounds where its plan names none: those follow this setting from the next check. These settings never widen what work may change.'),
+    el('p', { class: 'subtext' }, 'Project defaults apply at the next check when a plan omits its own limits. They never widen what work may change.'),
     el('button', { class: 'button', type: 'submit', disabled: settingsOff() }, 'Save settings'));
   return [howWorkRuns(project), el('section', { class: 'panel', 'aria-labelledby': 'settings-title' },
     el('div', { class: 'panel-header' }, el('div', {}, el('h2', { id: 'settings-title' }, 'Standing rules'),
