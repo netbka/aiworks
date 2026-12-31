@@ -1,6 +1,7 @@
 import { emptyUsage, mergeUsage, operationUsage, providerTokens } from '../token-usage.mjs';
 // Native CLI adapters share the terminal contract and the existing contained runner.
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -246,7 +247,7 @@ function cursorGate(executor, command, includedOnly) {
 // command and includedOnly (Cursor only): the configured Cursor command, and the included-only record that covers this
 // call (includedOnlyProblem). Without them a Cursor worker is unavailable.
 export function unavailableReason(executor, workspace, ghCommand, { probe = null, chromeCommand = null, web = false, profileHome = null, workList = null,
-  command = null, includedOnly = null } = {}) {
+  command = null, includedOnly = null, toolHooksSha256 = null } = {}) {
   // agy runs from a run-local profile home with no user extensions; on a web task it, and Claude, need only a browser. Its
   // code mode needs no browser, only a checkout without project AGY extensions (agy.PROJECT_EXTENSIONS).
   if (web) return agy.unavailableReason(chromeCommand);
@@ -292,9 +293,18 @@ export function unavailableReason(executor, workspace, ghCommand, { probe = null
     if (existsSync(join(root, '.git')) || dirname(root) === root) break;
   }
   // A profile launch reads the profile's CODEX_HOME, not the host's: check the one the worker will use.
-  if (executor.kind === 'codex-cli' && existsSync(join(profileHome == null ? process.env.CODEX_HOME || join(homedir(), '.codex')
-    : profileEnv(executor.kind, profileHome).CODEX_HOME, 'hooks.json'))) {
-    return 'user Codex hooks require a scoped adapter policy';
+  if (executor.kind === 'codex-cli') {
+    const hooks = join(profileHome == null ? process.env.CODEX_HOME || join(homedir(), '.codex')
+      : profileEnv(executor.kind, profileHome).CODEX_HOME, 'hooks.json');
+    if (existsSync(hooks) || toolHooksSha256 != null) {
+      const refusal = 'user Codex hooks require a scoped adapter policy';
+      if (executor.brokeredCode !== true || !executor.researchOnly || !toolHooksSha256) return refusal;
+      try {
+        const bytes = readFileSync(hooks);
+        if (createHash('sha256').update(bytes).digest('hex') !== toolHooksSha256 ||
+            Object.keys(JSON.parse(bytes).hooks).some((event) => !['PreToolUse', 'PostToolUse'].includes(event))) return refusal;
+      } catch { return refusal; }
+    }
   }
   const cursorHome = process.env.CURSOR_CONFIG_DIR || join(homedir(), '.cursor');
   if (executor.kind === 'cursor-cli' && ['mcp.json', 'hooks.json', 'sandbox.json', 'cli-config.json'].some((path) => existsSync(join(cursorHome, path)))) {
@@ -324,7 +334,7 @@ export function roleUnavailableReason(executor, role, deliverable, platform = pr
   if (deliverable !== 'commit') return null;
   // This fact is added only by the controller's explicit repository/campaign/model grant.
   // The model remains tool-free; a trusted broker applies proposals and runs the full gate.
-  if (executor.kind === 'cursor-cli' && executor.brokeredCode === true && !executor.researchOnly) return null;
+  if (['cursor-cli', 'codex-cli'].includes(executor.kind) && executor.brokeredCode === true && !executor.researchOnly) return null;
   // The gate needs a writable node_modules and temp directory; never widen the verifier's read-only sandbox (#113).
   if (role === 'verification') return executor.kind === 'codex-cli' && platform === 'win32'
     ? "Codex cannot run the repository's tests in its read-only sandbox on Windows" : null;
@@ -416,7 +426,7 @@ export function prepare({ executor, command, role, deliverable, sessionId, diges
   const boundPrompt = prompt + '\nReturn ONLY a JSON object matching this schema, including the exact runId and packetDigest.\n' + JSON.stringify(schema) + '\n';
   const model = executor.model ? ['--model', executor.model] : [];
   // The self-hosted repository attaches the work-list reader instead: no GitHub reader at all.
-  const reader = executor.kind === 'codex-cli' && (listServer || repository && ghCommand) ? Object.entries({
+  const reader = executor.kind === 'codex-cli' && !executor.brokeredCode && (listServer || repository && ghCommand) ? Object.entries({
     ...(listServer ?? readerServer),
     cwd: fileURLToPath(new URL('../../../', import.meta.url)), required: true, enabled_tools: ['read'],
   }).flatMap(([key, value]) => ['-c', `mcp_servers.${listServer ? WORK_LIST_SERVER : 'aiworks_repository'}.${key}=${JSON.stringify(value)}`]) : [];
@@ -427,7 +437,8 @@ export function prepare({ executor, command, role, deliverable, sessionId, diges
     ]) + '. This trusts only the assigned checkout for that command. Do not write global Git trust or add other paths.\n' : '';
   if (executor.kind === 'codex-cli') return {
     argv: [...command, '--no-daemon', '-a', 'never', 'exec', '--ignore-user-config',
-      ...(executor.researchOnly ? ['--ephemeral', '-c', 'features.shell_tool=false', '-c', 'features.hooks=false',
+      ...(executor.researchOnly ? ['--ephemeral', '-c', 'features.shell_tool=false',
+        ...(executor.brokeredCode ? [] : ['-c', 'features.hooks=false']),
         '-c', 'features.plugins=false', '-c', 'features.apps=false',
         '-c', 'features.skill_mcp_dependency_install=false', '-c', 'features.skill_search=false',
         ...['multi_agent', 'goals', 'image_generation', 'view_image', 'browser_use', 'computer_use', 'sleep_tool']
