@@ -15,6 +15,7 @@ import { ServerPreviews } from '../supervisor/preview-server.mjs';
 import { ownerView, recentSummary } from './owner.mjs';
 import { elmaReach } from './elma-reach.mjs';
 import { admissionRefusal, recentAdmissionRefusals, admissionRefusalsHtml } from './admission-refusals.mjs';
+import { diskWarning } from '../supervisor/host.mjs';
 import { configuredMergeDelegation } from './merges.mjs';
 import { mergeSettings } from '../supervisor/merge.mjs';
 import { checkConnectedProject, configuredRepositories, confirmProjectRules, connectedProjects, connectProject, createSampleProject, disconnectConnectedProject, listConnectedProjects,
@@ -252,7 +253,9 @@ export function createDashboardServer({ dataDir, roadmap, merges = null, host = 
   const home = (supervisor, owner, projects) => {
     const lastSeen = readLastSeen(dataDir), window = HOME_WINDOW_MS;
     const events = withReadOnlyStore(dataDir, (store) => typedEvents(store, { after: lastSeen.seq, since: Date.now() - window, limit: 100 }), { events: [], next: null });
-    return homeView({ supervisor, owner, projects, events, lastSeen, newest: supervisor.newestEvent ?? 0, window });
+    const view = homeView({ supervisor, owner, projects, events, lastSeen, newest: supervisor.newestEvent ?? 0, window });
+    const warning = diskWarning(readConfig(dataDir));
+    return warning ? { ...view, diskWarning: warning } : view;
   };
   // Settings -> Connections, with the trusted main and its backup read locally (never fetched).
   const connections = (supervisor, merged) => connectionsView({ supervisor, merges: merged,

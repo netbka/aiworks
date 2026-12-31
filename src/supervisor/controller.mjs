@@ -726,7 +726,7 @@ export class Controller {
     const ids = this.store.all(`SELECT id FROM campaigns WHERE control IN ('registered', 'paused', 'cancel-requested')
       OR EXISTS (SELECT 1 FROM outbox WHERE campaign_id = campaigns.id AND state = 'pending')`).map((row) => row.id);
     // A finished campaign is visited again only while integration repair is on and its published PRs are due a check.
-    if (this.ir) {
+    if (this.ir && !this.config.integrationRepair.activeOnly) {
       for (const { id } of this.store.all("SELECT id FROM campaigns WHERE control = 'finished'")) {
         if (!ids.includes(id) && this.integrationDue(id)) ids.push(id);
       }
@@ -1007,7 +1007,7 @@ export class Controller {
     // A step ended as not done whose head was merged outside AIWorks settles its open follow-up.
     if (['registered', 'finished'].includes(this.store.campaign(id).control) && !this.unmergedRevision()) await this.timed('merged not-done steps', () => this.settleMergedNotDoneSteps(ctx));
     // A conflicting published PR reopens its task and with it the finished campaign (aiworks#27).
-    if (this.ir && this.store.campaign(id).control === 'finished') await this.timed('published integration', () => this.checkPublishedIntegration(ctx));
+    if (this.ir && !this.config.integrationRepair.activeOnly && this.store.campaign(id).control === 'finished') await this.timed('published integration', () => this.checkPublishedIntegration(ctx));
     // A published head whose CI fails reopens its task the same way (aiworks#42).
     if (this.ci && this.store.campaign(id).control === 'finished') await this.timed('published CI', () => this.checkPublishedCi(ctx));
     // The owner's request for changes reopens its finished step the same way (OWNER_UI_V2 WP4).
@@ -2893,13 +2893,14 @@ export class Controller {
   async checkPublishedIntegration(ctx) {
     if (!this.integrationDue(ctx.id)) return;
     const c = this.store.campaign(ctx.id);
-    if (c.blocker) return;
+    if (c.blocker || (this.config.integrationRepair?.activeOnly && c.control !== 'registered')) return;
     const decl = c.declaration;
     let specs = specsOf(this.store, ctx.id, decl);
     // A head recorded as merged is integrated even when the base holds only its squash or rebase (aiworks#207).
     const merged = new Set(this.store.all("SELECT detail FROM journal WHERE campaign_id = ? AND kind = 'merged'", ctx.id)
       .map((row) => `${row.detail?.task}:${row.detail?.sha}`));
     const published = (tasks) => tasks.filter((t) => t.state === 'done' && !t.blocked && t.pr_url &&
+      !this.merges.held.has(t.pr_url.toLowerCase()) &&
       specs.get(t.task_id)?.deliverable === 'commit' && /^[0-9a-f]{40}$/.test(t.verified_sha ?? '') && !merged.has(`${t.task_id}:${t.verified_sha}`));
     const candidates = published(this.store.tasks(ctx.id)).length;
     // A finished campaign with nothing left to check is not visited again until a restart; a running one may publish more.
@@ -2956,6 +2957,8 @@ export class Controller {
    */
   reopenPublished(ctx, task, finding, { limits, now, lastError, stalledReason, bounded = true }) {
     if (!this.takesRepair(ctx.id)) return null;
+    if (finding.id === 'integration-conflict' && this.config.integrationRepair?.activeOnly &&
+        this.store.campaign(ctx.id).control !== 'registered') return null;
     const stalled = bounded && limits.maxRepairRounds !== null && task.repair_rounds >= limits.maxRepairRounds;
     this.store.patch('tasks', { campaign_id: ctx.id, task_id: task.task_id }, task.version, {
       state: 'pending', base_sha: task.verified_sha, findings: [finding], failures: {}, retry_at: null, last_error: lastError.slice(0, 1000),
@@ -3376,6 +3379,7 @@ export class Controller {
     return {
       ceiling: hostCeiling(this.config),
       pressure: hostPressure(this.store, this.sampler, now),
+      researchDuringGates: this.config.scheduler?.researchDuringGates === true,
       providerWaiting: (candidate) => !choice(candidate),
       accountFull: (candidate) => {
         const kind = choice(candidate)?.kind;

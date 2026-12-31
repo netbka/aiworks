@@ -21,7 +21,7 @@
 
 What it does **not** do:
 
-- It sets **no** run cap or cost ceiling ([AW-002](../DECISIONS.md#aw-002---campaigns-have-no-capacity-limits-by-default)). The only new limits protect this computer: how many worker processes it can host safely. They delay work; they never end it.
+- It sets **no** run cap or cost ceiling ([AW-002](../DECISIONS.md#aw-002---campaign-limits-and-project-defaults)). The only new limits protect this computer: how many worker processes it can host safely. They delay work; they never end it.
 - It adds no model calls for waiting or scheduling. All decisions are deterministic code.
 - It adds no new lock service, no second state store and no second supervisor.
 - It does not enable GitHub-free admission ([D4](../PROJECT_WORKSPACE_PLAN.md#8-owner-decisions-and-remaining-implementation-design-gates)), Auto Release ([D5-gate](../PROJECT_WORKSPACE_PLAN.md#8-owner-decisions-and-remaining-implementation-design-gates), #13) or Telegram delivery (#1). Section 9 says what waits for which decision.

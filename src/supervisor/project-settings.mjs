@@ -32,7 +32,7 @@ export const MAX_PROTECTED = 32;
 export const MAX_NOTES = 2000;
 export const ACCEPTANCE_MODES = Object.freeze(['automatic', 'owner']);
 export const REPAIR_ROUNDS_RANGE = Object.freeze({ min: 0, max: 5 });
-// `limits` is empty unless the owner set repair rounds: then { maxRepairRounds: 0..5 or null (no limit) }.
+// Project defaults apply to omitted repair and retry limits.
 export const EMPTY_SETTINGS = Object.freeze({ protectedAreas: [], notes: '', acceptance: 'automatic', limits: {} });
 
 const REPOSITORY = /^[\w.-]+\/[\w.-]+$/;
@@ -61,8 +61,7 @@ const safeArea = (entry) => typeof entry === 'string' && entry.length <= 200 && 
  *   SETTINGS_NOTES       notes longer than 2,000 characters, or not text;
  *   SETTINGS_SECRET      notes that look like they contain a credential;
  *   SETTINGS_ACCEPTANCE  an acceptance mode other than "automatic" (the default) or "owner";
- *   SETTINGS_LIMITS      limits other than `maxRepairRounds` 0..5 or null (no limit). Omitted means not set: the default.
- * `limits` is kept only when it sets repair rounds, so settings saved without it keep their digest.
+ *   SETTINGS_LIMITS      Only repair rounds and retries, each 0..5 or null. Omitted means not set.
  */
 export function normalizeSettings(input) {
   if (!plainObject(input)) refuse('SETTINGS_FIELD', 'project settings must be an object');
@@ -78,13 +77,14 @@ export function normalizeSettings(input) {
   const acceptance = input.acceptance ?? 'automatic';
   if (!ACCEPTANCE_MODES.includes(acceptance)) refuse('SETTINGS_ACCEPTANCE', 'the acceptance mode is "automatic" or "owner"');
   const limits = input.limits ?? {};
-  const rounds = limits.maxRepairRounds;
-  if (!plainObject(limits) || Object.keys(limits).some((key) => key !== 'maxRepairRounds') ||
-      !(rounds === undefined || rounds === null || (Number.isSafeInteger(rounds) && rounds >= REPAIR_ROUNDS_RANGE.min && rounds <= REPAIR_ROUNDS_RANGE.max))) {
-    refuse('SETTINGS_LIMITS', `repair rounds per step are ${REPAIR_ROUNDS_RANGE.min} to ${REPAIR_ROUNDS_RANGE.max}, no limit (null), or not set`);
+  const allowed = ['maxRepairRounds', 'maxRetriesPerTask'];
+  if (!plainObject(limits) || Object.entries(limits).some(([key, value]) => !allowed.includes(key) ||
+      !(value == null || (Number.isSafeInteger(value) && value >= REPAIR_ROUNDS_RANGE.min && value <= REPAIR_ROUNDS_RANGE.max)))) {
+    refuse('SETTINGS_LIMITS', 'repair rounds and retries per step must be 0 to 5, null or omitted');
   }
+  const selected = Object.fromEntries(Object.entries(limits).filter(([, value]) => value !== undefined));
   return { protectedAreas: areas.map((entry) => entry.replace(/\\/g, '/').replace(/\/+$/, '')), notes: notes.trim(), acceptance,
-    ...(rounds === undefined ? {} : { limits: { maxRepairRounds: rounds } }) };
+    ...(Object.keys(selected).length ? { limits: selected } : {}) };
 }
 
 export const settingsDigest = (settings) => `sha256:${createHash('sha256').update(canonicalJson(settings), 'utf8').digest('hex')}`;
@@ -147,7 +147,7 @@ export function projectLimitsOf(store, declaration) {
   const key = store ? projectKey(projectOf(declaration)) : null;
   if (!key || !hasTable(store)) return null;
   const limits = currentSettings(store, key).settings.limits;
-  return limits.maxRepairRounds === undefined ? null : limits;
+  return Object.keys(limits).length ? limits : null;
 }
 
 /**

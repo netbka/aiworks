@@ -96,7 +96,12 @@ export function mergeSettings(config) {
   const own = refreshesByRepository(merges.refreshByRepository);
   if (own.problem) return off(own.problem);
   if (merges.batch !== undefined && typeof merges.batch !== 'boolean') return off('merges.batch must be true or false');
+  const group = merges.batchRepositories;
+  if (group !== undefined && (!Array.isArray(group) || !group.length || !group.every((name) => list.includes(name)))) {
+    return off('merges.batchRepositories must be a non-empty subset of merges.repositories');
+  }
   const settings = { enabled: true, repositories: new Set(list.map((item) => item.toLowerCase())), problem: null, refresh, batch: merges.batch === true,
+    ...(group && { batchRepositories: new Set(group.map((name) => name.toLowerCase())) }),
     held: new Set(Object.keys(merges.held ?? {}).map((url) => url.toLowerCase())), refreshByRepository: own.byRepository };
   // A group runs the refresh command on its combined result, so it needs a refresh in at least one listed repository.
   if (settings.batch && !list.some((name) => repositorySettings(settings, name).batch)) {
@@ -135,7 +140,7 @@ function refreshesByRepository(value) {
 export function repositorySettings(settings, repository) {
   const key = String(repository).toLowerCase();
   const refresh = settings.refreshByRepository?.has(key) ? settings.refreshByRepository.get(key) : settings.refresh;
-  const batch = settings.batch && Boolean(refresh);
+  const batch = settings.batch && Boolean(refresh) && (!settings.batchRepositories || settings.batchRepositories.has(key));
   return refresh === settings.refresh && batch === settings.batch ? settings : { ...settings, refresh, batch };
 }
 
@@ -1067,6 +1072,7 @@ function repair(controller, ctx, item, repoPath, baseSha, refreshed) {
   const stalled = controller.reopenPublished(ctx, fresh, finding, { limits: effectiveLimits(store, decl), now,
     lastError: `merge-base-moved: ${sha} does not contain ${base} at ${baseSha}`,
     stalledReason: `the base moved before merging, after ${fresh.repair_rounds} repair rounds`, bounded: false });
+  if (stalled === null) return false;
   store.journal(campaignId, 'merge-base-moved', { task: task.task_id, sha, base: baseSha, paths, commits: commits.map((entry) => entry.sha), stalled }, now);
   controller.log(`merge of ${campaignId}/${task.task_id} waits for an integration repair: ${base} moved to ${baseSha}`);
   return true;

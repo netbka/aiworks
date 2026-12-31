@@ -19,7 +19,7 @@
 
 What it does **not** do:
 
-- It sets **no** run cap ([AW-002](../DECISIONS.md#aw-002---campaigns-have-no-capacity-limits-by-default)). Owner-declared budgets keep working as today.
+- It sets **no** run cap ([AW-002](../DECISIONS.md#aw-002---campaign-limits-and-project-defaults)). Owner-declared budgets keep working as today.
 - It makes **no** model call to decide. The router is deterministic code that runs only when a step is dispatched, never on an idle tick.
 - It never switches account, subscription or login, and never uses a model or provider the work program does not list.
 - It does not enable GitHub-free admission ([D4](../PROJECT_WORKSPACE_PLAN.md#8-owner-decisions-and-remaining-implementation-design-gates)), Auto Release ([D5-gate](../PROJECT_WORKSPACE_PLAN.md#8-owner-decisions-and-remaining-implementation-design-gates), #13) or Telegram delivery (#1). Section 10 says what waits for which decision.
@@ -235,7 +235,7 @@ Steps:
 - **First poor-quality result on a tier:** the next attempt goes to another eligible candidate on the **same** tier if there is one (a sidestep, like today's `lastFailedExecutor`). The failed candidate is the `(kind, model)` of the newest entry in `inputs.escalation.priorAttempts` (section 9). Otherwise, it stays.
 - **Second poor-quality result on the same tier:** move up one tier. For R2 steps, move up after the **first**.
 - **Verifier:** two unusable reviews in a row (`invalid-result`, `exit-without-result`, `timeout`) move the verifier up one tier. A rejection is a useful review, not a verifier failure.
-- **At the top tier**, the existing rules apply unchanged: backoff retries and repair rounds, with no cap unless the owner declared one ([AW-002](../DECISIONS.md#aw-002---campaigns-have-no-capacity-limits-by-default)).
+- **At the top tier**, the existing rules apply unchanged: backoff retries and repair rounds under the effective campaign and project limits ([AW-002](../DECISIONS.md#aw-002---campaign-limits-and-project-defaults)).
 
 The escalation state is derived from the task's finished operations and their receipts, never stored separately. A restart cannot lose or double it.
 

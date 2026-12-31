@@ -34,7 +34,7 @@ export const gatePauseOn = (config = {}) => config?.scheduler?.enabled === true
   && pressureThresholds(config.scheduler.pressure ?? {}).pauseAtGates < 99;
 
 /** The signals, in the order they are checked. A sample under pressure names the first that applies. */
-export const PRESSURE_SIGNALS = Object.freeze(['memory', 'cpu', 'disk', 'ports', 'docker', 'gates', 'heartbeats']);
+export const PRESSURE_SIGNALS = Object.freeze(['memory', 'cpu', 'disk', 'ports', 'docker', 'heartbeats', 'gates']);
 
 // The controller's defaults (controller.mjs DEFAULTS), for a config that does not set them.
 const RUNNER_DEFAULTS = { heartbeatMs: 10_000, staleMs: 90_000 };
@@ -116,16 +116,35 @@ export function createHostSampler({ os = nodeOs, fs = nodeFs, volumes = [], hear
       // cli.mjs serve supplies it, tests and other callers do not.
       let running = 0;
       try { running = gates?.() ?? 0; } catch { return { signal: 'gates-unavailable', detail: { unavailable: true } }; }
-      if (running >= limits.pauseAtGates) return { signal: 'gates', detail: { running, pauseAt: limits.pauseAtGates } };
 
       // Late but not stale: the host is starving its runners (tests/supervisor/measure-liveness.mjs). A stale run is the
       // controller's to reconcile as lost, not pressure.
       const late = beats.filter((beat) => Number.isFinite(beat) && beat > 0
         && now - beat > limits.lateHeartbeats * heartbeatMs && now - beat < staleMs);
       if (late.length) return { signal: 'heartbeats', detail: { lateRuns: late.length } };
+      // Only this last signal permits a tool-free report. Never mask another reason to wait.
+      if (running >= limits.pauseAtGates) return { signal: 'gates', detail: { running, pauseAt: limits.pauseAtGates } };
       return null;
     },
   };
+}
+
+const workVolumes = (config) => [...new Set(Object.values(config.repositories ?? {}).map((repo) => repo?.worktreeRoot).filter(Boolean))];
+
+// Advisory only. Never disclose checkout paths to the dashboard.
+export function diskWarning(config, fs = nodeFs) {
+  const warning = config?.scheduler?.warnFreeDiskBytes;
+  if (config?.scheduler?.enabled !== true || !Number.isSafeInteger(warning) || warning <= 0) return null;
+  const floor = pressureThresholds(config.scheduler.pressure).minFreeDiskBytes;
+  let free = Infinity;
+  for (const volume of workVolumes(config)) {
+    try {
+      const stat = fs.statfsSync(volume);
+      const bytes = Number(stat.bavail) * Number(stat.bsize);
+      if (Number.isFinite(bytes)) free = Math.min(free, bytes);
+    } catch { /* The scheduler also skips unreadable volumes. */ }
+  }
+  return free < Math.max(warning, floor) ? { free, floor } : null;
 }
 
 /**
@@ -133,7 +152,7 @@ export function createHostSampler({ os = nodeOs, fs = nodeFs, volumes = [], hear
  * stale intervals, and config.scheduler.pressure thresholds.
  */
 export function hostSamplerFor(config = {}, { os, fs, probe = null, gates = null } = {}) {
-  const volumes = [...new Set(Object.values(config.repositories ?? {}).map((repo) => repo?.worktreeRoot).filter(Boolean))];
+  const volumes = workVolumes(config);
   return createHostSampler({ os, fs, volumes, heartbeatMs: config.heartbeatMs ?? RUNNER_DEFAULTS.heartbeatMs,
     staleMs: config.staleMs ?? RUNNER_DEFAULTS.staleMs, thresholds: config.scheduler?.pressure ?? {}, probe, gates });
 }

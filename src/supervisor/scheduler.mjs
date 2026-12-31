@@ -7,6 +7,7 @@
 import { availableParallelism } from 'node:os';
 import { campaignLimits } from './campaign.mjs';
 import { domainHolders, domainOf } from './work-ownership.mjs';
+import { specOf } from './plan.mjs';
 import { runNotCounted } from './adapters/executors.mjs';
 import { openRunBeats } from './host.mjs';
 
@@ -194,6 +195,16 @@ export function orderCandidates(store, candidates, config = null, now = Date.now
     ((a.kind === 'verify' ? 0 : 1) - (b.kind === 'verify' ? 0 : 1)) || (a.ord - b.ord));
 }
 
+function lightReport(store, candidate) {
+  const { declaration, taskId, kind } = candidate;
+  const task = specOf(store, candidate.campaignId, taskId, declaration);
+  const executor = declaration.executor;
+  const chain = executor.kind === 'cli-chain' ? executor.providers : [executor];
+  // A fallback must be just as restricted as the first choice. No planning, brokered code or browser.
+  return (kind === 'implement' || kind === 'verify') && task?.deliverable === 'report' && !task.web &&
+    chain.length > 0 && chain.every((p) => ['claude-cli', 'codex-cli'].includes(p.kind) && p.researchOnly === true);
+}
+
 /**
  * The one reason this candidate waits, or null when it may start now (section 4.1). Checked in WAIT_REASONS order, from
  * rows only, so the controller can call it again inside the recording transaction. `providerWaiting(candidate)` tells
@@ -203,14 +214,16 @@ export function orderCandidates(store, candidates, config = null, now = Date.now
  * `accountFull(candidate)` returns null, or the account of the provider the candidate would get when that account
  * throttled earlier and is at its learned limit (accounts.mjs accountFull, slice RUN8).
  */
-export function admissionCheck(store, candidate, { ceiling, pressure = null, providerWaiting = () => false, accountFull = () => null, integrated = () => false, gateOnly = () => false }) {
+export function admissionCheck(store, candidate, { ceiling, pressure = null, researchDuringGates = false, providerWaiting = () => false, accountFull = () => null, integrated = () => false, gateOnly = () => false }) {
   const open = store.all("SELECT campaign_id, task_id FROM operations WHERE state IN ('recorded', 'dispatched')");
   if (open.some((op) => op.campaign_id === candidate.campaignId && op.task_id === candidate.taskId)) return { reason: 'already-running' };
   const bound = fanoutBound(candidate.declaration, ceiling);
   const fanout = currentFanout(store, candidate.campaignId, bound);
   if (open.filter((op) => op.campaign_id === candidate.campaignId).length >= fanout) return { reason: 'campaign-fanout', detail: { fanout } };
   if (open.length >= ceiling) return { reason: 'host-capacity', detail: { ceiling } };
-  if (pressure) return { reason: 'host-pressure', detail: pressure };
+  if (pressure && !(researchDuringGates === true && pressure.signal === 'gates' && lightReport(store, candidate))) {
+    return { reason: 'host-pressure', detail: pressure };
+  }
   if (candidate.kind === 'implement') {
     const spec = candidate.declaration.tasks.find((task) => task.id === candidate.taskId);
     const holders = domainHolders(store, { campaignId: candidate.campaignId, taskId: candidate.taskId, domain: domainOf(candidate.declaration, spec) }, { integrated, gateOnly });

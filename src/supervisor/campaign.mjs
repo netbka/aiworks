@@ -126,7 +126,7 @@ export function campaignLimits(declaration, projectLimits = null) {
     slots: l.slots ?? 1,
     maxWorkerRuns: l.maxWorkerRuns ?? null,
     maxRepairRounds: source === 'goal' ? l.maxRepairRounds : source === 'project' ? projectLimits.maxRepairRounds : DEFAULT_MAX_REPAIR_ROUNDS,
-    maxRetriesPerTask: l.maxRetriesPerTask ?? null,
+    maxRetriesPerTask: l.maxRetriesPerTask === undefined ? projectLimits?.maxRetriesPerTask ?? null : l.maxRetriesPerTask,
   };
 }
 
