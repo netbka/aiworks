@@ -24,7 +24,7 @@ import { authorityChange, authorityPaths } from './release/authority-path.mjs';
 import { drainReleases, releasePass } from './release/controller.mjs';
 import { autoApplyPass } from './release/owner-apply.mjs';
 import { ACCOUNT_SCOPED, PROFILE_RECHECK_MS, accountAfterRun, accountFull, accountOf, accountWait, operationSignature, taskSignature, clearAccountWait, formatSignatureLines, includedOnlyRecord, laterWait, profileWaits, profilesEnabled, selectProfile, setAccountWait } from './accounts.mjs';
-import { BEYOND_RULE, beyondConstraint, domainOf, outsideWrites, recordedRemoteMerge, writeDomainConstraint } from './work-ownership.mjs';
+import { archivedPublication, BEYOND_RULE, beyondConstraint, domainOf, outsideWrites, recordedRemoteMerge, writeDomainConstraint } from './work-ownership.mjs';
 import { adjustFanout, admissionCheck, classifyRun, fanoutBound, hostCeiling, hostPressure, orderCandidates, schedulerEnabled, thrashing } from './scheduler.mjs';
 import { gatePauseOn, hostSamplerFor, pressureThresholds } from './host.mjs';
 import { homedir, totalmem } from 'node:os';
@@ -3000,6 +3000,7 @@ export class Controller {
         if (['paused', 'cancel-requested'].includes(c.control)) return;
         const task = this.store.task(ctx.id, p.taskId);
         const current = this.takesRepair(ctx.id) && task?.state === 'done' && !task.blocked && task.verified_sha === p.verifiedSha &&
+          !archivedPublication(this.config.merges?.held, c.declaration, task) &&
           c.authorization_version === p.authorizationVersion && c.scope_digest === p.scopeDigest &&
           specOf(this.store, ctx.id, task.task_id, c.declaration)?.deliverable === 'commit' && !mergedHead(this.store, ctx.id, task.task_id, p.verifiedSha) &&
           // A head already in its last fetched base was merged by someone else: there is nothing left to repair on its pull request.
@@ -3238,6 +3239,7 @@ export class Controller {
     if (this.selfHosted(decl.target.repository)) { this.ciNextAt.set(ctx.id, Infinity); return; }
     const settled = this.ciSettled(ctx.id);
     const watched = this.store.tasks(ctx.id).filter((t) => t.state === 'done' && !t.blocked && t.pr_url &&
+      !archivedPublication(this.config.merges?.held, decl, t) &&
       specs.get(t.task_id)?.deliverable === 'commit' && /^[0-9a-f]{40}$/.test(t.verified_sha ?? '') && !settled.has(`${t.task_id}:${t.verified_sha}`));
     // A finished campaign with nothing left to read is not visited again until a restart or a new publication.
     let next = !watched.length && c.control === 'finished' ? Infinity : now + this.config.ciPollMs;
@@ -3411,6 +3413,7 @@ export class Controller {
         (this.selfHosted(decl.target.repository) && Boolean(this.ledgerMerge(decl.target.repository, row.verified_sha))),
       // Only the merge gate moves a trusted local main, and it never merges a cancelled campaign's head (domainHolders).
       gateOnly: (decl) => this.selfHosted(decl.target.repository),
+      heldPulls: this.config.merges?.held,
     };
   }
 

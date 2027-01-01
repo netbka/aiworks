@@ -758,7 +758,8 @@ function finishIntake(ctl, ctx, run, outcome) {
         // AW-022: the owner's stored preferences, read fresh from config.json, order the new draft's providers.
         const settings = (ctl.dataDir ? readJsonIfExists(join(ctl.dataDir, 'config.json')) : null) ?? ctl.config;
         const executor = preferredDraftExecutor(settings, (kind) => Boolean(ctl.cmd?.[kind.replace('-cli', '')]?.length));
-        recordDraft(ctl.store, { request, proposal: outcome.value, pinned: request.pinned, runId: run.id, selfHosting: ctl.selfHosting, executor, now });
+        recordDraft(ctl.store, { request, proposal: outcome.value, pinned: request.pinned, runId: run.id, selfHosting: ctl.selfHosting,
+          heldPulls: ctl.config?.merges?.held, executor, now });
       } catch (error) {
         if (!(error instanceof IntakeError)) throw error;
         cls = error.code === 'DRAFT_WITHHELD' ? 'reply-withheld' : 'invalid-draft';

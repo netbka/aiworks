@@ -13,6 +13,7 @@ import { Store } from '../../src/supervisor/store.mjs';
 import { campaignPause, campaignStart } from '../../src/supervisor/api.mjs';
 import { scopeDigest, validateDeclaration } from '../../src/supervisor/campaign.mjs';
 import { Controller } from '../../src/supervisor/controller.mjs';
+import { admissionCheck } from '../../src/supervisor/scheduler.mjs';
 import { domainHolders, domainOf, domainsOverlap, outsideWrites, pathsOutside } from '../../src/supervisor/work-ownership.mjs';
 import { recordMainCommit } from '../../src/supervisor/self-hosting.mjs';
 import { ROOT, declaration, environment } from './helpers.mjs';
@@ -244,6 +245,40 @@ test('an exact recorded remote merge releases only its historical write hold aft
 });
 
 /** One registered campaign; the test plays the implementer. */
+test('only an explicitly archived, drained publication frees its files and the old PR remains held', (t) => {
+  const env = environment(), store = new Store(join(env.dataDir, 'supervisor.db'));
+  t.after(() => { store.close(); env.cleanup(); });
+  const old = declaration({ campaignId: 'old', tasks: [commitTask('X', 901, { writes: ['src/'] })] });
+  const fresh = declaration({ campaignId: 'fresh', tasks: [commitTask('Y', 902, { writes: ['src/a.js'] })] });
+  campaignStart(store, old);
+  campaignStart(store, fresh);
+  const url = 'https://github.com/example-org/sampleapp/pull/42', sha = 'a'.repeat(40);
+  const held = { [url]: { archivedHead: sha } };
+  const controller = new Controller({ store, dataDir: env.dataDir, fault: null, sampler: { sample: () => null },
+    config: { ...env.config, scheduler: { enabled: true }, merges: { delegatedTo: 'supervisor', repositories: ['example-org/sampleapp'], held } } });
+  const inputs = controller.admissionInputs();
+  const candidate = { declaration: fresh, campaignId: 'fresh', taskId: 'Y', kind: 'implement' };
+  const refusal = (heldPulls = inputs.heldPulls) => admissionCheck(store, candidate, { ...inputs, heldPulls, ceiling: 4, accountFull: () => null, providerWaiting: () => false });
+  const change = (values) => store.patch('tasks', { campaign_id: 'old', task_id: 'X' }, store.task('old', 'X').version, values, Date.now());
+  change({ state: 'done', head_sha: sha, verified_sha: sha, pr_url: url });
+  assert.equal(refusal().reason, 'write-domain');
+  store.patch('campaigns', { id: 'old' }, store.campaign('old').version, { control: 'finished' }, Date.now());
+  assert.equal(refusal({ [url]: 'owner-review' }).reason, 'write-domain');
+  assert.equal(refusal({ [url]: { archivedHead: 'b'.repeat(40) } }).reason, 'write-domain');
+  assert.equal(refusal({ [url]: { ...held[url], other: true } }).reason, 'write-domain');
+  change({ head_sha: 'b'.repeat(40) });
+  assert.equal(refusal().reason, 'write-domain');
+  change({ head_sha: sha });
+  assert.equal(refusal(), null);
+  assert.equal(inputs.integrated('old', store.task('old', 'X'), old), false);
+  assert.equal(controller.merges.held.has(url), true);
+  const now = Date.now();
+  store.run(`INSERT INTO operations (id, campaign_id, task_id, kind, seq, idempotency_key, lease_generation, state, session_id, run_dir,
+    workspace, packet, packet_digest, created_at, updated_at) VALUES ('old.X.verify.1', 'old', 'X', 'verify', 1,
+    'old.X.verify.1', 1, 'dispatched', 's', 'r', 'w', '{}', 'd', ?, ?)`, now, now);
+  assert.equal(refusal().reason, 'write-domain');
+});
+
 test('a cancelled campaign whose head only the merge gate could integrate releases its domain; open, unresolved and finished work stay held', (t) => {
   const env = environment();
   const dbPath = join(env.dataDir, 'supervisor.db');
