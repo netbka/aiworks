@@ -283,7 +283,12 @@ What does not change: nothing here spends a worker run, merges, deploys or chang
 
 AW-003 keeps the dashboard local. The separate connector trusts only the operator-approved HTTPS origin to authenticate users and enforce ownership and project grants. It proves possession of a per-pairing Ed25519 key over WSS. An origin compromise can impersonate a locally allowed person within the allowed commands. The operator must therefore enable each person and command per project on the farm. All defaults are closed.
 
-The farm can allow pause, resume and retry. Retry can bring forward an already scheduled retry for an eligible step. Each action binds the local project to the versions in the last snapshot and passes through the dashboard's transactional scope checks. Resume also requires the trusted main and a recorded pause by this pairing. A durable local intent and the supervisor's request receipt prevent replay after a crash. Permission changes serialize with execution. No remote command can grant rights, attach projects, start the connector or change configuration. See [setup](setup/PORTAL.md).
+When automatic connection is enabled, the dashboard service runs the connector in a separate worker, even while the browser is closed. Disabling automatic connection stops that worker. A connector started from the CLI runs independently.
+
+Shared projects show counts by default. The optional step view adds numbered stages, progress and generic errors. Neither view exposes the original task titles, source, logs or reports.
+
+The farm can allow pause and resume. On a project with step visibility, a person with explicit retry permission can shorten an existing delay after a worker failure. This preserves attempt counts, budgets, provider waits, blockers and local pauses. Each action binds the local project to the versions in the last snapshot and passes through the dashboard's transactional scope checks. Resume also requires the trusted main and a recorded pause by this pairing. A durable local intent and the supervisor's request receipt prevent replay after a crash. Permission changes serialize with execution. No remote command can grant rights, attach projects, start the connector or change configuration. See [setup](setup/PORTAL.md).
+
 ## AW-029 - Admission during a heavy check
 
 With the scheduler on, `scheduler.researchDuringGates: true` allows a report to run during a busy gate only if every executor is a research-only Claude or Codex provider. Browser work, builds and writes are excluded. Worker, account and host limits still apply. `scheduler.warnFreeDiskBytes` sets an advisory dashboard threshold in bytes. The existing disk floor still stops admission.
