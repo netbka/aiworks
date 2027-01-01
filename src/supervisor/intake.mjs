@@ -391,13 +391,13 @@ export function checkDraft(declaration) {
  * write domains another campaign holds. The coordinator may explain a conflict; it never decides one. A project without
  * GitHub has no campaigns yet, so none.
  */
-export function draftConflicts(store, declaration) {
+export function draftConflicts(store, declaration, heldPulls) {
   if (typeof declaration?.target?.repository !== 'string') return [];
   const conflicts = [];
   const duplicate = findWorkConflict(store, declaration);
   if (duplicate) conflicts.push({ code: 'DUPLICATE_WORK', taskId: duplicate.taskId, campaignId: duplicate.campaignId, ownerTaskId: duplicate.ownerTaskId });
   for (const task of declaration.tasks) {
-    for (const holder of domainHolders(store, { campaignId: declaration.campaignId, taskId: task.id, domain: domainOf(declaration, task) })) {
+    for (const holder of domainHolders(store, { campaignId: declaration.campaignId, taskId: task.id, domain: domainOf(declaration, task) }, { heldPulls })) {
       conflicts.push({ code: 'WRITE_OVERLAP', taskId: task.id, campaignId: holder.campaignId, ownerTaskId: holder.taskId, reason: holder.reason });
     }
   }
@@ -411,7 +411,7 @@ const stringList = (value, maxItems, max) => Array.isArray(value) && value.lengt
  * IntakeError DRAFT_INVALID (with the validation message) or DRAFT_WITHHELD (credential-like text); the caller retries
  * once and then reports AIWorks couldn't draft a plan. Writes only work_drafts, work_requests and the journal.
  */
-export function recordDraft(store, { request, proposal, pinned, runId = null, executor, environment, selfHosting = null, now = Date.now() }) {
+export function recordDraft(store, { request, proposal, pinned, runId = null, executor, environment, selfHosting = null, heldPulls, now = Date.now() }) {
   const found = readProject(store, request.project_id);
   if (!found || found.disconnected_at != null) refuse('PROJECT_NOT_FOUND', 'That project is not connected.');
   if (!plainObject(proposal) || !text(proposal.summary, 2000) || typeof proposal.plan !== 'string' || proposal.plan.length > 20000 ||
@@ -427,7 +427,7 @@ export function recordDraft(store, { request, proposal, pinned, runId = null, ex
     refuse('DRAFT_WITHHELD', 'the draft contained something that looks like a credential, so it was not kept');
   }
   return store.tx(() => {
-    const conflicts = draftConflicts(store, declaration);
+    const conflicts = draftConflicts(store, declaration, heldPulls);
     const version = (store.get('SELECT MAX(version) AS v FROM work_drafts WHERE request_id = ?', request.request_id).v ?? 0) + 1;
     store.insert('work_drafts', { request_id: request.request_id, version, project_id: request.project_id, plan_only: request.plan_only,
       state: 'draft', declaration, scope_digest: scopeDigest(declaration), authority_digest: authorityDigest(declaration), pinned,
@@ -542,7 +542,7 @@ const approvalRecorded = (store, campaignId) => approvedDeclarations(store, camp
  * a repeat safe: the same edit sent twice is saved once and answered with the version it made.
  * input: { requestId, version, authorityDigest, editId, edits }. Returns { draft, duplicate }.
  */
-export function reviseDraft(store, input, now = Date.now()) {
+export function reviseDraft(store, input, now = Date.now(), heldPulls) {
   const { requestId, version, authorityDigest: reviewed, editId } = input ?? {};
   if (!UUID.test(requestId ?? '') || !UUID.test(editId ?? '') || !Number.isSafeInteger(version) || version < 1 || !/^[0-9a-f]{64}$/.test(reviewed ?? '')) {
     refuse('INVALID_REQUEST', 'An edit names the plan, its version and fingerprint, and its own edit id.');
@@ -579,7 +579,7 @@ export function reviseDraft(store, input, now = Date.now()) {
     const next = draft.version + 1;
     store.insert('work_drafts', { request_id: requestId, version: next, project_id: draft.project_id, plan_only: draft.plan_only, state: 'draft',
       declaration, scope_digest: scopeDigest(declaration), authority_digest: authorityDigest(declaration), pinned: draft.pinned,
-      summary: draft.summary, plan: draft.plan, steps: draft.steps, questions: draft.questions, conflicts: draftConflicts(store, declaration),
+      summary: draft.summary, plan: draft.plan, steps: draft.steps, questions: draft.questions, conflicts: draftConflicts(store, declaration, heldPulls),
       notes: draft.notes, start_code: draft.start_code, stale_what: null, run_id: draft.run_id, outline: edit.outline, edit_request_id: editId,
       edited_from: draft.version, created_at: now, updated_at: now });
     store.journal(null, 'work-draft-edited', { requestId, version: next, from: draft.version }, now);

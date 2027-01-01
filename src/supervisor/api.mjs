@@ -476,6 +476,7 @@ export function waitReason(task, { store, campaign: c, tasks, open, held = new M
   const refusal = admissionCheck(store, { campaignId: c.id, taskId: task.task_id, kind: task.state === 'pending' ? 'implement' : 'verify', declaration: decl },
     { ceiling: hostCeiling(config), pressure: pressure ? { signal: pressure.reason } : null, accountFull: () => (kind ? accountFull(store, config, kind) : null),
       integrated: (campaignId, row, declaration) => isLocalTarget(declaration) || merged(campaignId, row),
+      heldPulls: config.merges?.held,
       gateOnly: (declaration) => trustsLocalMain(selfHostingSettings(config), declaration.target.repository) });
   // The controller also reads the fetched base, which status does not: its last write-domain refusal for this step
   // (controller.recordDomainRefusals) says who holds the area. It is the only judge of published work merged outside

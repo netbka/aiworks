@@ -405,7 +405,7 @@ export function editPlan(dataDir, input, now = Date.now()) {
     if (!record || record.disconnected_at != null) throw fail(404, WORK_COPY.NOT_FOUND);
     try {
       const { draft, duplicate } = reviseDraft(store, { requestId: input.plan, version: input.version, authorityDigest: input.authorityDigest, editId: input.requestId,
-        edits: input.edits }, now);
+        edits: input.edits }, now, readConfig(dataDir).merges?.held);
       return { accepted: true, duplicate, plan: input.plan, project: routeOf(record), version: draft.version, authorityDigest: draft.authority_digest };
     } catch (error) {
       if (!(error instanceof IntakeError)) throw error;
