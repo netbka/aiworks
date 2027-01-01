@@ -122,6 +122,18 @@ const CATALOG = [
     prevention: 'The executor could not run as configured. Fix the host configuration or route the step to another declared executor.' },
   { code: 'context-gap', test: (o, a) => o.class === 'result' && o.value?.result === 'evidence-unavailable' && a.missing.length > 0,
     prevention: 'The worker asked for files that exist in the repository but were not in its snapshot. Name them as references or sources of the task.' },
+  { code: 'standalone-temp', test: (o) => {
+      if (verdictOf(o) !== 'evidence-unavailable') return false;
+      const text = resultText(o.value);
+      return /\bstandalone\b/i.test(text) && /\b(?:TEMP|TMP|temporary folder)\b/i.test(text)
+        && /\bnode_modules\b.{0,80}\b(?:parent|ancestor)\b/i.test(text);
+    },
+    prevention: 'Check the test process temporary directory and its parents before starting the build. Use an approved isolated directory outside any dependency tree.',
+    evidence: () => 'The verifier reported a standalone check with node_modules in a parent of the temporary directory.' },
+  { code: 'accepted-failed-gate', test: (o) => o.class === 'invalid-result' && o.value?.verdict === 'accepted'
+      && !o.value.baseFailures && !o.value.gate?.headProblem && /^-?[1-9]\d*$/.test(o.value.gate?.exit),
+    prevention: 'Read the final exit code before accepting. Investigate the first failure and require a complete passing run on the same revision. Individual reruns cannot replace it.',
+    evidence: () => 'The verifier accepted a run that exited with a nonzero code.' },
   { code: 'self-broken-gate', test: (o) => o.class === 'result' && o.value?.verdict === 'rejected'
       && (o.value?.findings ?? []).some((f) => /full (?:local )?check is red|gate .*(?:red|fail)/i.test(`${f.id} ${f.description}`)),
     prevention: 'The change turned a green base gate red. Its snapshot must include the callers of every exported function it changes and the failing test, so a repair can see the break.' },
