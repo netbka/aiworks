@@ -15,6 +15,22 @@ This explicit owner directive supersedes older project, inherited governance and
 Authority: the owner's explicit instruction in the 2 November 2026 Codex session to remove the Actions-verification rule, retain the Actions ban, and make agents responsible for checks and acceptance across the owner's projects.
 <!-- owner-policy-2026-11-02:end -->
 
+<!-- owner-test-placement-2027-01-02:start -->
+## Where tests run - owner rule, 2 January 2027
+
+Run each test in the first environment that can run it:
+
+1. **Cloud:** ChatGPT cloud (Codex) or Claude cloud (Claude Code on the web).
+2. **The operator's private test host**, when one is configured.
+3. **The local computer**, only when neither of the above can run it.
+
+- Only the place changes. Do not add, drop, widen or weaken tests because of this rule.
+- Not every test can run remotely, but set the project up so that as many as possible run in the cloud: environment settings, setup scripts, network access and the test access and sign-in they need. Do not change the testing tools those environments provide.
+- If it is not known which of the project's tests work in the cloud, open an issue in the project, try them there, apply the settings, and record which tests run where and why the rest cannot.
+- Project limits on real data, production secrets, browsers and devices still apply. "Locally" in older rules means outside GitHub Actions, which stay banned.
+- Report where each run went, the exact commit and the actual result. A refused, queued or unfinished run is not a pass.
+<!-- owner-test-placement-2027-01-02:end -->
+
 AIWorks is a local AI delivery supervisor, coordinator, dashboard and worker-context runtime. Read [README.md](README.md), [the product constitution](docs/PRODUCT_CONSTITUTION.md) and [the supervisor runbook](docs/SUPERVISOR.md).
 
 ## Public source and private installation data
@@ -27,7 +43,7 @@ When `.local/external-test-mode.md` is present, an agent may also submit a test 
 
 ## Authorized work
 
-Development builds and tests for AIWorks and every project it manages run locally. Do not create, enable, dispatch or rerun GitHub Actions, including free or self-hosted runners. Do not use paid GitHub features or incur GitHub charges: no Codespaces, paid runners, billable Packages or Git LFS storage/bandwidth, paid marketplace services, paid add-ons or GitHub plan upgrades. Do not upload packages or LFS objects, provision GitHub resources or change billing. AI usage is allowed in any billing mode, including subscriptions and metered APIs; this rule imposes no new AI spending restriction. Existing campaign authority, worker-run limits and security controls still apply. AIWorks measures model usage in tokens (AW-021). AIWorks does not read the repository Actions setting before publication and never waits on it; the ban is on using Actions, so it refuses to push, open a pull request or merge a change that adds or edits a file under `.github/workflows`. Workflow files already in the base do not block. Keep required checks and branch protection intact.
+Development builds and tests for AIWorks and every project it manages run outside GitHub Actions, in the order set by the owner rule above. Do not create, enable, dispatch or rerun GitHub Actions, including free or self-hosted runners. Do not use paid GitHub features or incur GitHub charges: no Codespaces, paid runners, billable Packages or Git LFS storage/bandwidth, paid marketplace services, paid add-ons or GitHub plan upgrades. Do not upload packages or LFS objects, provision GitHub resources or change billing. AI usage is allowed in any billing mode, including subscriptions and metered APIs; this rule imposes no new AI spending restriction. Existing campaign authority, worker-run limits and security controls still apply. AIWorks measures model usage in tokens (AW-021). AIWorks does not read the repository Actions setting before publication and never waits on it; the ban is on using Actions, so it refuses to push, open a pull request or merge a change that adds or edits a file under `.github/workflows`. Workflow files already in the base do not block. Keep required checks and branch protection intact.
 
 Agents may change AIWorks code, scripts, schemas, tests and documentation. An operator may explicitly register a local campaign under existing owner authority. The supervisor may also register the next wave itself, but only under an owner-approved program record and only when every slice fits it exactly ([AW-011](docs/DECISIONS.md#aw-011---the-next-wave-starts-by-itself-under-an-owner-approved-program-record)); this is built switched off until PROG5. Registration never requires publishing its declaration. Runtime code must be merged before it starts new work; campaign scope, authorization version and independent verification remain binding.
 
